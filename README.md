@@ -70,6 +70,8 @@ Multiple top row display options are available:
 - CPU/RAM/NET_IN/NET_OUT/GPU/VRAM (option 2)
 - CPU/RAM/NET_IN/NET (option 3 - the original LCDSirReal display configuration)
 
+CPU bar has support for multi-CCD processors, giving you a visual split between your Freq CCD and your Cache CCD for 9950x3d users.
+
 ## Help and documentation
 
 [Full user manual](docs/INSTRUCTION-MANUAL.md) · [PDF manual](docs/LCDSirPlus-Instruction-Manual.pdf) · [Configuration reference](docs/CONFIGURATION.md) · [Release notes](RELEASE-NOTES.md)
