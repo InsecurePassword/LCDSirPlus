@@ -1,87 +1,71 @@
-# LCDSirPlus 0.3.0
+# LCDSirPlus
 
-> LCDSirPlus release packages are unsigned. Verify the supplied SHA-256
-> checksum before running or extracting a download.
+**Turn your Logitech G13 into a live dashboard for your PC and games.**
 
-LCDSirPlus is a Windows dashboard for the Logitech G13. It shows system, game,
-device, network, and Discord voice information on the G13 LCD or an on-screen
-preview. The preview works without a G13.
+Glance at frame times, temperatures, or your headset battery without switching
+away from your game. Use the four buttons under the G13 screen to cycle through
+the readings you care about. No G13? The desktop preview shows the same
+dashboard and lets you click through the readings without stealing keyboard focus.
 
-## Requirements
+[Downloads](https://github.com/InsecurePassword/LCDSirPlus/releases) · [Full user manual](docs/INSTRUCTION-MANUAL.md) · [Display options](modules.md)
 
-- Windows 11 x64
-- A Logitech G13 for the physical LCD and buttons; optional for preview use
-- Logitech Gaming Software for the recommended G13 connection
-- PresentMon for FPS; release packages include the approved executable
-- HWiNFO or LibreHardwareMonitor for CPU temperature; neither is bundled
-- Discord Desktop and your own Discord application for voice names
+## What you can put on the screen
 
-## Start LCDSirPlus
+- **Game performance:** Live FPS, 1% and 0.1% lows, frame-time graphs, session
+  time, and stutter counts. FPS tracking uses PresentMon, included in the package.
+- **PC monitoring:** CPU and GPU load, RAM and video memory, disk activity,
+  temperatures, power, fan speed, and pump readings. See what's happening now
+  or use 30-second graphs to see what just changed.
+- **Network and audio:** Upload and download rates, optional ping, jitter and
+  packet loss, plus volume and microphone mute status.
+- **Battery and voice chat:** Battery status for supported SteelSeries
+  Arctis and GameBuds wireless receivers and Xbox-compatible controllers.
+  Connect Discord to see who's talking in your voice channel.
 
-Verify a release package's SHA-256 checksum before running it. The
-[instruction manual](docs/INSTRUCTION-MANUAL.md#verify-a-download) contains the
-complete verification and installation steps.
+## Get started
 
-For an installed copy, open **LCDSirPlus** from the Start Menu. The
-installer also adds shortcuts to the instruction manual and security guide.
+LCDSirPlus runs on **Windows 11 x64**. For the physical G13 display, connect
+the G13 and run **Logitech Gaming Software** for the recommended connection.
+The preview works without either.
 
-For a portable copy, extract the ZIP, open its folder in Terminal, and run:
+1. Get a build from [GitHub Releases](https://github.com/InsecurePassword/LCDSirPlus/releases).
+   Run the installer and open **LCDSirPlus** from Start, or extract the portable
+   ZIP and double-click `LCDSirPlus.exe`. Version 0.3.0 is still in testing.
+2. Click the LCDSirPlus tray icon to show or hide the preview. The preview opens
+   automatically by default if no G13 is connected.
+3. Basic readings such as CPU load, RAM, disk activity, and network traffic need
+   no extra setup. Native GPU readings use an NVIDIA or AMD driver. CPU
+   temperature needs HWiNFO or LibreHardwareMonitor, and some power and cooling
+   readings need sensor setup. Discord voice needs Discord Desktop and your own
+   authorized Discord application. The [manual](docs/INSTRUCTION-MANUAL.md)
+   walks through those setups.
 
-```powershell
-.\LCDSirPlus.exe --preview
-```
+## Make it yours
 
-The tray icon controls the preview. Clicking the preview does not take keyboard
-focus from a game or other active app.
+Open `lcdsirplus.txt` in Notepad. For an installed copy, press **Win+R** and
+open `%LOCALAPPDATA%\LCDSirPlus\Config`. For a portable copy, the file is next
+to `LCDSirPlus.exe`.
 
-## Configure It
-
-Installed settings are stored in:
+Pick a main layout and replace the existing `slot_0` through `slot_3` lines
+with the readings you want. Here's a starting point for gaming:
 
 ```text
-%LOCALAPPDATA%\LCDSirPlus\Config\lcdsirplus.txt
+main_display 2
+slot_0 FPS_CURRENT FRAME_TIME FPS_1LOW
+slot_1 CPU_LOAD CPU_TEMP GPU_TEMP
+slot_2 HEADSET_BATTERY CONTROLLER_BATTERY MIC_STATUS
+slot_3 NET_GRAPH DISK_IO_GRAPH CLOCK
 ```
 
-Portable settings are in `lcdsirplus.txt` beside `LCDSirPlus.exe`. Valid saved
-changes apply automatically; invalid changes are rejected without replacing the
-last valid settings.
+Layout `2` shows CPU/RAM, GPU/video memory, and network traffic together. Each
+slot cycles through its list in order: press the matching G13 button or
+left-click the slot in the preview. Right-click the preview slot to go back.
+Save the file and valid changes take effect while LCDSirPlus is running.
+If a reading shows `N/A`, check its requirements in the
+[display option guide](modules.md).
 
-Use the [instruction manual](docs/INSTRUCTION-MANUAL.md) for setup and
-troubleshooting, the [configuration reference](docs/CONFIGURATION.md) for every
-setting, and the [button option reference](modules.md) for all 53 LCD choices.
+## Help and documentation
 
-## Safety And Privacy
+[Full user manual](docs/INSTRUCTION-MANUAL.md) · [PDF manual](docs/LCDSirPlus-Instruction-Manual.pdf) · [Configuration reference](docs/CONFIGURATION.md) · [Release notes](RELEASE-NOTES.md)
 
-- Never put a Discord client secret in settings, command arguments, logs,
-  screenshots, issues, or chat. Paste it only into the manual's masked prompt.
-- PresentMon can display a selected program filename and FPS. Set
-  `presentmon_enabled 0` if that exposure is unacceptable.
-
-Safe mode disables optional dashboard data sources, network probes, startup
-changes, and destructive actions while keeping basic local readings and the
-preview available:
-
-```powershell
-.\LCDSirPlus.exe --safe-mode
-```
-
-Explicit Discord authorization and credential-removal commands remain available
-in safe mode. See the [security guide](SECURITY.md) before sharing diagnostics or
-changing hardware-related services.
-
-## Update Or Remove
-
-Exit LCDSirPlus before updating. Run a newer installer with the same scope, or
-replace the files in a portable folder. Settings under `%LOCALAPPDATA%` are kept
-when an installed copy is removed; the manual explains how to remove them.
-
-## Documentation
-
-- [Instruction manual](docs/INSTRUCTION-MANUAL.md)
-- [PDF manual](docs/LCDSirPlus-Instruction-Manual.pdf)
-- [Configuration reference](docs/CONFIGURATION.md)
-- [Button option reference](modules.md)
-- [Security guide](SECURITY.md)
-- [Release notes](RELEASE-NOTES.md)
-- [MIT license](LICENSE)
-- [Third-party notices](THIRD_PARTY_LICENSES.txt)
+LCDSirPlus is open source under the [MIT license](LICENSE).
