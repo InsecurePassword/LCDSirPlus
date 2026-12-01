@@ -4,23 +4,19 @@
 
 Glance at frame times, temperatures, or your headset battery without switching
 away from your game. Use the four buttons under the G13 screen to cycle through
-the readings you care about. No G13? The desktop preview shows the same
+the readings you care about. No G13 but want to see what it does? The desktop preview shows the same
 dashboard and lets you click through the readings without stealing keyboard focus.
+
+
 
 [Downloads](https://github.com/InsecurePassword/LCDSirPlus/releases) · [Full user manual](docs/INSTRUCTION-MANUAL.md) · [Display options](modules.md)
 
 ## What you can put on the screen
 
-- **Game performance:** Live FPS, 1% and 0.1% lows, frame-time graphs, session
-  time, and stutter counts. FPS tracking uses PresentMon, included in the package.
-- **PC monitoring:** CPU and GPU load, RAM and video memory, disk activity,
-  temperatures, power, fan speed, and pump readings. See what's happening now
-  or use 30-second graphs to see what just changed.
-- **Network and audio:** Upload and download rates, optional ping, jitter and
-  packet loss, plus volume and microphone mute status.
-- **Battery and voice chat:** Battery status for supported SteelSeries
-  Arctis and GameBuds wireless receivers and Xbox-compatible controllers.
-  Connect Discord to see who's talking in your voice channel.
+- **Game performance:** Live FPS, 1% and 0.1% lows, frame-time graphs, session time, and stutter counts.  FPS tracking uses PresentMon, included in the package.
+- **PC monitoring:** CPU and GPU load, RAM and video memory, disk activity, temperatures, power, and other readings.  See what's happening in real time without cluttering your monitor, or use 30-second graphs to see what just changed.
+- **Network and audio:** Upload and download rates, optional ping, jitter and packet loss, plus volume and microphone mute status.
+- **Battery and voice chat:** Battery status for supported SteelSeries Arctis and GameBuds wireless receivers and Xbox-compatible controllers.  Connect Discord to see who's talking in your voice channel.
 
 ## Get started
 
