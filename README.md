@@ -7,7 +7,7 @@ away from your game. Use the four buttons under the G13 screen to cycle through
 the readings you care about. No G13 but want to see what it does? The desktop preview shows the same
 dashboard and lets you click through the readings without stealing keyboard focus.
 
-
+Designed as a replacement to LCDSirReal for newer hardware, this project rebuilds its core and capabilities from the ground up.  It maintains the same display and configuration capabilities, allowing previous users of LCDSirReal to easily switch over without learning an entirely new tool.  
 
 [Downloads](https://github.com/InsecurePassword/LCDSirPlus/releases) · [Full user manual](docs/INSTRUCTION-MANUAL.md) · [Display options](modules.md)
 
@@ -59,6 +59,16 @@ left-click the slot in the preview. Right-click the preview slot to go back.
 Save the file and valid changes take effect while LCDSirPlus is running.
 If a reading shows `N/A`, check its requirements in the
 [display option guide](modules.md).
+
+More advanced configuration options are available in the [Configuration reference](docs/CONFIGURATION.md)
+
+## Display options
+
+Multiple top row display options are available:
+
+- CPU/RAM/GPU/VRAM (option 1)
+- CPU/RAM/NET_IN/NET_OUT/GPU/VRAM (option 2)
+- CPU/RAM/NET_IN/NET (option 3 - the original LCDSirReal display configuration)
 
 ## Help and documentation
 
