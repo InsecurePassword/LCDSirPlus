@@ -23,6 +23,7 @@ use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::time::Instant;
 
 pub const STEELSERIES_VID: u16 = 0x1038;
 
@@ -30,6 +31,7 @@ const MAX_VISITED: usize = 256;
 const MAX_CANDIDATES: usize = 64;
 const READ_ATTEMPTS: usize = 5;
 const CANCEL_GRACE_MS: u32 = 25;
+const QUERY_TIMEOUT: &str = "SteelSeries status query timed out";
 const QUERY_ACTIVE: u8 = 1;
 const QUERY_QUARANTINED: u8 = 2;
 
@@ -494,20 +496,22 @@ fn offline() -> Status {
 }
 
 /// Enumerate admitted SteelSeries HID interfaces with full identity details.
-pub fn enumerate() -> Vec<HidInterface> {
+fn enumerate(deadline: Instant) -> Result<Vec<HidInterface>, String> {
+    if Instant::now() >= deadline {
+        return Err(QUERY_TIMEOUT.into());
+    }
     let mut out = Vec::new();
     unsafe {
-        let Ok(hdev) = SetupDiGetClassDevsW(
+        let hdev = SetupDiGetClassDevsW(
             Some(&GUID_DEVINTERFACE_HID),
             None,
             None,
             DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
-        ) else {
-            return out;
-        };
+        )
+        .map_err(|error| format!("enumerate SteelSeries HID interfaces: {error}"))?;
         let mut index = 0u32;
         loop {
-            if !enumeration_has_capacity(index as usize, out.len()) {
+            if Instant::now() >= deadline || !enumeration_has_capacity(index as usize, out.len()) {
                 break;
             }
             let mut iface = SP_DEVICE_INTERFACE_DATA {
@@ -523,6 +527,9 @@ pub fn enumerate() -> Vec<HidInterface> {
             let Some(path) = interface_path(hdev, &iface) else {
                 continue;
             };
+            if Instant::now() >= deadline {
+                break;
+            }
             let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
             let Ok(handle) = CreateFileW(
                 PCWSTR::from_raw(wide.as_ptr()),
@@ -535,14 +542,21 @@ pub fn enumerate() -> Vec<HidInterface> {
             ) else {
                 continue;
             };
-            if let Some(info) = inspect(handle, path).filter(|info| profile_for(info).is_some()) {
-                out.push(info);
+            if Instant::now() < deadline {
+                if let Some(info) = inspect(handle, path).filter(|info| profile_for(info).is_some())
+                {
+                    out.push(info);
+                }
             }
             let _ = CloseHandle(handle);
         }
         let _ = SetupDiDestroyDeviceInfoList(hdev);
     }
-    out
+    if Instant::now() >= deadline {
+        Err(QUERY_TIMEOUT.into())
+    } else {
+        Ok(out)
+    }
 }
 
 fn enumeration_has_capacity(visited: usize, admitted: usize) -> bool {
@@ -633,12 +647,15 @@ pub fn parse_interface_number(path: &str) -> i32 {
 
 /// One bounded status query: rank, then try each exact candidate under one deadline.
 pub fn query(timeout: std::time::Duration) -> Result<Status, String> {
+    let deadline = Instant::now() + timeout;
     let _guard = QUERY_GATE.enter().map_err(|error| error.message())?;
-    let candidates = rank_candidates(enumerate());
+    let candidates = rank_candidates(enumerate(deadline)?);
+    if Instant::now() >= deadline {
+        return Err(QUERY_TIMEOUT.into());
+    }
     let Some(_best) = candidates.first() else {
         return Err("compatible SteelSeries wireless receiver not found".into());
     };
-    let deadline = std::time::Instant::now() + timeout;
     probe_candidates(&QUERY_GATE, &candidates, deadline, probe)
 }
 
@@ -655,6 +672,9 @@ fn probe_candidates(
                 return Err(GateError::Quarantined.message().into());
             }
             return Err(last_error);
+        }
+        if Instant::now() >= deadline {
+            return Err(QUERY_TIMEOUT.into());
         }
         match probe_candidate(candidate, deadline) {
             Ok(status) => return Ok(status),
@@ -1063,7 +1083,7 @@ mod tests {
     #[test]
     fn candidate_fallback_obeys_quarantine_state() {
         let candidates = [matching(PROFILES[0]), matching(PROFILES[1])];
-        let deadline = std::time::Instant::now();
+        let deadline = Instant::now() + std::time::Duration::from_secs(60);
 
         let gate = QueryGate::new();
         let _query = gate.enter().unwrap();
@@ -1178,13 +1198,16 @@ mod tests {
         let _guard = QUERY_GATE
             .enter()
             .expect("SteelSeries query gate unavailable");
-        let mut exact = enumerate().into_iter().filter(|info| {
-            info.vid == STEELSERIES_VID
-                && info.pid == 0x2212
-                && info.interface_number == 3
-                && info.usage_page == 0xFFC0
-                && info.usage == 1
-        });
+        let mut exact = enumerate(Instant::now() + std::time::Duration::from_secs(2))
+            .unwrap()
+            .into_iter()
+            .filter(|info| {
+                info.vid == STEELSERIES_VID
+                    && info.pid == 0x2212
+                    && info.interface_number == 3
+                    && info.usage_page == 0xFFC0
+                    && info.usage == 1
+            });
         let target = exact
             .next()
             .expect("exact 1038:2212 MI3 FFC0:1 HID interface not present");
@@ -1392,5 +1415,16 @@ mod tests {
         );
         assert_eq!(parse_interface_number(r"\\?\hid#vid_1038&pid_2212#abc"), -1);
         assert_eq!(parse_interface_number(r"\\?\hid#pid_2212&mi_zz#abc"), -1);
+    }
+
+    #[test]
+    fn expired_headset_query_does_not_enumerate_interfaces() {
+        assert_eq!(enumerate(Instant::now()).unwrap_err(), QUERY_TIMEOUT);
+        let gate = QueryGate::new();
+        let _query = gate.enter().unwrap();
+        let expired = probe_candidates(&gate, &[matching(PROFILES[0])], Instant::now(), |_, _| {
+            panic!("no candidate should be opened after the deadline")
+        });
+        assert_eq!(expired.unwrap_err(), QUERY_TIMEOUT);
     }
 }

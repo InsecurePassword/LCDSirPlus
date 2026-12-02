@@ -56,7 +56,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use super::{LossCause, LossError};
 
+mod census;
+
 const LCD_TYPE_MONO: i32 = 1;
+const IDLE_DISPLAY_REFRESH: Duration = Duration::from_millis(250);
 const CALL_TIMEOUT: Duration = Duration::from_secs(3);
 const PIXELS: usize = crate::model::WIDTH * crate::model::HEIGHT;
 const EXPECTED_SIGNER_ORGANIZATION: &str = "Logitech Inc";
@@ -95,12 +98,8 @@ static RECOVERY_BLOCKED: AtomicBool = AtomicBool::new(false);
 /// Trust-pipeline circuit openings set `RECOVERY_BLOCKED` beside the flag,
 /// never this, so the resolver only ever resolves the quarantine class.
 static OWNER_QUARANTINED: AtomicBool = AtomicBool::new(false);
-/// Fresh-owner recovery state machine, ticked once per ladder pass by
-/// `try_circuit_recovery` (one tick per pass, so no action is ever faster
-/// than the configured reconnect cadence).
+/// Tracks the quarantined and detached SDK owners across reconnect passes.
 static CIRCUIT_RECOVERY: Mutex<CircuitRecovery> = Mutex::new(CircuitRecovery {
-    responsive_ticks: 0,
-    attempts: 0,
     in_flight: 0,
     window_generation: NO_OWNER,
     detached: 0,
@@ -108,13 +107,6 @@ static CIRCUIT_RECOVERY: Mutex<CircuitRecovery> = Mutex::new(CircuitRecovery {
     bound_reported: false,
 });
 
-/// Consecutive device-present + LCore-responsive ticks required before the
-/// first fresh-open attempt (N=3, config-free).
-const RECOVERY_PROBE_TICKS: usize = 3;
-/// Cap of the exponential attempt gap, in consecutive ticks: 16 × N, so a
-/// permanently failing resolver stops attempting after 48 ladder passes
-/// between attempts at any cadence.
-const RECOVERY_ATTEMPT_GAP_CAP_TICKS: usize = 48;
 /// F-REC-2 (WO-U46A P2): the resource bound on simultaneously RETAINED
 /// detached owner threads. A detached owner is not free memory: it keeps its
 /// worker thread (a 1 MiB default stack reservation), its half of the
@@ -131,7 +123,7 @@ const RECOVERY_ATTEMPT_GAP_CAP_TICKS: usize = 48;
 /// live shape band is 20-25 threads / 478 handles) = +~35% threads, 8 MiB of
 /// stack reservation = ~17% of the live private set, ~56 handles = +~12%, and
 /// ~56 KB of queued payloads. Reaching the bound takes at least 8 native
-/// timeouts, each gated by the `3 << attempts` / 48-tick backoff, so it marks
+/// timeouts, paced by the backend worker's reconnect backoff, so it marks
 /// a genuinely pathological device, not a transient: the 54984 incident class
 /// (unbounded accumulation, process live until reboot) is what the frozen
 /// saturating counter (`src/backends/sdk.rs:120`/`src/backends/sdk.rs:146` on
@@ -171,10 +163,6 @@ const DETACHED_OWNER_BOUND_AUDIT: &str = "Logitech SDK recovery suspended: 8 det
 
 #[derive(Default)]
 struct CircuitRecovery {
-    /// Consecutive ticks that saw the device present AND LCore responsive.
-    responsive_ticks: usize,
-    /// Fresh-open attempts spent in this episode.
-    attempts: usize,
     /// The recovery window: at most ONE quarantined owner (slot exclusivity,
     /// WO-U45A-FIX binding amendment). `quarantine` registers the slot by
     /// assignment, it never stacks, so a second poisoning of the fresh owner
@@ -217,7 +205,6 @@ impl CircuitRecovery {
     fn quarantine(&mut self, generation: u64) {
         self.in_flight = 1;
         self.window_generation = generation;
-        self.responsive_ticks = 0;
     }
 
     /// The resolver took the slot away from a live owner: that thread is
@@ -268,7 +255,7 @@ impl CircuitRecovery {
     }
 
     /// The episode is over: the EPISODE shape resets to the shipped baseline -
-    /// window identity, streak, attempts and the report latch. WO-U46G item 2
+    /// window identity and the report latch. WO-U46G item 2
     /// (audit finding #18): the detached-owner census is the process's resource
     /// ledger, not episode state, so it is KEPT. A displaced owner whose native
     /// call never returns is retained memory for the life of the process
@@ -288,45 +275,9 @@ impl CircuitRecovery {
         };
     }
 
-    /// One ladder tick. Returns true only on the tick that authorizes the
-    /// one fresh-open attempt: the streak must be unbroken (`device-present`
-    /// and responsive every tick; any miss restarts it), the recovery window
-    /// may hold at most ONE quarantined owner (cap = 1), the detached-owner
-    /// census must be under the bound (F-REC-2: at the cap the resolver fails
-    /// closed), and the gap between attempts grows exponentially, bounded, in
-    /// ladder ticks - the `telemetry::backoff_interval` shape on the ladder's
-    /// own clock.
-    ///
-    /// WO-U46G item 1 (audit finding #1): the authorization is EPISODE-scoped,
-    /// not window-scoped. The caller has already proven the episode
-    /// (`CIRCUIT_OPEN` + `OWNER_QUARANTINED` + not `RECOVERY_BLOCKED`,
-    /// `src/backends/sdk.rs:363`), so a window that is OCCUPIED (the owner's
-    /// call has not returned) and a window that is EMPTY (the owner's late
-    /// NON-health reply ran its self-retire tail, `:235`, while the circuit
-    /// stayed open) are the same sick device: the shipped gate
-    /// (`in_flight != 1`) made that second shape permanent - the tick never
-    /// fired again, the resolver returned `None`, and the circuit-open refusal
-    /// ran for every mode until the process restarted. The close rule is
-    /// untouched: only a health round-trip from the current generation ends an
-    /// episode (`circuit_closed_on_health`, `src/backends/sdk.rs:344`), so
-    /// authorizing an empty window can never declare recovery on its own.
-    fn tick(&mut self, present: bool, responsive: bool) -> bool {
-        if !present || !responsive {
-            self.responsive_ticks = 0;
-            return false;
-        }
-        self.responsive_ticks += 1;
-        if self.in_flight > 1 || self.bound_hit() {
-            return false;
-        }
-        let gap =
-            (RECOVERY_PROBE_TICKS << self.attempts.min(15)).min(RECOVERY_ATTEMPT_GAP_CAP_TICKS);
-        if self.responsive_ticks < gap {
-            return false;
-        }
-        self.attempts += 1;
-        self.responsive_ticks = 0;
-        true
+    fn can_retry(&self) -> bool {
+        // A late return can leave the window empty while the circuit is still open.
+        self.in_flight <= 1 && !self.bound_hit()
     }
 
     // The identity-free seams of the frozen 45a scenario set (WO-U46A): the
@@ -360,15 +311,25 @@ fn next_owner_generation() -> u64 {
     SDK_OWNER_GENERATION.fetch_add(1, Ordering::SeqCst) + 1
 }
 
+fn active_sdk_owner() -> u64 {
+    SDK_OWNER_ACTIVE.load(Ordering::Acquire)
+}
+
 /// Quarantine bookkeeping beside the circuit flag: the episode marker plus the
 /// in-flight window registration, registered at most once per abandoned
 /// session (a drain of timed-out calls on one owner counts one owner, not
 /// many) and under that owner's OWN generation, so the window is homed on the
 /// session that is actually in flight (F-REC-3, WO-U46A P1).
 fn owner_quarantined(abandoned: &AtomicBool, generation: u64) {
+    let mut recovery = CIRCUIT_RECOVERY.lock().unwrap();
+    let active = active_sdk_owner();
+    if active != NO_OWNER && active != generation {
+        return;
+    }
+    // A timed-out owner can retire before the caller records the timeout.
     OWNER_QUARANTINED.store(true, Ordering::Release);
-    if !abandoned.swap(true, Ordering::AcqRel) {
-        CIRCUIT_RECOVERY.lock().unwrap().quarantine(generation);
+    if active == generation && !abandoned.swap(true, Ordering::AcqRel) {
+        recovery.quarantine(generation);
     }
 }
 
@@ -387,43 +348,48 @@ fn circuit_closed_on_health() {
     }
 }
 
-/// The fresh-owner resolver for a quarantine episode (F-REC-1), called by
-/// the ladder's `open_physical` at the head of its circuit-open refusal, so
-/// the refusal row shape and the 1/min cadence stay verbatim. One tick per
-/// pass: presence via the existing LCore identity discovery, responsiveness
-/// via the existing RC-3 bounded read-only probe (LCore is never touched),
-/// then the machine's authorization. Returns Some only when a fresh owner
-/// session opened; its first health-publishing round-trip closes the circuit
-/// (WO-U46A P3 - the close/shutdown completion is not health), and the
-/// worker's existing `Connected`/`PhysicalHealthy` publications are the
-/// recovery publish.
+/// Try one trusted open per reconnect pass. LCore can serve the SDK without
+/// a visible window; only an SDK device round-trip can confirm recovery.
 pub fn try_circuit_recovery(friendly_name: &str) -> Option<SdkDevice> {
+    try_circuit_recovery_with(lcore, |owner| {
+        open_session(owner, friendly_name, next_owner_generation(), true)
+    })
+}
+
+fn try_circuit_recovery_with<T>(
+    discover: impl FnOnce() -> Result<Option<LCore>, String>,
+    open: impl FnOnce(&LCore) -> Result<T, LossError>,
+) -> Option<T> {
     if !CIRCUIT_OPEN.load(Ordering::Acquire)
         || !OWNER_QUARANTINED.load(Ordering::Acquire)
         || recovery_blocked()
     {
         return None;
     }
-    let owner = match lcore() {
-        Ok(Some(owner)) => owner,
-        _ => {
-            CIRCUIT_RECOVERY.lock().unwrap().tick(false, false);
+    let (can_retry, report_bound) = {
+        let mut recovery = CIRCUIT_RECOVERY.lock().unwrap();
+        (recovery.can_retry(), recovery.take_bound_report())
+    };
+    if report_bound {
+        crate::log_warn!("{DETACHED_OWNER_BOUND_AUDIT}");
+    }
+    if !can_retry {
+        return None;
+    }
+    let owner = match discover() {
+        Ok(owner) => owner?,
+        Err(error) => {
+            crate::log_warn!("Logitech SDK reconnect discovery failed: {error}");
             return None;
         }
     };
-    let responsive = classify_lcore(true, probe_aliveness(&mut NativeAliveness, owner.pid))
-        == LcoreClass::Responsive;
-    let authorized = CIRCUIT_RECOVERY.lock().unwrap().tick(true, responsive);
-    // F-REC-2 (WO-U46A P2): the bound diagnostic is ONE recorded line per
-    // reaching of the bound, taken from the machine latch with no lock held,
-    // on the ladder's own cadence (never per tick, never per attempt).
-    if CIRCUIT_RECOVERY.lock().unwrap().take_bound_report() {
-        crate::log_warn!("{DETACHED_OWNER_BOUND_AUDIT}");
+    match open(&owner) {
+        Ok(device) => Some(device),
+        Err(error) => {
+            crate::log_warn!("Logitech SDK reconnect attempt failed: {error}");
+            None
+        }
     }
-    if !authorized {
-        return None;
-    }
-    open_session(&owner, friendly_name, next_owner_generation(), true).ok()
 }
 
 pub fn circuit_open() -> bool {
@@ -432,6 +398,16 @@ pub fn circuit_open() -> bool {
 
 pub fn recovery_blocked() -> bool {
     RECOVERY_BLOCKED.load(Ordering::Acquire)
+}
+
+fn reject_owner_trust(generation: u64, open_circuit: bool) {
+    let _recovery = CIRCUIT_RECOVERY.lock().unwrap();
+    if active_sdk_owner() == generation {
+        RECOVERY_BLOCKED.store(true, Ordering::Release);
+        if open_circuit {
+            CIRCUIT_OPEN.store(true, Ordering::Release);
+        }
+    }
 }
 
 /// Take the active-owner claim for a NEW generation (the normal open path).
@@ -457,11 +433,16 @@ fn claim_sdk_owner() -> Result<u64, LossError> {
 /// generation. The generation it displaces is registered in the detached
 /// census BY IDENTITY, so only that owner's own return can release it
 /// (F-REC-3). An empty slot displaces nobody: no census entry is invented.
-fn claim_sdk_owner_for_recovery(generation: u64) {
+fn claim_sdk_owner_for_recovery(generation: u64) -> bool {
+    let mut recovery = CIRCUIT_RECOVERY.lock().unwrap();
+    if recovery_blocked() || !recovery.can_retry() {
+        return false;
+    }
     let displaced = SDK_OWNER_ACTIVE.swap(generation, Ordering::AcqRel);
     if displaced != NO_OWNER {
-        CIRCUIT_RECOVERY.lock().unwrap().detach(displaced);
+        recovery.detach(displaced);
     }
+    true
 }
 
 /// The ONLY writer that clears the active-owner claim, and only for the
@@ -481,9 +462,9 @@ fn release_sdk_owner(generation: u64) -> bool {
 /// owner's return is a no-op on the live owner's window, census entry,
 /// headroom and claim.
 fn owner_self_retire(abandoned: &AtomicBool, generation: u64) {
-    if abandoned.swap(false, Ordering::AcqRel) {
-        CIRCUIT_RECOVERY.lock().unwrap().retire(generation);
-    }
+    let mut recovery = CIRCUIT_RECOVERY.lock().unwrap();
+    abandoned.store(false, Ordering::Release);
+    recovery.retire(generation);
     release_sdk_owner(generation);
 }
 
@@ -1522,11 +1503,25 @@ struct Native {
     background: SetBackground,
     update: Update,
     shutdown_fn: Shutdown,
+    last_display_update: Option<Instant>,
     _pinned: PinnedSdk,
 }
 
+fn idle_display_refresh_due(last: Option<Instant>, now: Instant) -> bool {
+    last.is_none_or(|last| now.saturating_duration_since(last) >= IDLE_DISPLAY_REFRESH)
+}
+
 impl Native {
-    unsafe fn load(pinned: PinnedSdk, friendly_name: &str) -> Result<Self, LossError> {
+    unsafe fn refresh_display(&mut self) {
+        (self.update)();
+        self.last_display_update = Some(Instant::now());
+    }
+
+    unsafe fn load(
+        pinned: PinnedSdk,
+        friendly_name: &str,
+        generation: u64,
+    ) -> Result<Self, LossError> {
         let path_wide = wide(&pinned.path);
         let library = LoadLibraryExW(
             PCWSTR(path_wide.as_ptr()),
@@ -1545,8 +1540,7 @@ impl Native {
         let module_len = GetModuleFileNameW(library, &mut module_path) as usize;
         if module_len == 0 || module_len >= module_path.len() {
             let _ = FreeLibrary(library);
-            CIRCUIT_OPEN.store(true, Ordering::Release);
-            RECOVERY_BLOCKED.store(true, Ordering::Release);
+            reject_owner_trust(generation, true);
             return Err(LossError::new(
                 LossCause::CircuitOpen,
                 "loaded SDK module path is unavailable; circuit opened".into(),
@@ -1557,8 +1551,7 @@ impl Native {
             Ok(file) => file,
             Err(error) => {
                 let _ = FreeLibrary(library);
-                CIRCUIT_OPEN.store(true, Ordering::Release);
-                RECOVERY_BLOCKED.store(true, Ordering::Release);
+                reject_owner_trust(generation, true);
                 return Err(LossError::new(
                     LossCause::CircuitOpen,
                     format!("loaded SDK module cannot be pinned: {error}; circuit opened"),
@@ -1567,8 +1560,7 @@ impl Native {
         };
         if let Err(error) = require_same_identity(&pinned.dll.identity, &loaded.identity) {
             let _ = FreeLibrary(library);
-            CIRCUIT_OPEN.store(true, Ordering::Release);
-            RECOVERY_BLOCKED.store(true, Ordering::Release);
+            reject_owner_trust(generation, true);
             return Err(LossError::new(
                 LossCause::CircuitOpen,
                 format!("{error}; circuit opened"),
@@ -1595,6 +1587,7 @@ impl Native {
             background: proc!("LogiLcdMonoSetBackground", SetBackground),
             update: proc!("LogiLcdUpdate", Update),
             shutdown_fn: proc!("LogiLcdShutdown", Shutdown),
+            last_display_update: None,
             _pinned: pinned,
         };
         let friendly: Vec<u16> = friendly_name.encode_utf16().chain(Some(0)).collect();
@@ -1617,11 +1610,15 @@ impl Runtime for Native {
                     if frame.len() != PIXELS || (self.background)(frame.as_ptr()) == 0 {
                         return Reply::Error("LogiLcdMonoSetBackground returned false".into());
                     }
-                    (self.update)();
+                    self.refresh_display();
                     Reply::Unit
                 }
                 Request::Poll => {
-                    (self.update)();
+                    // The SDK refreshes the LCD separately from the button and
+                    // connection queries, which still run on every poll.
+                    if idle_display_refresh_due(self.last_display_update, Instant::now()) {
+                        self.refresh_display();
+                    }
                     Reply::Poll {
                         connected: (self.connected)(LCD_TYPE_MONO) != 0,
                         buttons: [1, 2, 4, 8].map(|mask| (self.button)(mask) != 0),
@@ -1680,6 +1677,7 @@ struct Envelope {
 }
 
 pub struct SdkDevice {
+    owner_watch: Option<census::ConnectedOwner>,
     requests: Option<SyncSender<Envelope>>,
     /// EC-2: the session-owned submit payload. A single producer (the backend
     /// worker thread) fills it and moves it into the request; the owner thread
@@ -1731,9 +1729,16 @@ fn open_session(
     generation: u64,
     quarantined_owner_allowed: bool,
 ) -> Result<SdkDevice, LossError> {
-    if quarantined_owner_allowed {
-        claim_sdk_owner_for_recovery(generation);
+    if quarantined_owner_allowed && !claim_sdk_owner_for_recovery(generation) {
+        return Err(LossError::new(
+            LossCause::CircuitOpen,
+            "Logitech SDK recovery is blocked by trust or owner limits".into(),
+        ));
     }
+    let owner_watch = census::ConnectedOwner::new(owner.pid).map_err(|error| {
+        owner_self_retire(&AtomicBool::new(false), generation);
+        LossError::new(LossCause::ProbeFail, error)
+    })?;
     let expected_owner = owner.clone();
     let friendly_name = friendly_name.to_string();
     let abandoned = Arc::new(AtomicBool::new(false));
@@ -1748,9 +1753,7 @@ fn open_session(
                     if current.pid == expected_owner.pid && current.path == expected_owner.path =>
                 {
                     discover_pinned(&current)
-                        .inspect_err(|_| {
-                            RECOVERY_BLOCKED.store(true, Ordering::Release);
-                        })
+                        .inspect_err(|_| reject_owner_trust(generation, false))
                         .map_err(|error| LossError::new(LossCause::ProbeFail, error))
                 }
                 Ok(_) => Err(LossError::new(
@@ -1759,7 +1762,7 @@ fn open_session(
                 )),
                 Err(error) => Err(LossError::new(LossCause::ProbeFail, error)),
             };
-            match result.and_then(|pinned| Native::load(pinned, &friendly_name)) {
+            match result.and_then(|pinned| Native::load(pinned, &friendly_name, generation)) {
                 Ok(native) => {
                     let _ = ready_tx.send(Ok(()));
                     owner_loop(Box::new(native), receiver);
@@ -1781,7 +1784,7 @@ fn open_session(
             owner_self_retire(&closure_abandoned, generation);
         });
     if let Err(error) = spawn {
-        release_sdk_owner(generation);
+        owner_self_retire(&abandoned, generation);
         return Err(LossError::new(
             LossCause::ProbeFail,
             format!("spawn Logitech SDK owner: {error}"),
@@ -1789,7 +1792,8 @@ fn open_session(
     }
     match wait_ready(&ready_rx, CALL_TIMEOUT) {
         Ok(()) => {
-            let device = SdkDevice {
+            let mut device = SdkDevice {
+                owner_watch: Some(owner_watch),
                 requests: Some(requests),
                 payload: Mutex::new(None),
                 abandoned,
@@ -1803,10 +1807,11 @@ fn open_session(
                         std::thread::sleep(Duration::from_millis(750));
                     }
                     Ok((false, _)) => {
+                        device.close(false)?;
                         return Err(LossError::new(
                             LossCause::DeviceAbsent,
                             "Logitech SDK monochrome LCD did not connect within 5 seconds".into(),
-                        ))
+                        ));
                     }
                     Err(error) => return Err(error),
                 }
@@ -1816,19 +1821,22 @@ fn open_session(
             // The `wait_ready` timeout quarantines the owner thread that is
             // still running the trusted init: register the episode beside
             // its circuit store, under this session's generation.
-            OWNER_QUARANTINED.store(true, Ordering::Release);
-            if !abandoned.swap(true, Ordering::AcqRel) {
-                CIRCUIT_RECOVERY.lock().unwrap().quarantine(generation);
-            }
+            owner_quarantined(&abandoned, generation);
             Err(error)
         }
     }
 }
 
 impl SdkDevice {
+    pub(super) fn owner_changed(&mut self) -> Result<bool, String> {
+        self.owner_watch
+            .as_mut()
+            .expect("a connected native SDK session has an owner census")
+            .changed()
+    }
+
     /// WO-U46A P3: the circuit-close semantics. Health is a DEVICE ROUND-TRIP -
-    /// a poll (`Reply::Poll`: `LogiLcdUpdate`, `LogiLcdIsConnected` and
-    /// `LogiLcdIsButtonPressed` all returned) or a finished display update
+    /// a connected poll (`Reply::Poll` with `connected: true`) or a finished display update
     /// (`Reply::SubmitDone`: `LogiLcdMonoSetBackground` + `LogiLcdUpdate`
     /// returned and the payload buffer was released) - completed by the owner
     /// that CURRENTLY holds the active-owner claim (`self.generation` equals
@@ -1846,10 +1854,15 @@ impl SdkDevice {
     /// slot is empty) is the shipped test shape and stays authorized.
     fn is_device_health(&self, reply: &Reply) -> bool {
         match reply {
-            Reply::Poll { .. } | Reply::SubmitDone(_) => {
-                SDK_OWNER_ACTIVE.load(Ordering::Acquire) == self.generation
+            Reply::Poll {
+                connected: true, ..
             }
-            Reply::Unit | Reply::Error(_) => false,
+            | Reply::SubmitDone(_) => active_sdk_owner() == self.generation,
+            Reply::Poll {
+                connected: false, ..
+            }
+            | Reply::Unit
+            | Reply::Error(_) => false,
         }
     }
 
@@ -1893,7 +1906,7 @@ impl SdkDevice {
                 }
             }
         }
-        match reply_rx.recv_timeout(timeout) {
+        match reply_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             Ok(reply) => {
                 // WO-U46A P3: a completed native call is not automatically
                 // device recovery. Only a health-publishing round-trip
@@ -1977,6 +1990,11 @@ impl SdkDevice {
     }
 
     pub fn close(&mut self, blank: bool) -> Result<(), LossError> {
+        if self.abandoned.load(Ordering::Acquire) {
+            // The owner will shut down after its current call returns and the queue drains.
+            self.requests.take();
+            return Ok(());
+        }
         let reply = self.call(Request::Close { blank });
         self.requests.take();
         match reply? {
@@ -2130,6 +2148,21 @@ mod tests {
         fn pe(&self, _path: &Path) -> Result<(), String> {
             self.pe.then_some(()).ok_or_else(|| "bad PE".into())
         }
+    }
+
+    #[test]
+    fn idle_sdk_refresh_is_immediate_on_open_then_waits_until_the_display_deadline() {
+        let last = Instant::now();
+        assert!(idle_display_refresh_due(None, last));
+        assert!(!idle_display_refresh_due(Some(last), last));
+        assert!(!idle_display_refresh_due(
+            Some(last),
+            last + IDLE_DISPLAY_REFRESH - Duration::from_nanos(1),
+        ));
+        assert!(idle_display_refresh_due(
+            Some(last),
+            last + IDLE_DISPLAY_REFRESH,
+        ));
     }
 
     #[test]
@@ -2481,7 +2514,7 @@ mod tests {
     ///   overwritten before it is read. No scenario uses poison itself as the tested signal.
     /// * NO SELF-POISONING: a `MutexGuard` dropped while a panic unwinds re-poisons the mutex,
     ///   and the PRODUCTION acquisition sites (the 8 rows of the 46a audit: `quarantine`,
-    ///   `circuit_closed_on_health`, the three resolver ticks, `detach`, `retire`, the
+    ///   `circuit_closed_on_health`, the resolver, `detach`, `retire`, the
     ///   `open_session` dispatch site) all `unwrap()`. So a test that asserts while holding
     ///   the guard aborts every later scenario - in production code as well, which is the
     ///   registered ~13-row cascade. Callers therefore take a SNAPSHOT, let the guard drop at
@@ -2521,6 +2554,7 @@ mod tests {
         });
         let mut device = SdkDevice {
             requests: Some(requests),
+            owner_watch: None,
             payload: Mutex::new(None),
             abandoned: Arc::new(AtomicBool::new(false)),
             generation: NO_OWNER,
@@ -2772,6 +2806,7 @@ mod tests {
         let owner = std::thread::spawn(move || owner_loop(Box::new(recorder), owner_rx));
         let mut device = SdkDevice {
             requests: Some(dev_tx),
+            owner_watch: None,
             payload: Mutex::new(None),
             abandoned: Arc::new(AtomicBool::new(false)),
             generation: NO_OWNER,
@@ -2813,6 +2848,7 @@ mod tests {
         let worker = std::thread::spawn(move || owner_loop(Box::new(recorder), rx));
         let mut transport = PhysicalDevice::Sdk(SdkDevice {
             requests: Some(tx),
+            owner_watch: None,
             payload: Mutex::new(None),
             abandoned: Arc::new(AtomicBool::new(false)),
             generation: NO_OWNER,
@@ -2885,6 +2921,7 @@ mod tests {
         let thread = std::thread::spawn(move || owner_loop(Box::new(recorder), rx));
         let mut device = SdkDevice {
             requests: Some(tx),
+            owner_watch: None,
             payload: Mutex::new(None),
             abandoned: Arc::new(AtomicBool::new(false)),
             generation: NO_OWNER,
@@ -3037,10 +3074,8 @@ mod tests {
         ));
     }
 
-    // WO-U45A-REC-RECOVERY seams: the fresh-owner recovery machine is pure
-    // (driven ticks; no clock, no real discovery, no probe of a live LCore),
-    // and the guarded scenarios below take `circuit_scenario_guard()` per
-    // the R-1 standing contract because they write the circuit statics.
+    // The guarded scenarios take `circuit_scenario_guard()` because they write
+    // the circuit statics; injected discovery and opens never touch LCore.
 
     /// Scenario-normalizing reset of the circuit episode state. Guarded
     /// callers only: it writes the circuit family - WO-U46A P1 extends the
@@ -3063,105 +3098,22 @@ mod tests {
     }
 
     #[test]
-    fn fresh_open_authorizes_after_three_responsive_present_ticks_and_caps_at_one() {
-        // Design floor (1)+(2): N=3 consecutive device-present AND
-        // LCore-responsive ticks authorize ONE fresh-open attempt, and the
-        // quarantined-owner cap is 1: a second owner in flight closes the
-        // window until one self-retires.
-        let mut machine = CircuitRecovery::default();
-        machine.quarantined();
-        assert!(!machine.tick(true, true), "tick 1 of 3");
-        assert!(!machine.tick(true, true), "tick 2 of 3");
-        assert!(
-            machine.tick(true, true),
-            "the third consecutive tick authorizes the one fresh-open attempt"
-        );
-        // WO-U45A-FIX (audit F-1, binding amendment - per-in-flight
-        // invariant): the attempt's own owner times out and quarantines too.
-        // Slot exclusivity keeps the window at ONE quarantined owner (the
-        // displaced thread is counted in the detached census, never in the
-        // window), so the episode RE-ARMS: the grown gap (3 << 1 = 6) refuses
-        // five healthy ticks and the sixth authorizes attempt 2.
-        machine.quarantined();
-        assert_eq!(
-            machine.in_flight, 1,
-            "no overlap: a second quarantine never stacks the window"
-        );
-        for tick in 0..5 {
-            assert!(
-                !machine.tick(true, true),
-                "re-arm: pre-gap tick {tick} refuses, the gap is 3 << 1 = 6"
-            );
-        }
-        assert!(
-            machine.tick(true, true),
-            "a second poisoning re-arms the window: attempt 2 fires on the sixth healthy tick"
-        );
-        // From the reset streak, attempt 3 needs gap 12: eleven refuse,
-        // the twelfth authorizes.
-        for tick in 0..11 {
-            assert!(!machine.tick(true, true), "gap 12: tick {tick} refuses");
-        }
-        assert!(
-            machine.tick(true, true),
-            "the twelfth consecutive tick authorizes attempt 3"
-        );
-    }
-
-    #[test]
-    fn a_not_responsive_or_absent_tick_never_authorizes_and_clears_the_streak() {
-        // Design floor (1) arms: probe-not-responsive => NO attempt;
-        // device-absent => NO attempt. Both clear the streak, so the
-        // attempt window needs N=3 unbroken healthy ticks.
-        let mut machine = CircuitRecovery::default();
-        machine.quarantined();
-        assert!(!machine.tick(true, true));
-        assert!(
-            !machine.tick(true, false),
-            "an unresponsive probe tick never authorizes"
-        );
-        assert!(!machine.tick(true, true), "the streak restarted at 1");
-        assert!(
-            !machine.tick(false, true),
-            "a device-absent tick never authorizes"
-        );
-        assert!(!machine.tick(true, true));
-        assert!(!machine.tick(true, true));
-        assert!(
-            machine.tick(true, true),
-            "three unbroken ticks authorize after the misses"
-        );
-    }
-
-    #[test]
-    fn the_attempt_gap_is_exponential_bounded_and_never_faster_than_the_cadence() {
-        // Design floor (2): attempts follow the provider-outcome backoff
-        // shape (`telemetry::backoff_interval`: doubling, clamped, bounded)
-        // on the ladder's own tick clock, so the span between attempts is
-        // always >= N ladder passes >= the configured reconnect cadence.
-        let mut machine = CircuitRecovery::default();
-        machine.quarantined();
-        let mut previous = 0usize;
-        for attempt in 0..12usize {
-            let gap = (RECOVERY_PROBE_TICKS << attempt).min(RECOVERY_ATTEMPT_GAP_CAP_TICKS);
-            assert!(gap >= RECOVERY_PROBE_TICKS, "never faster than N ticks");
-            assert!(gap <= RECOVERY_ATTEMPT_GAP_CAP_TICKS, "bounded");
-            assert!(
-                gap > previous || gap == RECOVERY_ATTEMPT_GAP_CAP_TICKS,
-                "exponential, then flat at the cap"
-            );
-            previous = gap;
-            for tick in 0..(gap - 1) {
-                assert!(
-                    !machine.tick(true, true),
-                    "attempt {attempt}: pre-gap tick {tick} refuses"
-                );
-            }
-            assert!(
-                machine.tick(true, true),
-                "attempt {attempt}: the gap tick authorizes"
-            );
-        }
+    fn timeout_after_owner_retirement_arms_recovery_without_inventing_an_owner() {
+        let _guard = circuit_scenario_guard();
+        circuit_episode_reset();
+        let generation = claim_sdk_owner().unwrap();
+        let abandoned = AtomicBool::new(false);
+        CIRCUIT_OPEN.store(true, Ordering::Release);
+        owner_self_retire(&abandoned, generation);
+        owner_quarantined(&abandoned, generation);
+        let armed = OWNER_QUARANTINED.load(Ordering::Acquire);
+        let counts = {
+            let state = recovery_lock();
+            (state.in_flight, state.detached)
+        };
+        circuit_episode_reset();
+        assert!(armed);
+        assert_eq!(counts, (0, 0));
     }
 
     #[test]
@@ -3170,19 +3122,14 @@ mod tests {
         machine.quarantined();
         machine.quarantined();
         machine.displaced();
-        machine.tick(true, true);
         machine.recovered();
         assert_eq!(
-            (
-                machine.responsive_ticks,
-                machine.attempts,
-                machine.in_flight
-            ),
-            (0, 0, 0),
-            "a closed circuit starts the next episode from N=3, attempt 0"
+            (machine.in_flight, machine.window_generation),
+            (0, NO_OWNER),
+            "a closed circuit clears the quarantined window"
         );
         // WO-U46G item 2 (the single permitted 45a semantic change): the EPISODE
-        // shape resets - window identity, streak, attempts, latch - and the
+        // shape resets - window identity and latch - and the
         // detached census does NOT, because it is the process's resource
         // ledger: a retained owner leaves only through `retire(g)` on its own
         // retirement (`src/backends/sdk.rs:233`).
@@ -3196,9 +3143,7 @@ mod tests {
             "the retained owner's retirement is what restores the headroom"
         );
         machine.quarantined();
-        assert!(!machine.tick(true, true));
-        assert!(!machine.tick(true, true));
-        assert!(machine.tick(true, true));
+        assert!(machine.can_retry());
     }
 
     #[test]
@@ -3216,6 +3161,7 @@ mod tests {
         let thread = std::thread::spawn(move || owner_loop(Box::new(Fake(calls)), receiver));
         let device = SdkDevice {
             requests: Some(requests),
+            owner_watch: None,
             payload: Mutex::new(None),
             abandoned: Arc::new(AtomicBool::new(false)),
             generation: NO_OWNER,
@@ -3231,11 +3177,11 @@ mod tests {
         );
         let machine = {
             let state = recovery_lock();
-            (state.responsive_ticks, state.attempts, state.in_flight)
+            (state.in_flight, state.window_generation)
         };
         assert_eq!(
             machine,
-            (0, 0, 0),
+            (0, NO_OWNER),
             "the recovery reset the machine to the shipped shape"
         );
         assert!(device.poll().is_ok());
@@ -3263,6 +3209,7 @@ mod tests {
         let thread = std::thread::spawn(move || owner_loop(Box::new(Fake(calls)), receiver));
         let device = SdkDevice {
             requests: Some(requests),
+            owner_watch: None,
             payload: Mutex::new(None),
             abandoned: Arc::new(AtomicBool::new(false)),
             generation: NO_OWNER,
@@ -3336,6 +3283,7 @@ mod tests {
             .expect("the single slot fills behind the gated owner");
         let mut device = SdkDevice {
             requests: Some(requests),
+            owner_watch: None,
             payload: Mutex::new(None),
             abandoned: Arc::new(AtomicBool::new(false)),
             generation: NO_OWNER,
@@ -3363,30 +3311,24 @@ mod tests {
             machine, 1,
             "cap: exactly one in-flight quarantined owner per abandoned session"
         );
-        // The owner returns: release the gate, drain the queued slot, close.
-        // WO-U46A P3 (legitimate 45a extension): the frozen test asserted
-        // "the first successful call through the returning owner closed the
-        // circuit" on that drained `close(true)` completion, which is the
-        // close-only `Reply::Unit` - P3 rules a completed shutdown out of the
-        // health set, so the episode now provably survives it and recovery
-        // lands on the fresh owner's health round-trip below.
+        device
+            .close(true)
+            .expect("releasing a quarantined session does not wait for its owner");
         release_tx
             .try_send(())
             .expect("the gated owner accepted the release");
-        device
-            .close(true)
-            .expect("the drained owner answers the close");
+        thread.join().unwrap();
         assert!(
             circuit_open(),
-            "the close-only completion through the returning owner is not health: the episode stays live"
+            "shutdown by the returning owner cannot confirm recovery"
         );
-        thread.join().unwrap();
         let (fresh_requests, fresh_receiver) = mpsc::sync_channel(1);
         let fresh_calls = Arc::new(Mutex::new(Vec::new()));
         let fresh_thread =
             std::thread::spawn(move || owner_loop(Box::new(Fake(fresh_calls)), fresh_receiver));
         let fresh_device = SdkDevice {
             requests: Some(fresh_requests),
+            owner_watch: None,
             payload: Mutex::new(None),
             abandoned: Arc::new(AtomicBool::new(false)),
             generation: NO_OWNER,
@@ -3406,6 +3348,70 @@ mod tests {
         };
         assert_eq!(machine, 0, "the quarantined owner self-retired cleanly");
         circuit_episode_reset();
+    }
+
+    #[test]
+    fn a_tray_only_sdk_owner_gets_an_open_attempt_on_every_reconnect_pass() {
+        let _guard = circuit_scenario_guard();
+        circuit_episode_reset();
+        CIRCUIT_OPEN.store(true, Ordering::Release);
+        OWNER_QUARANTINED.store(true, Ordering::Release);
+        let owner = LCore {
+            path: PathBuf::from(r"C:\fixture\Logitech Gaming Software\LCore.exe"),
+            pid: 0, // No top-level window can belong to this PID.
+        };
+        assert_eq!(
+            try_circuit_recovery_with(|| Ok(None), |_| panic!("no SDK owner to open")),
+            None::<()>
+        );
+        let mut attempts = 0;
+        for _ in 0..12 {
+            assert_eq!(
+                try_circuit_recovery_with(
+                    || Ok(Some(owner.clone())),
+                    |_| {
+                        attempts += 1;
+                        Err::<(), _>(LossError::new(LossCause::ProbeFail, "not ready".into()))
+                    },
+                ),
+                None
+            );
+        }
+        let recovered = try_circuit_recovery_with(|| Ok(Some(owner)), |_| Ok(()));
+        circuit_episode_reset();
+        assert_eq!(attempts, 12);
+        assert_eq!(recovered, Some(()));
+    }
+
+    #[test]
+    fn reconnect_resumes_on_the_first_pass_after_a_retained_owner_returns() {
+        let _guard = circuit_scenario_guard();
+        circuit_episode_reset();
+        CIRCUIT_OPEN.store(true, Ordering::Release);
+        OWNER_QUARANTINED.store(true, Ordering::Release);
+        let retired = next_owner_generation();
+        {
+            let mut state = recovery_lock();
+            state.detach(retired);
+            for _ in 1..DETACHED_OWNER_BOUND {
+                state.detach(next_owner_generation());
+            }
+        }
+        assert!(!claim_sdk_owner_for_recovery(next_owner_generation()));
+        let owner = LCore {
+            path: PathBuf::new(),
+            pid: 0,
+        };
+        for _ in 0..3 {
+            assert_eq!(
+                try_circuit_recovery_with(|| Ok(Some(owner.clone())), |_| Ok(())),
+                None
+            );
+        }
+        owner_self_retire(&AtomicBool::new(true), retired);
+        let reopened = try_circuit_recovery_with(|| Ok(Some(owner)), |_| Ok(()));
+        circuit_episode_reset();
+        assert_eq!(reopened, Some(()));
     }
 
     #[test]
@@ -3444,12 +3450,12 @@ mod tests {
         );
         let machine = {
             let state = recovery_lock();
-            (state.responsive_ticks, state.attempts, state.in_flight)
+            (state.in_flight, state.window_generation)
         };
         assert_eq!(
             machine,
-            (0, 0, 0),
-            "the refused arms recorded no ticks and consumed no attempts"
+            (0, NO_OWNER),
+            "the refused arms did not register any owner"
         );
         circuit_episode_reset();
     }
@@ -3490,17 +3496,11 @@ mod tests {
         );
     }
 
-    // WO-U45A-FIX (audit F-1, binding amendment) regression set: the
-    // per-in-flight safety invariant - at most ONE quarantined owner in the
-    // recovery window, displaced/detached owner threads counted apart, and
-    // attempts bounded by the existing 3 << attempts / 48-tick backoff.
+    // At most one quarantined owner occupies the recovery window; displaced
+    // owners are counted separately.
 
     #[test]
     fn a_second_unreturning_quarantine_rearms_the_resolver() {
-        // (a) Re-arming after a SECOND poisoning, on per-in-flight
-        // authorization (not any lifetime count): two unreturning owners keep
-        // the window at one owner, so the N=3 trigger fires, and a third
-        // poisoning re-arms again on the grown gap.
         let mut machine = CircuitRecovery::default();
         machine.quarantined();
         machine.quarantined();
@@ -3508,59 +3508,10 @@ mod tests {
             machine.in_flight, 1,
             "authorization reads the window, and the window holds one owner"
         );
-        assert!(!machine.tick(true, true), "tick 1 of 3");
-        assert!(!machine.tick(true, true), "tick 2 of 3");
-        assert!(
-            machine.tick(true, true),
-            "two poisonings, one window: the third healthy tick authorizes the fresh open"
-        );
+        assert!(machine.can_retry());
         machine.quarantined();
-        for tick in 0..5 {
-            assert!(
-                !machine.tick(true, true),
-                "third poisoning: pre-gap tick {tick} refuses, the gap is 3 << 1 = 6"
-            );
-        }
-        assert!(
-            machine.tick(true, true),
-            "a third poisoning re-arms too: attempt 2 fires on the gap tick"
-        );
+        assert!(machine.can_retry());
         assert_eq!(machine.in_flight, 1, "never an overlap, at any poisoning");
-    }
-
-    #[test]
-    fn repeated_healthy_ticks_rearm_at_the_grown_gap_and_never_before() {
-        // (b) Repeated healthy-tick semantics: every authorization resets the
-        // streak, so the next attempt waits the FULL grown gap (3 << attempts,
-        // capped at 48 ticks) - no premature attempt, and that bounded shape
-        // is what keeps a single episode's attempts bounded. Detached owners
-        // are census-only: they never gate a tick.
-        let mut machine = CircuitRecovery::default();
-        machine.quarantined();
-        machine.displaced();
-        machine.displaced();
-        for attempt in 0..6usize {
-            let gap = (RECOVERY_PROBE_TICKS << attempt).min(RECOVERY_ATTEMPT_GAP_CAP_TICKS);
-            for tick in 0..(gap - 1) {
-                assert!(
-                    !machine.tick(true, true),
-                    "attempt {attempt}: pre-gap healthy tick {tick} of {gap} refuses"
-                );
-            }
-            assert!(
-                machine.tick(true, true),
-                "attempt {attempt}: the {gap}th consecutive healthy tick authorizes"
-            );
-        }
-        assert_eq!(machine.attempts, 6, "exactly one attempt per gap");
-        assert_eq!(
-            machine.in_flight, 1,
-            "the window stayed one owner across all six gaps"
-        );
-        assert_eq!(
-            machine.detached, 2,
-            "detached owners never gate authorization, so the gaps ran"
-        );
     }
 
     #[test]
@@ -3596,10 +3547,6 @@ mod tests {
             (0, 1),
             "a thread with no slot retires out of the detached census, not the window"
         );
-        assert!(
-            !machine.tick(true, true),
-            "an empty window is no episode: the resolver authorizes nothing"
-        );
     }
 
     #[test]
@@ -3622,6 +3569,7 @@ mod tests {
         let thread = std::thread::spawn(move || owner_loop(Box::new(Fake(calls)), receiver));
         let device = SdkDevice {
             requests: Some(requests),
+            owner_watch: None,
             payload: Mutex::new(None),
             abandoned: Arc::new(AtomicBool::new(false)),
             generation: NO_OWNER,
@@ -3634,12 +3582,7 @@ mod tests {
         );
         let machine = {
             let state = recovery_lock();
-            (
-                state.responsive_ticks,
-                state.attempts,
-                state.in_flight,
-                state.detached,
-            )
+            (state.in_flight, state.detached)
         };
         // WO-U46G item 2 (declared adaptation): the 45a expectation was
         // `(0, 0, 0, 0)` - the frozen `recovered()` erased the census.
@@ -3648,7 +3591,7 @@ mod tests {
         // process-wide census until it retires.
         assert_eq!(
             machine,
-            (0, 0, 0, 1),
+            (0, 1),
             "the closed episode resets the window; the process-wide census keeps the retained owner"
         );
         let needle = ["log_info!(\"", "{CIRCUIT_RECOVERY_AUDIT}", "\")"].concat();
@@ -3659,12 +3602,7 @@ mod tests {
         );
         let mut machine = CircuitRecovery::default();
         machine.quarantined();
-        assert!(!machine.tick(true, true), "next episode: tick 1 of 3");
-        assert!(!machine.tick(true, true), "next episode: tick 2 of 3");
-        assert!(
-            machine.tick(true, true),
-            "the next episode is re-armable at the shipped N=3 cadence"
-        );
+        assert!(machine.can_retry(), "the next episode is re-armable");
         drop(device);
         thread.join().unwrap();
         circuit_episode_reset();
@@ -3716,7 +3654,13 @@ mod tests {
         // The resolver displaces A: the swap registers A's generation in the
         // detached census and installs B as the claim holder.
         let b_generation = next_owner_generation();
-        claim_sdk_owner_for_recovery(b_generation);
+        assert!(claim_sdk_owner_for_recovery(b_generation));
+        circuit_closed_on_health();
+        reject_owner_trust(a_generation, true);
+        assert!(
+            !recovery_blocked() && !circuit_open(),
+            "late trust failure belongs to A"
+        );
         assert_eq!(
             SDK_OWNER_ACTIVE.load(Ordering::Acquire),
             b_generation,
@@ -3763,10 +3707,14 @@ mod tests {
             LossCause::OwnerConflict,
             "exactly one active claim survives a stale return (the single-opener gate)"
         );
+        reject_owner_trust(b_generation, true);
+        assert!(recovery_blocked() && circuit_open(), "B still fails closed");
+        assert!(!claim_sdk_owner_for_recovery(next_owner_generation()));
         assert!(
             release_sdk_owner(b_generation),
             "the claim's own generation releases it"
         );
+        circuit_episode_reset();
     }
 
     #[test]
@@ -3793,10 +3741,8 @@ mod tests {
             (0, 0),
             "A's retirement released A's own census entry (headroom restored)"
         );
-        assert!(!machine.tick(true, true), "B's episode: tick 1 of 3");
-        assert!(!machine.tick(true, true), "B's episode: tick 2 of 3");
         assert!(
-            machine.tick(true, true),
+            machine.can_retry(),
             "B's episode stays bounded and re-armable after a stale return"
         );
     }
@@ -3832,10 +3778,8 @@ mod tests {
             vec![c_generation],
             "the census keeps exactly the owner that is still retained"
         );
-        assert!(!machine.tick(true, true), "C's episode: tick 1 of 3");
-        assert!(!machine.tick(true, true), "C's episode: tick 2 of 3");
         assert!(
-            machine.tick(true, true),
+            machine.can_retry(),
             "the episode the stale return landed in keeps its authorization"
         );
     }
@@ -3937,7 +3881,7 @@ mod tests {
         assert_eq!(
             flat.matches("SDK_OWNER_ACTIVE.load(").count(),
             1,
-            "the claim has exactly one reader: the health gate"
+            "the health and quarantine gates share one claim reader"
         );
         assert!(
             production.contains("fn release_sdk_owner"),
@@ -4009,22 +3953,7 @@ mod tests {
                 "round {round}: displaced owners land in the separate census"
             );
         }
-        assert!(
-            !machine.tick(true, false),
-            "an unresponsive tick never authorizes, at any census shape"
-        );
-        assert!(
-            !machine.tick(true, true),
-            "post-miss streak: tick 1 of 3 at any census shape under the bound"
-        );
-        assert!(
-            !machine.tick(true, true),
-            "post-miss streak: tick 2 of 3 at any census shape under the bound"
-        );
-        assert!(
-            machine.tick(true, true),
-            "the 45a amendment: authorization stays on the bounded N=3 gap"
-        );
+        assert!(machine.can_retry(), "the census is under the bound");
     }
 
     #[test]
@@ -4043,10 +3972,15 @@ mod tests {
         let thread = std::thread::spawn(move || owner_loop(Box::new(Fake(calls)), receiver));
         let device = SdkDevice {
             requests: Some(requests),
+            owner_watch: None,
             payload: Mutex::new(None),
             abandoned: Arc::new(AtomicBool::new(false)),
             generation,
         };
+        assert!(!device.is_device_health(&Reply::Poll {
+            connected: false,
+            buttons: [false; 4],
+        }));
         device.poll().expect("the scripted poll round-trip lands");
         assert!(
             !circuit_open(),
@@ -4079,6 +4013,7 @@ mod tests {
         let thread = std::thread::spawn(move || owner_loop(Box::new(Fake(calls)), receiver));
         let device = SdkDevice {
             requests: Some(requests),
+            owner_watch: None,
             payload: Mutex::new(None),
             abandoned: Arc::new(AtomicBool::new(false)),
             generation,
@@ -4115,6 +4050,7 @@ mod tests {
         let thread = std::thread::spawn(move || owner_loop(Box::new(Fake(calls)), receiver));
         let mut device = SdkDevice {
             requests: Some(requests),
+            owner_watch: None,
             payload: Mutex::new(None),
             abandoned: Arc::new(AtomicBool::new(false)),
             generation,
@@ -4148,6 +4084,7 @@ mod tests {
             std::thread::spawn(move || owner_loop(Box::new(Fake(poll_calls)), poll_receiver));
         let poll_device = SdkDevice {
             requests: Some(poll_requests),
+            owner_watch: None,
             payload: Mutex::new(None),
             abandoned: Arc::new(AtomicBool::new(false)),
             generation,
@@ -4181,6 +4118,7 @@ mod tests {
         let thread = std::thread::spawn(move || owner_loop(Box::new(Fake(calls)), receiver));
         let device = SdkDevice {
             requests: Some(requests),
+            owner_watch: None,
             payload: Mutex::new(None),
             abandoned: Arc::new(AtomicBool::new(false)),
             generation,
@@ -4233,6 +4171,7 @@ mod tests {
         let thread = std::thread::spawn(move || owner_loop(Box::new(Fake(calls)), receiver));
         let device = SdkDevice {
             requests: Some(requests),
+            owner_watch: None,
             payload: Mutex::new(None),
             abandoned: Arc::new(AtomicBool::new(true)), // A is the quarantined owner
             generation: stale_generation,
@@ -4266,6 +4205,7 @@ mod tests {
             std::thread::spawn(move || owner_loop(Box::new(Fake(fresh_calls)), fresh_receiver));
         let fresh_device = SdkDevice {
             requests: Some(fresh_requests),
+            owner_watch: None,
             payload: Mutex::new(None),
             abandoned: Arc::new(AtomicBool::new(false)),
             generation: fresh_generation,
@@ -4305,6 +4245,7 @@ mod tests {
         let thread = std::thread::spawn(move || owner_loop(Box::new(Fake(calls)), receiver));
         let device = SdkDevice {
             requests: Some(requests),
+            owner_watch: None,
             payload: Mutex::new(None),
             abandoned: Arc::new(AtomicBool::new(false)),
             generation: fresh_generation,
@@ -4323,8 +4264,6 @@ mod tests {
         let machine = {
             let state = recovery_lock();
             (
-                state.responsive_ticks,
-                state.attempts,
                 state.in_flight,
                 state.detached,
                 state.detached_generations.len(),
@@ -4337,12 +4276,12 @@ mod tests {
         // retained (its native call never returned), so it stays
         // identified in the process-wide ledger after the close.
         assert_eq!(
-            (machine.0, machine.1, machine.2, machine.3, machine.4),
-            (0, 0, 0, 1, 1),
+            (machine.0, machine.1, machine.2),
+            (0, 1, 1),
             "the closed episode resets the window; the census keeps the owner that is still retained"
         );
         assert!(
-            !machine.5,
+            !machine.3,
             "one retained owner is under the bound: the next episode is armable"
         );
         let needle = ["log_info!(\"", "{CIRCUIT_RECOVERY_AUDIT}", "\")"].concat();
@@ -4388,14 +4327,10 @@ mod tests {
         assert!(machine.bound_hit(), "the census is at the bound");
         for tick in 0..(DETACHED_OWNER_STORM * 4) {
             assert!(
-                !machine.tick(true, true),
+                !machine.can_retry(),
                 "tick {tick}: at the bound no fresh open is authorized (fail closed)"
             );
         }
-        assert_eq!(
-            machine.attempts, 0,
-            "the bound consumed no attempts: authorization stopped before the gap"
-        );
         assert!(
             machine.take_bound_report(),
             "reaching the bound is recorded exactly once"
@@ -4491,10 +4426,8 @@ mod tests {
             (1, episode_generation),
             "the episode owner's window survived the storm and the returns"
         );
-        assert!(!machine.tick(true, true), "under the bound: tick 1 of 3");
-        assert!(!machine.tick(true, true), "under the bound: tick 2 of 3");
         assert!(
-            machine.tick(true, true),
+            machine.can_retry(),
             "under the bound the resolver authorizes again (fully re-armable)"
         );
         for generation in &retained[DETACHED_OWNER_STORM / 2 + 1..] {
@@ -4544,15 +4477,13 @@ mod tests {
     fn an_open_episode_with_an_empty_window_authorizes_the_next_ladder_tick() {
         // Audit #1, the wedge authorization rule: an OPEN, UNBLOCKED episode
         // whose window is EMPTY (the quarantined owner retired; the device is
-        // still sick) authorizes on the next ladder tick at the grown gap,
+        // still sick) authorizes on the next ladder pass,
         // exactly like an occupied window. Pre-fix RED: the `in_flight != 1`
         // gate at `src/backends/sdk.rs:281` made the tick never fire again, so
         // the episode was a permanent refusal.
         let mut machine = CircuitRecovery::default();
         let owner = next_owner_generation();
         machine.quarantine(owner);
-        assert!(!machine.tick(true, true), "episode tick 1 of the gap 3");
-        assert!(!machine.tick(true, true), "episode tick 2 of the gap 3");
         // The owner's call returns with a NON-health reply, so the episode
         // survives, and its self-retire tail empties the window (:235).
         machine.retire(owner);
@@ -4562,8 +4493,8 @@ mod tests {
             "the wedged shape: the circuit is open, the episode marker is set, the window is EMPTY"
         );
         assert!(
-            machine.tick(true, true),
-            "the third consecutive ladder tick authorizes the fresh open with an empty window (pre-fix: the wedge - the tick never fires again)"
+            machine.can_retry(),
+            "the next reconnect pass can open with an empty window"
         );
     }
 
@@ -4572,8 +4503,8 @@ mod tests {
         // Audit #1 end to end, on the production sequence only: a real owner
         // thread poisons inside a native call (the dispatch-window quarantine
         // site), its late NON-health reply keeps the episode live, its
-        // self-retire tail empties the window, and the NEXT ladder tick
-        // authorizes the fresh open through the production `tick`. The fresh
+        // self-retire tail empties the window, and the next ladder pass
+        // authorizes a fresh open. The fresh
         // owner's health round-trip then closes the circuit on the one audit
         // line, and a stale second retirement registers nothing.
         // Pre-fix RED: the authorization assert (the shipped test's own
@@ -4607,6 +4538,7 @@ mod tests {
             .expect("the gated owner dequeued the Submit and announced itself");
         let mut device = SdkDevice {
             requests: Some(requests),
+            owner_watch: None,
             payload: Mutex::new(None),
             abandoned: Arc::clone(&abandoned),
             generation: a_generation,
@@ -4638,19 +4570,17 @@ mod tests {
             (1, a_generation),
             "the window registers A by identity"
         );
-        // A's call returns; the queued slot drains and answers the close with a
-        // NON-health completion, so the episode survives (46a P3).
+        device
+            .close(true)
+            .expect("releasing a quarantined session does not wait for its owner");
         release_tx
             .try_send(())
             .expect("the gated owner accepted the release");
-        device
-            .close(true)
-            .expect("the drained owner answers the close");
+        thread.join().unwrap();
         assert!(
             circuit_open(),
-            "a close-only completion is not health: the episode stays live"
+            "shutdown by the returning owner cannot confirm recovery"
         );
-        thread.join().unwrap();
         // A's self-retire tail (the production tail of `open_session:1726`):
         // the window empties while the circuit and the episode marker stay.
         owner_self_retire(&abandoned, a_generation);
@@ -4667,21 +4597,9 @@ mod tests {
             circuit_open() && OWNER_QUARANTINED.load(Ordering::Acquire),
             "the device is still sick: only a health round-trip closes the episode"
         );
-        // The ladder keeps ticking (one tick per pass): the authorization rule
-        // is episode-scoped, so the empty window authorizes at the gap.
-        let machine = {
-            let mut state = recovery_lock();
-            (
-                state.tick(true, true),
-                state.tick(true, true),
-                state.tick(true, true),
-            )
-        };
-        assert!(!machine.0, "ladder tick 1 of the gap 3");
-        assert!(!machine.1, "ladder tick 2 of the gap 3");
         assert!(
-            machine.2,
-            "THE WEDGE: the next ladder tick authorizes the fresh open with an EMPTY window (pre-fix: the refusal row forever, panel blank to restart)"
+            recovery_lock().can_retry(),
+            "the next reconnect pass can open with an empty window"
         );
         // The authorized fresh open, in the resolver's own arm shape
         // (`claim_sdk_owner_for_recovery` + `open_session`'s claim swap): the
@@ -4703,6 +4621,7 @@ mod tests {
             std::thread::spawn(move || owner_loop(Box::new(Fake(fresh_calls)), fresh_receiver));
         let fresh_device = SdkDevice {
             requests: Some(fresh_requests),
+            owner_watch: None,
             payload: Mutex::new(None),
             abandoned: Arc::new(AtomicBool::new(false)),
             generation: b_generation,
@@ -4746,45 +4665,20 @@ mod tests {
     }
 
     #[test]
-    fn a_retired_owner_is_rescued_at_the_grown_gap_and_never_before() {
-        // Coverage row (a): timeout -> late NON-health reply -> retirement ->
-        // the rescue is authorized at the GROWN gap (`3 << attempts`, capped at
-        // 48), never before. Pre-fix RED: the grown-gap assert (the empty
-        // window never authorized at any gap).
+    fn a_retired_replacement_does_not_block_another_retry() {
         let mut machine = CircuitRecovery::default();
         let owner = next_owner_generation();
         machine.quarantine(owner);
-        assert!(!machine.tick(true, true), "gap 3: tick 1");
-        assert!(!machine.tick(true, true), "gap 3: tick 2");
-        assert!(
-            machine.tick(true, true),
-            "the occupied window authorizes attempt 1 (attempts = 1)"
-        );
+        assert!(machine.can_retry());
         // The fresh owner's call never returns (the window re-homes), and then
         // it returns late with a non-health reply and retires.
         machine.quarantine(owner);
         machine.retire(owner);
         assert_eq!(
-            (
-                machine.in_flight,
-                machine.window_generation,
-                machine.attempts
-            ),
-            (0, NO_OWNER, 1),
-            "the wedge after an attempt: empty window, one attempt spent"
+            (machine.in_flight, machine.window_generation),
+            (0, NO_OWNER)
         );
-        let gap = RECOVERY_PROBE_TICKS << 1;
-        for tick in 0..(gap - 1) {
-            assert!(
-                !machine.tick(true, true),
-                "the rescue is never early: pre-gap tick {tick} of the grown gap {gap} refuses"
-            );
-        }
-        assert!(
-            machine.tick(true, true),
-            "the rescue fires on the grown gap with an EMPTY window (pre-fix: the wedge)"
-        );
-        assert_eq!(machine.attempts, 2, "exactly one attempt per gap");
+        assert!(machine.can_retry());
     }
 
     #[test]
@@ -4815,7 +4709,7 @@ mod tests {
             machine.detached, 1,
             "A's retirement restored A's own headroom"
         );
-        assert!(!machine.tick(true, true), "B's episode: tick 1 of 3");
+        assert!(machine.can_retry());
     }
 
     #[test]
@@ -4844,13 +4738,8 @@ mod tests {
             // resets; the census does not.
             machine.recovered();
             assert_eq!(
-                (
-                    machine.responsive_ticks,
-                    machine.attempts,
-                    machine.in_flight,
-                    machine.window_generation
-                ),
-                (0, 0, 0, NO_OWNER),
+                (machine.in_flight, machine.window_generation),
+                (0, NO_OWNER),
                 "the episode shape resets on the close"
             );
             assert_eq!(
@@ -4874,17 +4763,11 @@ mod tests {
             machine.take_bound_report(),
             "the reaching of the bound is recorded exactly once"
         );
-        for tick in 0..=RECOVERY_ATTEMPT_GAP_CAP_TICKS {
-            assert!(
-                !machine.tick(true, true),
-                "at the bound no fresh open is authorized, at any gap (tick {tick})"
-            );
-        }
+        assert!(!machine.can_retry(), "the bound prevents another open");
         assert!(
             !machine.take_bound_report(),
             "ONE warn: the latch stays consumed while the bound stands"
         );
-        assert_eq!(machine.attempts, 0, "the bound consumed no attempts");
         // No lifetime lockout: a stranded owner retires (its call returns), and
         // the next episode authorizes again at the shipped cadence.
         machine.retire(stranded[0]);
@@ -4893,8 +4776,8 @@ mod tests {
             "one retirement restores headroom process-wide"
         );
         assert!(
-            machine.tick(true, true),
-            "authorization resumes on the first tick with headroom: the unbroken healthy streak ran the whole bound, and the bound gate consumes no attempt, so there is NO lifetime lockout"
+            machine.can_retry(),
+            "authorization resumes on the first reconnect pass with headroom"
         );
     }
 

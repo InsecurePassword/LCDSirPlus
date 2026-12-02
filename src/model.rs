@@ -169,42 +169,9 @@ impl Reading {
     }
 }
 
-// Kept: the only reader was the retired CPU-cache/frequency temperature surface, and the field is
-// named by a struct literal outside this unit's file scope (`src/app.rs:3803` keeps
-// `..Default::default()`). Follow-up: delete this field, these three types and that row together.
-#[allow(dead_code)]
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-#[allow(clippy::upper_case_acronyms)]
-pub enum HardwareKind {
-    #[default]
-    Other,
-    CPUPackage,
-    CPUDomain,
-    GPU,
-}
-
-#[allow(dead_code)]
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub enum HardwareRole {
-    #[default]
-    Unclassified,
-    Cache,
-    Frequency,
-}
-
-#[allow(dead_code)]
-#[derive(Clone, Debug, Default)]
-pub struct HardwareDescriptor {
-    pub hardware_id: String,
-    pub kind: HardwareKind,
-    pub role: HardwareRole,
-}
-
 /// Immutable canonical snapshot published by the readings arbitrator.
 #[derive(Clone, Debug, Default)]
 pub struct ReadingsSnapshot {
-    #[allow(dead_code)]
-    pub hardware: Vec<HardwareDescriptor>,
     pub metrics: Vec<Reading>,
 }
 
@@ -303,6 +270,8 @@ pub struct ControllerBattery {
 
 #[derive(Clone, Debug, Default)]
 pub struct GameStats {
+    pub session_id: u64,
+    pub last_frame: Option<Instant>,
     pub active: bool,
     pub process_name: String,
     pub game_name: String,
@@ -342,6 +311,7 @@ pub struct DiscordState {
     #[allow(dead_code)]
     pub connection_state: String,
     pub speakers: Vec<Speaker>,
+    pub omitted_speakers: usize,
     #[allow(dead_code)]
     pub error: String,
     #[allow(dead_code)]
@@ -464,7 +434,6 @@ mod tests {
                 Reading::current_percent(MetricKey::GPUUtilization, 10.0, "gpu0", at),
                 Reading::current_percent(MetricKey::GPUUtilization, 20.0, "gpu1", at),
             ],
-            ..Default::default()
         };
         assert_eq!(
             readings

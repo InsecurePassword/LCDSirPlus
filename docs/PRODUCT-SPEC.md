@@ -70,8 +70,9 @@ without changing slot state when:
 - selected `PROC_HANG` has no target;
 - `presentmon_deferred 1` and the selected PresentMon value is unavailable.
 
-The resolver skips inactive `PROC_HANG`. PresentMon deferral
-also skips other unavailable PresentMon values. No eligible value shows `CLEAR`.
+The resolver skips inactive `PROC_HANG`. PresentMon deferral also skips other
+unavailable PresentMon values. `DISCORD` is never a temporary replacement.
+No eligible value shows `CLEAR`.
 With `presentmon_deferred 0`, the selected PresentMon pane remains visible with
 its native inactive message.
 
@@ -82,7 +83,9 @@ trusted Logitech LCD SDK when validated exact `LCore.exe` is present; otherwise,
 it attempts direct HID. Direct HID requires both exact `LCore.exe` and
 `logi_lamparray_service.AMD64.exe` to be absent and fails closed if process
 enumeration fails. Explicit physical modes do not switch to one another.
-LCDSirPlus never stops Logitech software.
+Device discovery and direct HID never stop Logitech software. Separate
+one-shot recovery can restart a verified, unresponsive Logitech Gaming
+Software process as described in the instruction manual.
 
 Hardware discovery scans at most 256 HID interfaces until the first exact G13
 match. It reports that candidate plus preceding rejection reasons, omits device

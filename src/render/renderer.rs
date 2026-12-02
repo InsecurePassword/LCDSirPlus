@@ -62,6 +62,7 @@ pub struct Renderer {
     hist: HashMap<&'static str, Series>,
     last: HashMap<&'static str, SystemTime>,
     now: Option<SystemTime>,
+    game_session: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -90,12 +91,18 @@ impl Renderer {
     }
 
     fn capture(&mut self, s: &Snapshot) {
-        let items: [(&'static str, Metric); 11] = [
+        if self.game_session != s.game.session_id {
+            self.game_session = s.game.session_id;
+            for key in ["frame", "fps"] {
+                self.hist.remove(key);
+                self.last.remove(key);
+            }
+        }
+        let items: [(&'static str, Metric); 10] = [
             ("frame", s.game.frame_time_ms),
             ("fps", s.game.fps),
             ("netin", s.network_in),
             ("netout", s.network_out),
-            ("ping", s.ping_ms),
             ("cpu", s.cpu_temp),
             ("gpu", s.gpu_temp),
             (
@@ -124,7 +131,10 @@ impl Renderer {
             ),
         ];
         for (key, metric) in items {
-            if !metric.valid || !metric.value.is_finite() {
+            if !metric.valid
+                || !metric.value.is_finite()
+                || (metric.stale && matches!(key, "frame" | "fps"))
+            {
                 continue;
             }
             let Some(updated) = metric.updated else {
@@ -1230,7 +1240,7 @@ fn format_session_summary(duration: Duration, stutters: i32, max_width: i32) -> 
     } else if hours > 0 {
         format!("{hours}H")
     } else {
-        duration_text.clone()
+        format!("{}M", duration.as_secs() / 60)
     };
     let compact_stutters = if stutters > 999 {
         ">9S".to_string()
@@ -1248,7 +1258,11 @@ fn format_session_summary(duration: Duration, stutters: i32, max_width: i32) -> 
             return text;
         }
     }
-    ">9H >9S".into()
+    fit_text(
+        &format!("{compact_duration} {compact_stutters}"),
+        max_width,
+        1,
+    )
 }
 
 fn metric_state(m: Metric) -> DisplayState {
@@ -1712,6 +1726,7 @@ fn discord_slot_text(
         );
     }
     let limit = opts.discord_max_speakers.clamp(1, 4).min(speakers.len());
+    let speaker_count = speakers.len() + state.omitted_speakers;
     let mut names = String::new();
     let mut included = 0;
     for speaker in speakers.iter().take(limit) {
@@ -1725,7 +1740,7 @@ fn discord_slot_text(
         } else {
             format!("{names}/{name}")
         };
-        let omitted = speakers.len() - included - 1;
+        let omitted = speaker_count - included - 1;
         let suffix = if omitted > 0 {
             format!("+{omitted}")
         } else {
@@ -1737,7 +1752,7 @@ fn discord_slot_text(
         names = proposed;
         included += 1;
     }
-    let omitted = speakers.len() - included;
+    let omitted = speaker_count - included;
     let suffix = if omitted > 0 {
         format!("+{omitted}")
     } else {
@@ -2020,6 +2035,27 @@ mod tests {
     }
 
     #[test]
+    fn frame_graphs_only_record_current_samples_in_the_selected_session() {
+        let mut renderer = Renderer::new();
+        let mut snapshot = Snapshot::default();
+        let now = SystemTime::UNIX_EPOCH;
+        snapshot.game.session_id = 1;
+        snapshot.game.fps = Metric::valid(60.0, now);
+        snapshot.game.frame_time_ms = Metric::valid(16.7, now);
+        renderer.capture(&snapshot);
+        assert_eq!(renderer.hist["fps"].snapshot().len(), 1);
+        assert_eq!(renderer.hist["frame"].snapshot().len(), 1);
+        snapshot.game.session_id = 2;
+        snapshot.game.fps = Metric::valid(120.0, now);
+        snapshot.game.frame_time_ms.stale = true;
+        renderer.capture(&snapshot);
+        let fps = renderer.hist["fps"].snapshot();
+        assert_eq!(fps.len(), 1);
+        assert_eq!(fps[0].value, 120.0);
+        assert!(!renderer.hist.contains_key("frame"));
+    }
+
+    #[test]
     fn graph_history_replay_preserves_pixels_across_wrap_and_rollback() {
         let stamp = |ms| at(1_800_000_000) + Duration::from_millis(ms);
         let mut renderer = Renderer::new();
@@ -2164,7 +2200,6 @@ mod tests {
                     ),
                     Reading::current_percent(MetricKey::VRAMUtilization, 72.0, gpu_hw, now),
                 ],
-                ..Default::default()
             },
             ..Default::default()
         };
@@ -3684,7 +3719,6 @@ mod tests {
                     now,
                 ),
             ],
-            ..Default::default()
         };
         let snapshot = Snapshot {
             readings: readings.clone(),
@@ -3701,6 +3735,10 @@ mod tests {
         let summary = format_session_summary(Duration::from_secs(u32::MAX as u64), i32::MAX, 38);
         assert_eq!(summary, ">9H >9S");
         assert!(text_width(&summary, 1) <= 38 && summary.ends_with('S'));
+        assert_eq!(
+            format_session_summary(Duration::from_secs(754), 123, 38),
+            "12M 123S"
+        );
         let mut frame = Frame::new();
         let snapshot = Snapshot {
             now: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(u32::MAX as u64)),
@@ -3863,7 +3901,6 @@ mod tests {
                         sampled_at,
                     ),
                 ],
-                ..Default::default()
             },
             ..Default::default()
         };

@@ -85,7 +85,9 @@ Exit LCDSirPlus, then run `LCDSirPlus-0.3.0-win-x64-setup.exe`.
 
 - Current-user program files go to
   `%LOCALAPPDATA%\Programs\LCDSirPlus`.
-- All-users program files go to `%ProgramFiles%\LCDSirPlus` after approval.
+- All-users program files go to the protected `%ProgramFiles%\LCDSirPlus`
+  folder after approval. A different folder or an unprotected existing copy
+  is refused.
 - Start Menu shortcuts for LCDSirPlus, this manual, and the security guide are
   selected by default, as is **Start LCDSirPlus when I sign in**.
 - The desktop shortcut is optional.
@@ -309,8 +311,8 @@ presentmon_persist      0
 `presentmon_deferred 1` temporarily skips any unavailable PresentMon option for
 display without changing the stored choice. For example, with
 `slot_2 FPS_CURRENT GPU_TEMP`, a closed game can make the slot show GPU
-temperature; FPS returns when game data becomes available. A temporary result
-is never `PROC_HANG`, and an all-unavailable list shows `CLEAR`.
+temperature; FPS returns when game data becomes available. `PROC_HANG` and
+`DISCORD` are never temporary replacements. An all-unavailable list shows `CLEAR`.
 Set `presentmon_deferred 0` to keep the selected inactive panel visible instead.
 
 `presentmon_persist 0` is the normal game preference. When a valid NVIDIA App
@@ -393,7 +395,8 @@ licensed HWiNFO Pro. LCDSirPlus does not start or configure HWiNFO.
 
 LCDSirPlus accepts only a local LibreHardwareMonitor address. It does not enable
 the web server or request a firewall exception. Do not expose this server to
-other computers.
+other computers. LCDSirPlus shows temperatures in Celsius even when
+LibreHardwareMonitor uses Fahrenheit.
 
 `CPU_CACHE_TEMP` and `CPU_FREQ_TEMP` are retired: no data source published them, so
 a button slot naming either one is rejected with the normal unknown-option
@@ -411,9 +414,10 @@ See the exact receiver list in
 `controller_index -1` chooses the first connected controller. A wired
 controller shows its wired state because XInput supplies no percentage.
 
-`AUDIO` and `MIC_STATUS` use the current default Windows sound devices.
+`AUDIO` and `MIC_STATUS` use the current default Windows output and microphone
+respectively. Either can work when the other device is unavailable.
 
-Incoming and outgoing rates are built into Windows and send no probe traffic.
+Incoming and outgoing rates use physical adapter counters and send no probe traffic.
 Ping, jitter, and packet loss use a separate optional probe. It is off by
 default because it sends traffic. To enable it:
 
@@ -427,6 +431,7 @@ network_probe_window      30
 ```
 
 The target must be an IP address, not a hostname. TCP can include a port.
+For IPv4 `auto`, the probe reserves part of the timeout to try TCP if ping fails.
 Explicit ICMP accepts IPv4 without a port. Safe mode sends no probe traffic.
 
 ## Understand PROVIDER_STATUS
@@ -539,6 +544,9 @@ Windows account. Authorize each Discord account separately.
 
 Local deletion and remote revocation are separate; do both after suspected
 exposure.
+If the local store is busy, let authorization finish or exit LCDSirPlus, then
+retry local deletion. If removal reports that some records remain, correct
+the reported file error and retry. Remote revocation is still separate.
 
 ## Use safe mode
 
@@ -671,6 +679,10 @@ completed; still inspect the physical image. Normal `logitech_backend auto`
 selects the SDK when validated exact `LCore.exe` is present and otherwise tries
 direct access. Explicit `sdk` and `hid` do not switch to one another.
 
+Each stage takes two seconds. A run that ends before a stage finishes reports
+failure. The virtual backend exercises the same sequence without acquiring a
+device and normally logs to `lcdsirplus.virtual.log`.
+
 ## Fix common problems
 
 ### Settings do not load
@@ -740,18 +752,30 @@ limit. Do not trust a stale temperature.
 
 ### Discord speakers do not appear on the panel
 
-This is the expected behavior. The panel no longer switches to a speaker view on
-its own; only the hung-window feature may take over the display without your
-button press. Your Discord integration is still active when it is configured:
-check the `Discord` row under `PROVIDER_STATUS`, and confirm the Application ID,
-tester access, active-account authorization, and voice channel. Discord Desktop
-must run under the same Windows account. Never share credential files.
+Select `DISCORD` in a button slot to show voice speakers and the channel. The
+panel does not switch to Discord on its own. If the selected slot shows
+`OFFLINE` or `AUTH`, confirm the Application ID, tester access, active-account
+authorization, and voice channel. `PROVIDER_STATUS` shows an aggregate count.
+Discord Desktop must run under the same Windows account. Never share credential
+files.
 
 ## Update or uninstall
 
+If upgrading an older copy, back up the settings, review retired options, and
+validate the replacement config before updating. Follow **Migrate settings
+before upgrading** in the [Configuration Reference](CONFIGURATION.md#migrate-settings-before-upgrading).
+
 When an update is published, exit LCDSirPlus, verify the new setup checksum,
-and run setup in the same current-user or all-users mode. Running the same setup
-repairs installed files. Remove an opposite-scope installation owned by the
+and run setup. Setup reuses the registered all-users mode if there is no
+current-user registration. If both are present and setup asks, choose
+**Install for all users**. Windows may ask for administrator approval. Any
+administrator can upgrade the protected shared files in place. If setup cannot
+verify the original startup-task owner as the account running setup, it leaves
+the saved ownership details and startup task unchanged, even if the task option
+is selected. Running the same setup repairs installed files. Setup does not move
+an existing installation. If setup reports a maintenance or startup-task error after copying
+files, correct the reported problem and run setup again in the same folder.
+Remove an opposite-scope installation owned by the
 same account before changing scope.
 
 Uninstall from Windows **Installed apps**. The uninstaller removes program
@@ -759,6 +783,46 @@ files, shortcuts, and its owned sign-in task. It preserves
 `%LOCALAPPDATA%\LCDSirPlus`, including settings, logs, and Discord credentials.
 Delete that folder only when its data is no longer needed. Revoke Discord access
 separately.
+
+### Recover missing or damaged uninstall details
+
+Uninstall uses the owner recovery record if the uninstall details are missing.
+If uninstall still refuses, sign in to the account that installed LCDSirPlus.
+Run a verified copy of the updated setup, choose the original installation
+scope, and repair into the existing folder. Setup checks the registered folder
+and verifies any matching startup task before recreating the details. Then
+retry uninstall, if needed.
+
+All-users startup changes and uninstall still require trusted ownership details.
+If an older installation has lost both its machine-wide owner recovery record
+and owner file, program updates can continue. To recover ownership, ask the
+installing administrator to restore
+`installer\LCDSirPlus-Owner.txt` from a trusted backup of that exact installation,
+then retry. If only the backup is missing, the installing administrator can
+restore the record after verifying all three of these:
+
+1. Confirm the install folder from `InstallLocation` in the machine-wide
+   uninstall registration (the `HKLM` entry for LCDSirPlus, whose key ends in
+   `{EEC8142F-9507-4D89-AF3F-D6BDD0804E5E}_is1`).
+2. Trusted installation records identify the original Windows account. Use
+   `whoami /user` from that account to confirm its SID.
+3. In the Task Scheduler Library, check the exact task
+   `LCDSirPlus_EEC8142F-9507-4D89-AF3F-D6BDD0804E5E_Startup_<SID>`. An owned task
+   must have exactly one trigger and one action: run at that account's sign-in
+   with ordinary privileges, start the registered `LCDSirPlus.exe` with no
+   arguments, and use its installation folder as the working directory. In the
+   task XML, confirm `Source` is `LCDSirPlus {EEC8142F-9507-4D89-AF3F-D6BDD0804E5E}`
+   and `Description` is `LCDSirPlus interactive startup task`. Stop if a task with
+   that name differs.
+
+Save `installer\LCDSirPlus-Owner.txt` under that installation folder as three
+ASCII lines with Windows line endings and a final newline:
+`LCDSirPlus installer owner v1` on the first line, the verified SID on the second,
+and the exact verified task name on the third. Leave the third line empty only
+if you confirmed the named task is absent. Rerun verified setup in the original
+scope so it can check the task and create the recovery record. If you cannot
+verify the original account or task, stop and ask the administrator who installed
+it. Do not remove tasks or guess at ownership.
 
 For portable removal, set `start_at_login 0`, run that exact portable copy once,
 exit it, then remove its folder.

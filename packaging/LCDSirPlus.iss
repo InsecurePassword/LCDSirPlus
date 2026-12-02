@@ -40,6 +40,7 @@
 #define UninstallKey "Software\Microsoft\Windows\CurrentVersion\Uninstall\{EEC8142F-9507-4D89-AF3F-D6BDD0804E5E}_is1"
 #define OwnerMetadataName "LCDSirPlus-Owner.txt"
 #define OwnerMetadataHeader "LCDSirPlus installer owner v1"
+#define OwnerRecoveryKey "Software\LCDSirPlus\Installer\EEC8142F-9507-4D89-AF3F-D6BDD0804E5E"
 
 [Setup]
 AppId={{#AppId}
@@ -62,6 +63,7 @@ DisableProgramGroupPage=auto
 AllowNoIcons=yes
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
+UsePreviousPrivileges=yes
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0.22000
@@ -85,7 +87,7 @@ WizardStyle=modern
 [Tasks]
 Name: "startmenu"; Description: "Create Start Menu shortcuts"; GroupDescription: "Shortcuts:"
 Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Shortcuts:"; Flags: unchecked
-Name: "startup"; Description: "Start LCDSirPlus when I sign in"; GroupDescription: "Startup:"
+Name: "startup"; Description: "Start LCDSirPlus when I sign in"; GroupDescription: "Startup (only the original account can change it on an all-users upgrade):"
 
 [Files]
 Source: "{#PayloadRoot}\LCDSirPlus.exe"; DestDir: "{app}"; Flags: ignoreversion notimestamp
@@ -113,9 +115,13 @@ Name: "{autoprograms}\LCDSirPlus\Security"; Filename: "{app}\SECURITY.md"; Tasks
 Name: "{autoprograms}\LCDSirPlus\Uninstall LCDSirPlus"; Filename: "{uninstallexe}"; Tasks: startmenu
 Name: "{autodesktop}\LCDSirPlus"; Filename: "{app}\LCDSirPlus.exe"; WorkingDir: "{app}"; Tasks: desktopicon
 
+[Registry]
+Root: HKA64; Subkey: "{#OwnerRecoveryKey}"; ValueType: string; ValueName: "OwnerBinding"; ValueData: "{code:GetOwnerBinding}"; Flags: uninsdeletevalue uninsdeletekeyifempty; Check: ShouldWriteOwnerBinding
+
 [UninstallDelete]
 Type: files; Name: "{app}\installer\LCDSirPlus-Setup.exe"
 Type: files; Name: "{app}\installer\{#OwnerMetadataName}"
+Type: files; Name: "{app}\installer\{#OwnerMetadataName}.new"
 Type: dirifempty; Name: "{app}\installer"
 
 [Code]
@@ -128,10 +134,59 @@ function MoveFileEx(ExistingFileName, NewFileName: String;
   Flags: Cardinal): Boolean;
   external 'MoveFileExW@kernel32.dll stdcall';
 
+type
+  { The pinned Inno Setup 6.7.3 installer process is x86, even when installing
+    in 64-bit mode. Pointers in its TOKEN_USER ABI are four bytes. }
+  TTokenUserBuffer = record
+    Sid: Cardinal;
+    Attributes: Cardinal;
+    SidStorage: array[0..184] of Byte;
+  end;
+  TTokenPrivilege = record
+    Count, LuidLow: Cardinal;
+    LuidHigh: Integer;
+    Attributes: Cardinal;
+  end;
+
+function GetShellWindow: HWND;
+  external 'GetShellWindow@user32.dll stdcall';
+function GetWindowThreadProcessId(Window: HWND; var ProcessId: Cardinal): Cardinal;
+  external 'GetWindowThreadProcessId@user32.dll stdcall';
+function GetCurrentProcess: Cardinal;
+  external 'GetCurrentProcess@kernel32.dll stdcall';
+function OpenProcess(Access: Cardinal; Inherit: Boolean; ProcessId: Cardinal): Cardinal;
+  external 'OpenProcess@kernel32.dll stdcall';
+function CloseHandle(Handle: Cardinal): Boolean;
+  external 'CloseHandle@kernel32.dll stdcall';
+function OpenProcessToken(Process: Cardinal; Access: Cardinal; var Token: Cardinal): Boolean;
+  external 'OpenProcessToken@advapi32.dll stdcall';
+function LookupPrivilegeValue(SystemName: Cardinal; Name: String;
+    var Low: Cardinal): Boolean;
+  external 'LookupPrivilegeValueW@advapi32.dll stdcall';
+function AdjustTokenPrivileges(Token: Cardinal; DisableAll: Boolean;
+    var State: TTokenPrivilege; Size: Cardinal; var Previous: TTokenPrivilege;
+    var Required: Cardinal): Boolean;
+  external 'AdjustTokenPrivileges@advapi32.dll stdcall';
+function RestoreTokenPrivileges(Token: Cardinal; DisableAll: Boolean;
+    var State: TTokenPrivilege; Size, Previous, Required: Cardinal): Boolean;
+  external 'AdjustTokenPrivileges@advapi32.dll stdcall';
+function GetTokenInformation(Token: Cardinal; InfoClass: Cardinal;
+    var Buffer: TTokenUserBuffer; BufferSize: Cardinal; var Required: Cardinal): Boolean;
+  external 'GetTokenInformation@advapi32.dll stdcall';
+function ConvertSidToStringSid(Sid: Cardinal; var Text: Cardinal): Boolean;
+  external 'ConvertSidToStringSidW@advapi32.dll stdcall';
+function SidStringLength(Text: Cardinal): Integer;
+  external 'lstrlenW@kernel32.dll stdcall';
+function CopySidString(Destination: String; Source: Cardinal; Capacity: Integer): Cardinal;
+  external 'lstrcpynW@kernel32.dll stdcall';
+function LocalFree(Memory: Cardinal): Cardinal;
+  external 'LocalFree@kernel32.dll stdcall';
+
 var
   PreviousInstallDir, CurrentUserSid, CurrentTaskName, PriorCacheCopy,
     PriorOwnerCopy, UninstallTaskSid, UninstallTaskName: String;
-  HadPriorCache, HadPriorOwner, SourceIsCache: Boolean;
+  HadPriorCache, HadPriorOwner, SourceIsCache, PostInstallFailed,
+    TaskOutcomeUncertain, PreserveMachineStartup: Boolean;
 
 procedure AddScriptLine(var Script: String; const Line: String);
 begin
@@ -205,12 +260,126 @@ begin
   end;
 end;
 
+function OpenOwnerToken(Process: Cardinal; var Token: Cardinal): Boolean;
+var
+  SelfToken, Required: Cardinal;
+  Enable, Previous: TTokenPrivilege;
+begin
+  Result := OpenProcessToken(Process, $0008, Token);
+  if Result or not IsAdmin then
+    Exit;
+  if not OpenProcessToken(GetCurrentProcess, $0028, SelfToken) then
+    Exit;
+  try
+    Enable.Count := 1;
+    Enable.Attributes := 2;
+    if not LookupPrivilegeValue(0, 'SeDebugPrivilege', Enable.LuidLow) then
+      Exit;
+    Required := 0;
+    if not AdjustTokenPrivileges(SelfToken, False, Enable, SizeOf(Previous), Previous, Required) then
+      Exit;
+    try
+      Result := OpenProcessToken(Process, $0008, Token);
+    finally
+      if not RestoreTokenPrivileges(SelfToken, False, Previous, 0, 0, 0) then begin
+        if Result then
+          CloseHandle(Token);
+        Result := False;
+      end;
+    end;
+  finally
+    CloseHandle(SelfToken);
+  end;
+end;
+
+function ReadSetupOwnerSid(var Sid: String): Boolean;
+var
+  Process, Token, Text: Cardinal;
+  Pid, AfterPid, Required: Cardinal;
+  Window: HWND;
+  Count: Integer;
+  User: TTokenUserBuffer;
+begin
+  Result := False;
+  Sid := '';
+  Process := GetCurrentProcess;
+  if IsAdmin then begin
+    { Setup's elevated token can be a different account from the desktop. }
+    Window := GetShellWindow;
+    if (Window = 0) or (GetWindowThreadProcessId(Window, Pid) = 0) then
+      Exit;
+    Process := OpenProcess($1000, False, Pid);
+    if Process = 0 then
+      Exit;
+  end;
+  try
+    if not OpenOwnerToken(Process, Token) then
+      Exit;
+    try
+      if not GetTokenInformation(Token, 1, User, SizeOf(User), Required) or
+          not ConvertSidToStringSid(User.Sid, Text) then
+        Exit;
+      try
+        Count := SidStringLength(Text);
+        if (Count < 7) or (Count > 184) then
+          Exit;
+        SetLength(Sid, Count + 1);
+        if CopySidString(Sid, Text, Count + 1) = 0 then
+          Exit;
+        SetLength(Sid, Count);
+        Result := IsSidValue(Sid);
+        if IsAdmin then
+          Result := Result and (GetShellWindow = Window) and
+            (GetWindowThreadProcessId(Window, AfterPid) <> 0) and (AfterPid = Pid);
+      finally
+        LocalFree(Text);
+      end;
+    finally
+      CloseHandle(Token);
+    end;
+  finally
+    if IsAdmin then
+      CloseHandle(Process);
+  end;
+end;
+
 function ScopeRoot: Integer;
 begin
   if IsAdminInstallMode then
     Result := HKLM64
   else
     Result := HKCU;
+end;
+
+function GetOwnerBinding(const Param: String): String;
+begin
+  if not IsSidValue(CurrentUserSid) then
+    RaiseException('Setup could not record the verified Windows account.');
+  Result := CurrentUserSid + '|' +
+    RemoveBackslashUnlessRoot(ExpandFileName(ExpandConstant('{app}')));
+end;
+
+function ShouldWriteOwnerBinding: Boolean;
+begin
+  Result := not PreserveMachineStartup;
+end;
+
+function ReadOwnerBinding(Root: Integer; const InstallDir: String; var OwnerSid: String): Boolean;
+var
+  Binding: String;
+  Separator: Integer;
+begin
+  Result := False;
+  OwnerSid := '';
+  if not RegQueryStringValue(Root, '{#OwnerRecoveryKey}', 'OwnerBinding', Binding) then
+    Exit;
+  Separator := Pos('|', Binding);
+  if Separator <= 1 then
+    Exit;
+  OwnerSid := Copy(Binding, 1, Separator - 1);
+  Result := IsSidValue(OwnerSid) and
+    (CompareText(Copy(Binding, Separator + 1, Length(Binding)),
+      RemoveBackslashUnlessRoot(ExpandFileName(InstallDir))) = 0);
 end;
 
 function GetModifyPath(const Param: String): String;
@@ -265,15 +434,68 @@ end;
 
 function WriteOwnerMetadata(const OwnerSid, TaskName: String): Boolean;
 var
-  Content, VerifiedSid, VerifiedTask: String;
+  Content, Destination, PendingPath, VerifiedSid, VerifiedTask: String;
 begin
   Content := '{#OwnerMetadataHeader}' + #13#10 + OwnerSid + #13#10 +
     TaskName + #13#10;
-  Result := SaveStringToFile(OwnerMetadataPath(ExpandConstant('{app}')),
-    AnsiString(Content), False) and
+  Destination := OwnerMetadataPath(ExpandConstant('{app}'));
+  PendingPath := Destination + '.new';
+  DeleteFile(PendingPath);
+  Result := SaveStringToFile(PendingPath, AnsiString(Content), False) and
+    MoveFileEx(PendingPath, Destination,
+      MoveFileReplaceExisting or MoveFileWriteThrough) and
     ReadOwnerMetadata(ExpandConstant('{app}'), VerifiedSid, VerifiedTask) and
     (CompareText(VerifiedSid, OwnerSid) = 0) and
     (CompareText(VerifiedTask, TaskName) = 0);
+  if not Result then
+    DeleteFile(PendingPath);
+end;
+
+function TrustedMachineInstallFolder(const AppDir: String): Boolean;
+var
+  Code: String;
+  ExitCode: Integer;
+begin
+  Result := False;
+  if CompareText(RemoveBackslashUnlessRoot(ExpandFileName(AppDir)),
+      ExpandConstant('{commonpf64}\LCDSirPlus')) <> 0 then
+    Exit;
+  { The command is static and resolves the machine Program Files directory
+    itself. Never run maintenance code from a folder a standard user can edit. }
+  Code :=
+    '$ErrorActionPreference=''Stop''; try {' +
+    '$env:PSModulePath=[IO.Path]::Combine($PSHOME,''Modules'');' +
+    '$pf=[Environment]::GetFolderPath(''ProgramFiles'');' +
+    '$drive=[IO.Path]::GetPathRoot($pf);' +
+    'if (-not $drive -or ([IO.DriveInfo]::new($drive)).DriveType -ne ''Fixed'' -or ' +
+    '[IO.Path]::GetDirectoryName($pf.TrimEnd(''\'')) -ine $drive) { exit 1 };' +
+    '$sid=[Security.Principal.SecurityIdentifier];' +
+    '$trusted=@(''S-1-5-18'',''S-1-5-32-544'',''S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'');' +
+    'function Assert-Protected($item,$mask,$isRoot) {' +
+    'if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw ''linked path'' };' +
+    '$acl=Get-Acl -LiteralPath $item.FullName;' +
+    'if ($acl.GetOwner($sid).Value -notin $trusted -or ' +
+    '$null -eq ([Security.AccessControl.RawSecurityDescriptor]::new($acl.Sddl)).DiscretionaryAcl) { throw ''untrusted owner or ACL'' };' +
+    'foreach ($ace in $acl.GetAccessRules($true,$true,$sid)) {' +
+    'if ($ace.AccessControlType -ne ''Allow'' -or $ace.IdentityReference.Value -in $trusted) { continue };' +
+    'if (($ace.PropagationFlags -band ''InheritOnly'') -and ($isRoot -or ' +
+    '$ace.IdentityReference.Value -eq ''S-1-3-0'')) { continue };' +
+    'if ([int]$ace.FileSystemRights -band $mask) { throw ''untrusted write access'' } } };' +
+    'Assert-Protected (Get-Item -LiteralPath $drive -Force) 0x500d0150 $true;' +
+    'Assert-Protected (Get-Item -LiteralPath $pf -Force) 0x500d0156 $false;' +
+    '$app=Join-Path $pf ''LCDSirPlus'';' +
+    'try { $item=Get-Item -LiteralPath $app -Force } catch [Management.Automation.ItemNotFoundException] { exit 0 };' +
+    'if (-not $item.PSIsContainer) { exit 1 };' +
+    '$todo=[Collections.Generic.Stack[IO.FileSystemInfo]]::new(); $todo.Push($item); $count=0;' +
+    'while ($todo.Count) {' +
+    '$item=$todo.Pop(); if ((++$count) -gt 256) { exit 1 };' +
+    'Assert-Protected $item 0x500d0156 $false;' +
+    'if (-not $item.PSIsContainer -and $item.LinkType -eq ''HardLink'') { exit 1 };' +
+    'if ($item.PSIsContainer) { Get-ChildItem -LiteralPath $item.FullName -Force | Select-Object -First 257 | ' +
+    'ForEach-Object { $todo.Push($_) } } }; exit 0 } catch { exit 1 }';
+  Result := Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+    '-NoProfile -NonInteractive -Command ' + QuoteWindowsArg(Code),
+    ExpandConstant('{sys}'), SW_HIDE, ewWaitUntilTerminated, ExitCode) and (ExitCode = 0);
 end;
 
 function TaskScript: String;
@@ -283,34 +505,33 @@ begin
   Script := '';
   AddScriptLine(Script, 'Option Explicit');
   AddScriptLine(Script, 'Const TaskNotFound = -2147024894');
-  AddScriptLine(Script, 'Dim service, root, existing, definition, trigger, action, found, errorCode, fso, outputFile, shell, whoami, sidText, sidPattern, sidMatch');
-  AddScriptLine(Script, 'Dim Mode, ExpectedPath, PreviousPath, ExpectedSid, ExpectedTaskName, SidOutput, NameOutput, TaskName, ProductIdentity, ProductDescription, TaskPrefix, currentSid');
+  AddScriptLine(Script, 'Dim service, root, existing, definition, trigger, action, found, errorCode, fso, shell, whoami, sidText, sidPattern, csvSidPattern, sidMatch');
+  AddScriptLine(Script, 'Dim Mode, ExpectedPath, PreviousPath, ExpectedSid, ExpectedTaskName, WhoamiPath, TaskName, ProductIdentity, ProductDescription, TaskPrefix, currentSid');
   AddScriptLine(Script, 'Dim priorXml, priorUser, priorLogon, rollbackOk');
-  AddScriptLine(Script, 'If WScript.Arguments.Count <> 10 Then WScript.Quit 26');
+  AddScriptLine(Script, 'If WScript.Arguments.Count <> 9 Then WScript.Quit 26');
   AddScriptLine(Script, 'Mode = WScript.Arguments(0)');
   AddScriptLine(Script, 'ExpectedPath = WScript.Arguments(1)');
   AddScriptLine(Script, 'PreviousPath = WScript.Arguments(2)');
   AddScriptLine(Script, 'ExpectedSid = WScript.Arguments(3)');
   AddScriptLine(Script, 'ExpectedTaskName = WScript.Arguments(4)');
-  AddScriptLine(Script, 'SidOutput = WScript.Arguments(5)');
-  AddScriptLine(Script, 'NameOutput = WScript.Arguments(6)');
-  AddScriptLine(Script, 'ProductIdentity = WScript.Arguments(7)');
-  AddScriptLine(Script, 'ProductDescription = WScript.Arguments(8)');
-  AddScriptLine(Script, 'TaskPrefix = WScript.Arguments(9)');
+  AddScriptLine(Script, 'WhoamiPath = WScript.Arguments(5)');
+  AddScriptLine(Script, 'ProductIdentity = WScript.Arguments(6)');
+  AddScriptLine(Script, 'ProductDescription = WScript.Arguments(7)');
+  AddScriptLine(Script, 'TaskPrefix = WScript.Arguments(8)');
+  AddScriptLine(Script, 'Set sidPattern = New RegExp');
+  AddScriptLine(Script, 'sidPattern.Pattern = "^S-1-[0-9]+(-[0-9]+)+$"');
   AddScriptLine(Script, 'If Mode = "validate-uninstall" Or Mode = "uninstall-delete" Then');
   AddScriptLine(Script, '  If ExpectedSid = "" Or ExpectedTaskName = "" Then WScript.Quit 25');
-  AddScriptLine(Script, '  Set sidPattern = New RegExp');
-  AddScriptLine(Script, '  sidPattern.Pattern = "^S-1-[0-9]+(-[0-9]+)+$"');
   AddScriptLine(Script, '  If Not sidPattern.Test(ExpectedSid) Then WScript.Quit 25');
   AddScriptLine(Script, '  currentSid = ExpectedSid');
   AddScriptLine(Script, 'Else');
   AddScriptLine(Script, '  Set shell = CreateObject("WScript.Shell")');
-  AddScriptLine(Script, '  Set whoami = shell.Exec("""" & shell.ExpandEnvironmentStrings("%SystemRoot%\System32\whoami.exe") & """ /user /fo csv /nh")');
+  AddScriptLine(Script, '  Set whoami = shell.Exec("""" & WhoamiPath & """ /user /fo csv /nh")');
   AddScriptLine(Script, '  sidText = whoami.StdOut.ReadAll');
   AddScriptLine(Script, '  If whoami.ExitCode <> 0 Then WScript.Quit 24');
-  AddScriptLine(Script, '  Set sidPattern = New RegExp');
-  AddScriptLine(Script, '  sidPattern.Pattern = """(S-1-[0-9-]+)"""');
-  AddScriptLine(Script, '  Set sidMatch = sidPattern.Execute(sidText)');
+  AddScriptLine(Script, '  Set csvSidPattern = New RegExp');
+  AddScriptLine(Script, '  csvSidPattern.Pattern = """(S-1-[0-9]+(-[0-9]+)+)"""');
+  AddScriptLine(Script, '  Set sidMatch = csvSidPattern.Execute(sidText)');
   AddScriptLine(Script, '  If sidMatch.Count <> 1 Then WScript.Quit 24');
   AddScriptLine(Script, '  currentSid = sidMatch(0).SubMatches(0)');
   AddScriptLine(Script, 'End If');
@@ -319,20 +540,13 @@ begin
   AddScriptLine(Script, 'If ExpectedTaskName <> "" And Not SameText(ExpectedTaskName, TaskName) Then WScript.Quit 25');
   AddScriptLine(Script, 'ExpectedSid = currentSid');
   AddScriptLine(Script, 'ExpectedTaskName = TaskName');
-  AddScriptLine(Script, 'Set fso = CreateObject("Scripting.FileSystemObject")');
-  AddScriptLine(Script, 'Set outputFile = fso.CreateTextFile(SidOutput, True, False)');
-  AddScriptLine(Script, 'outputFile.Write ExpectedSid');
-  AddScriptLine(Script, 'outputFile.Close');
-  AddScriptLine(Script, 'Set outputFile = fso.CreateTextFile(NameOutput, True, False)');
-  AddScriptLine(Script, 'outputFile.Write ExpectedTaskName');
-  AddScriptLine(Script, 'outputFile.Close');
-  AddScriptLine(Script, 'If Mode = "identify" Then WScript.Quit 0');
+  AddScriptLine(Script, 'If Mode = "verify-identity" Then WScript.Quit 0');
   AddScriptLine(Script, 'Set fso = CreateObject("Scripting.FileSystemObject")');
   AddScriptLine(Script, 'Function SameText(LeftValue, RightValue)');
   AddScriptLine(Script, '  SameText = (StrComp(CStr(LeftValue), CStr(RightValue), 1) = 0)');
   AddScriptLine(Script, 'End Function');
   AddScriptLine(Script, 'Function WqlLiteral(Value)');
-  AddScriptLine(Script, '  WqlLiteral = "''" & Replace(CStr(Value), "''", "''''") & "''"');
+  AddScriptLine(Script, '  WqlLiteral = "''" & Replace(Replace(CStr(Value), Chr(92), Chr(92) & Chr(92)), "''", Chr(92) & "''") & "''"');
   AddScriptLine(Script, 'End Function');
   AddScriptLine(Script, 'Function ResolveAccountSid(Identity)');
   AddScriptLine(Script, '  Dim slashAt, accountDomain, accountName, query, accounts, account, count');
@@ -512,44 +726,64 @@ begin
   Result := Script;
 end;
 
+function AllowOriginalUserFileRead(const Path: String): Boolean;
+var
+  ResultCode: Integer;
+begin
+  if not IsAdmin then begin
+    Result := True;
+    Exit;
+  end;
+  { The generated script stays protected even across accounts. }
+  Result := Exec(ExpandConstant('{sys}\icacls.exe'),
+    QuoteWindowsArg(Path) + ' /grant *S-1-5-11:R',
+    ExpandConstant('{sys}'), SW_HIDE, ewWaitUntilTerminated, ResultCode) and
+    (ResultCode = 0);
+end;
+
 function RunTaskMutation(const Mode, ExpectedSid, ExpectedName: String;
   const AsOriginalUser: Boolean; var OwnerSid, TaskName, Failure: String): Boolean;
 var
   ResultCode: Integer;
-  ScriptPath, SidPath, NamePath, PreviousPath, Parameters: String;
-  SidBytes, NameBytes: AnsiString;
+  ScriptPath, PreviousPath, Parameters: String;
 begin
   OwnerSid := '';
   TaskName := '';
   Failure := '';
+  TaskOutcomeUncertain := False;
   ScriptPath := ExpandConstant('{tmp}\LCDSirPlus-Task.vbs');
-  SidPath := ExpandConstant('{tmp}\LCDSirPlus-Task.sid');
-  NamePath := ExpandConstant('{tmp}\LCDSirPlus-Task.name');
   PreviousPath := '';
   if PreviousInstallDir <> '' then
     PreviousPath := AddBackslash(PreviousInstallDir) + 'LCDSirPlus.exe';
-  DeleteFile(SidPath);
-  DeleteFile(NamePath);
-  if not SaveStringToFile(ScriptPath, TaskScript, False) then begin
-    Failure := 'could not prepare the Windows Task Scheduler check';
+  try
+    if not SaveStringToFile(ScriptPath, TaskScript, False) or
+        (AsOriginalUser and not AllowOriginalUserFileRead(ScriptPath)) then begin
+      Failure := 'could not prepare the Windows Task Scheduler check';
+      Result := False;
+      Exit;
+    end;
+    Parameters := QuoteWindowsArg(ScriptPath) + ' ' + QuoteWindowsArg(Mode) +
+      ' ' + QuoteWindowsArg(ExpandConstant('{app}\LCDSirPlus.exe')) +
+      ' ' + QuoteWindowsArg(PreviousPath) + ' ' + QuoteWindowsArg(ExpectedSid) +
+      ' ' + QuoteWindowsArg(ExpectedName) + ' ' + QuoteWindowsArg(ExpandConstant('{sys}\whoami.exe')) +
+      ' ' + QuoteWindowsArg('{#TaskIdentity}') +
+      ' ' + QuoteWindowsArg('{#TaskDescription}') +
+      ' ' + QuoteWindowsArg('{#StartupTaskPrefix}');
+    if AsOriginalUser then
+      Result := ExecAsOriginalUser(ExpandConstant('{sys}\wscript.exe'),
+        Parameters, ExpandConstant('{sys}'), SW_HIDE,
+        ewWaitUntilTerminated, ResultCode)
+    else
+      Result := Exec(ExpandConstant('{sys}\wscript.exe'),
+        Parameters, ExpandConstant('{tmp}'), SW_HIDE,
+        ewWaitUntilTerminated, ResultCode);
+  except
+    Failure := 'could not start the Windows Task Scheduler check: ' + GetExceptionMessage;
+    TaskOutcomeUncertain := (Mode = 'create') or (Mode = 'setup-delete');
+    DeleteFile(ScriptPath);
     Result := False;
     Exit;
   end;
-  Parameters := QuoteWindowsArg(ScriptPath) + ' ' + QuoteWindowsArg(Mode) +
-    ' ' + QuoteWindowsArg(ExpandConstant('{app}\LCDSirPlus.exe')) +
-    ' ' + QuoteWindowsArg(PreviousPath) + ' ' + QuoteWindowsArg(ExpectedSid) +
-    ' ' + QuoteWindowsArg(ExpectedName) + ' ' + QuoteWindowsArg(SidPath) +
-    ' ' + QuoteWindowsArg(NamePath) + ' ' + QuoteWindowsArg('{#TaskIdentity}') +
-    ' ' + QuoteWindowsArg('{#TaskDescription}') +
-    ' ' + QuoteWindowsArg('{#StartupTaskPrefix}');
-  if AsOriginalUser then
-    Result := ExecAsOriginalUser(ExpandConstant('{sys}\wscript.exe'),
-      Parameters, ExpandConstant('{tmp}'), SW_HIDE,
-      ewWaitUntilTerminated, ResultCode)
-  else
-    Result := Exec(ExpandConstant('{sys}\wscript.exe'),
-      Parameters, ExpandConstant('{tmp}'), SW_HIDE,
-      ewWaitUntilTerminated, ResultCode);
   DeleteFile(ScriptPath);
   if not Result then
     Failure := 'could not start the Windows Task Scheduler check'
@@ -582,6 +816,7 @@ begin
     Result := False;
   end
   else if ResultCode = 31 then begin
+    TaskOutcomeUncertain := True;
     Failure := 'Windows refused to update the task, and setup could not restore the previous task or remove the new task';
     Result := False;
   end
@@ -590,6 +825,7 @@ begin
     Result := False;
   end
   else if ResultCode = 33 then begin
+    TaskOutcomeUncertain := True;
     Failure := 'Windows could not confirm the updated task, and setup could not restore the previous task or remove the new task';
     Result := False;
   end
@@ -598,6 +834,7 @@ begin
     Result := False;
   end
   else if ResultCode = 35 then begin
+    TaskOutcomeUncertain := True;
     Failure := 'Windows refused to remove the verified task, and setup could not restore the previous task';
     Result := False;
   end
@@ -606,33 +843,19 @@ begin
     Result := False;
   end
   else if ResultCode = 37 then begin
+    TaskOutcomeUncertain := True;
     Failure := 'Windows could not confirm that the verified task was removed, and setup could not restore the previous task';
     Result := False;
   end
   else if ResultCode <> 0 then begin
+    TaskOutcomeUncertain := (Mode = 'create') or (Mode = 'setup-delete');
     Failure := Format('the Windows Task Scheduler check failed with exit code %d', [ResultCode]);
     Result := False;
   end;
-  if Result and (Mode = 'identify') then
-    if not LoadStringFromFile(SidPath, SidBytes) or
-        not LoadStringFromFile(NamePath, NameBytes) then begin
-      Failure := 'the saved Windows account and task details could not be read';
-      Result := False;
-    end
-    else begin
-      OwnerSid := Trim(String(SidBytes));
-      TaskName := Trim(String(NameBytes));
-      if (OwnerSid = '') or (TaskName = '') then begin
-        Failure := 'the saved Windows account or task name was empty';
-        Result := False;
-      end;
-    end
-  else if Result then begin
+  if Result then begin
     OwnerSid := ExpectedSid;
     TaskName := ExpectedName;
   end;
-  DeleteFile(SidPath);
-  DeleteFile(NamePath);
 end;
 
 function OriginalUserHasRegistration(var QueryFailure: Boolean): Boolean;
@@ -653,7 +876,8 @@ begin
       'On Error GoTo 0' + #13#10 +
       'If errorCode = 0 Then WScript.Quit 0' + #13#10 +
       'If errorCode = -2147024894 Then WScript.Quit 2' + #13#10 +
-      'WScript.Quit 3' + #13#10, False) then begin
+      'WScript.Quit 3' + #13#10, False) or
+      not AllowOriginalUserFileRead(ScriptPath) then begin
     QueryFailure := True;
     Result := False;
     Exit;
@@ -661,7 +885,7 @@ begin
   Parameters := QuoteWindowsArg(ScriptPath) + ' ' +
     QuoteWindowsArg('HKCU\{#UninstallKey}\DisplayName');
   Result := ExecAsOriginalUser(ExpandConstant('{sys}\wscript.exe'),
-    Parameters, ExpandConstant('{tmp}'), SW_HIDE,
+    Parameters, ExpandConstant('{sys}'), SW_HIDE,
     ewWaitUntilTerminated, ResultCode);
   DeleteFile(ScriptPath);
   if not Result then begin
@@ -695,35 +919,37 @@ begin
         Result := False;
     end;
   end;
-  if HadPriorOwner then begin
-    if not CopyFile(PriorOwnerCopy, OwnerPath, False) then
+  if not PreserveMachineStartup and not TaskOutcomeUncertain then begin
+    if HadPriorOwner then begin
+      if not CopyFileAtomic(PriorOwnerCopy, OwnerPath) then
+        Result := False;
+    end
+    else if FileExists(OwnerPath) and not DeleteFile(OwnerPath) then
       Result := False;
-  end
-  else if FileExists(OwnerPath) and not DeleteFile(OwnerPath) then
-    Result := False;
+  end;
   RemoveDir(ExtractFileDir(CachePath));
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
-  OppositeExists, QueryFailure, SameScopeExists: Boolean;
-  AppDir, OppositeInstallDir, OppositeOwnerSid, OwnerSid, TaskName, Failure,
+  QueryFailure, SameScopeExists, HasMetadata, HasOwner, VerifiedUser: Boolean;
+  AppDir, SavedOwnerSid, OwnerSid, TaskName, Failure, PreviousTasks,
     CachePath, OwnerPath: String;
 begin
   Result := '';
   PreviousInstallDir := '';
-  if not RunTaskMutation('identify', '', '', True, CurrentUserSid,
-      CurrentTaskName, Failure) then begin
-    Result := 'Setup could not identify the Windows account that started it. ' +
-      'No installed files or startup task were changed. Start setup again from that account''s normal Windows desktop and retry. Details: ' + Failure + '.';
-    Exit;
-  end;
-  if not IsSidValue(CurrentUserSid) then begin
-    Result := 'Setup could not verify the Windows account that started it. ' +
-      'No installed files or startup task were changed. Start setup again from that account''s normal Windows desktop and retry.';
+  PreserveMachineStartup := False;
+  if not IsAdminInstallMode and RegKeyExists(HKLM64, UninstallKey) then begin
+    Result := 'LCDSirPlus is already installed for all users. No files or startup task were changed. ' +
+      'Run setup in all-users mode to upgrade the existing installation.';
     Exit;
   end;
   AppDir := ExpandConstant('{app}');
+  if IsAdminInstallMode and not TrustedMachineInstallFolder(AppDir) then begin
+    Result := 'All-users setup requires the protected LCDSirPlus folder directly under Program Files. ' +
+      'No installed files or startup task were changed.';
+    Exit;
+  end;
   if FileExists(AddBackslash(AppDir) + 'INSTALL-MANIFEST.txt') or
       FileExists(AddBackslash(AppDir) + 'Install.ps1') or
       FileExists(AddBackslash(AppDir) + 'Uninstall.ps1') then begin
@@ -741,47 +967,66 @@ begin
       Result := 'Windows has an incomplete ''LCDSirPlus 0.3.0'' entry in Settings > Apps > Installed apps. ' +
         'No installed files or startup task were changed. Uninstall ''LCDSirPlus 0.3.0'' from that screen, then run LCDSirPlus Setup again.';
       Exit;
-    end
     end;
-
-  if SameScopeExists then begin
-    if not ReadOwnerMetadata(PreviousInstallDir, OppositeOwnerSid,
-        TaskName) or
-        (CompareText(OppositeOwnerSid, CurrentUserSid) <> 0) then begin
-      Result := 'Setup could not verify the existing ''LCDSirPlus 0.3.0'' installation for this Windows account. ' +
-        'The installation and its startup task were left unchanged. Sign in to the Windows account that installed ''LCDSirPlus 0.3.0'', uninstall it from Settings > Apps > Installed apps, then run LCDSirPlus Setup again.';
+    if CompareText(RemoveBackslashUnlessRoot(ExpandFileName(PreviousInstallDir)),
+        RemoveBackslashUnlessRoot(ExpandFileName(AppDir))) <> 0 then begin
+      Result := 'To repair LCDSirPlus, use the existing installation folder: ' + PreviousInstallDir + '.';
       Exit;
+    end;
+    HasMetadata := ReadOwnerMetadata(PreviousInstallDir, SavedOwnerSid, TaskName);
+    HasOwner := ReadOwnerBinding(ScopeRoot, PreviousInstallDir, OwnerSid);
+    if IsAdminInstallMode then
+      PreserveMachineStartup := (not HasMetadata and not HasOwner) or
+        (HasMetadata and HasOwner and (CompareText(SavedOwnerSid, OwnerSid) <> 0));
+    if HasOwner then
+      SavedOwnerSid := OwnerSid
+    else if not HasMetadata then
+      SavedOwnerSid := '';
+  end;
+
+  if not PreserveMachineStartup then begin
+    VerifiedUser := ReadSetupOwnerSid(CurrentUserSid);
+    CurrentTaskName := '{#StartupTaskPrefix}' + CurrentUserSid;
+    if VerifiedUser and ((SavedOwnerSid = '') or
+        (CompareText(SavedOwnerSid, CurrentUserSid) = 0)) then
+      VerifiedUser := RunTaskMutation('verify-identity', CurrentUserSid, CurrentTaskName,
+        True, OwnerSid, TaskName, Failure)
+    else
+      VerifiedUser := False;
+    if not VerifiedUser then begin
+      if IsAdminInstallMode and SameScopeExists then
+        PreserveMachineStartup := True
+      else begin
+        Result := 'Setup could not verify the Windows account for this installation. ' +
+          'No installed files or startup task were changed. Start setup again from the original account''s normal Windows desktop and retry.';
+        Exit;
+      end;
     end;
   end;
 
-  if IsAdminInstallMode then begin
-    OppositeExists := OriginalUserHasRegistration(QueryFailure);
+  if IsAdminInstallMode and not SameScopeExists then begin
+    if OriginalUserHasRegistration(QueryFailure) then begin
+      Result := '''LCDSirPlus 0.3.0'' is already installed for this Windows account. ' +
+        'That installation and its startup task were left unchanged. Uninstall ''LCDSirPlus 0.3.0'' from Settings > Apps > Installed apps, then run LCDSirPlus Setup again and choose the other installation option.';
+      Exit;
+    end;
     if QueryFailure then begin
       Result := 'Setup could not check ''LCDSirPlus 0.3.0'' in Settings > Apps > Installed apps for this Windows account. ' +
         'No installed files or startup task were changed. Start setup again from this account''s normal Windows desktop and retry.';
       Exit;
     end;
-  end
-  else begin
-    OppositeExists := RegKeyExists(HKLM64, UninstallKey);
-    if OppositeExists then begin
-      if not RegQueryStringValue(HKLM64, UninstallKey, 'InstallLocation',
-          OppositeInstallDir) or (Trim(OppositeInstallDir) = '') or
-          not ReadOwnerMetadata(OppositeInstallDir, OppositeOwnerSid,
-          TaskName) then begin
-        Result := 'Setup could not verify the existing ''LCDSirPlus 0.3.0'' installation in Settings > Apps > Installed apps. ' +
-          'The installation and its startup task were left unchanged. Sign in to the Windows account that installed it, uninstall ''LCDSirPlus 0.3.0'' from that screen, then run LCDSirPlus Setup again.';
-        Exit;
-      end;
-      OppositeExists := CompareText(OppositeOwnerSid, CurrentUserSid) = 0;
+  end;
+
+  if PreserveMachineStartup then begin
+    Log('Upgrading all-users program files without changing the saved startup task or owner records.');
+    if RegQueryStringValue(HKLM64, UninstallKey, 'Inno Setup: Selected Tasks', PreviousTasks) then begin
+      if Pos(',startup,', ',' + Lowercase(PreviousTasks) + ',') <> 0 then
+        WizardSelectTasks('startup')
+      else
+        WizardSelectTasks('!startup');
     end;
-  end;
-  if OppositeExists then begin
-    Result := '''LCDSirPlus 0.3.0'' is already installed for this Windows account. ' +
-      'That installation and its startup task were left unchanged. Uninstall ''LCDSirPlus 0.3.0'' from Settings > Apps > Installed apps, then run LCDSirPlus Setup again and choose the other installation option.';
-    Exit;
-  end;
-  if not RunTaskMutation('validate-setup', CurrentUserSid, CurrentTaskName,
+  end
+  else if not RunTaskMutation('validate-setup', CurrentUserSid, CurrentTaskName,
       True, OwnerSid, TaskName, Failure) then begin
     Result := 'Setup could not safely update the ''LCDSirPlus startup task'' in Task Scheduler > Task Scheduler Library: ' +
       Failure + '. The existing task and installed files were left unchanged. Do not delete the task unless you have verified that it belongs to LCDSirPlus. Correct the Windows error, then run LCDSirPlus Setup again.';
@@ -801,17 +1046,19 @@ begin
   if HadPriorCache and not SourceIsCache and
       not CopyFile(CachePath, PriorCacheCopy, False) then
     Result := 'Setup could not preserve the existing repair file before updating the ''LCDSirPlus startup task''. No startup task was changed. Close setup and retry.'
-  else if HadPriorOwner and not CopyFile(OwnerPath, PriorOwnerCopy, False) then
+  else if not PreserveMachineStartup and HadPriorOwner and
+      not CopyFile(OwnerPath, PriorOwnerCopy, False) then
     Result := 'Setup could not preserve the existing uninstall details before updating the ''LCDSirPlus startup task''. No startup task was changed. Close setup and retry.';
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 var
-  OwnerSid, TaskName, Failure, CachePath, MetadataTaskName: String;
+  OwnerSid, TaskName, Failure, CachePath: String;
   MetadataPrepared, MetadataRolledBack: Boolean;
 begin
   if CurStep <> ssPostInstall then
     Exit;
+  PostInstallFailed := True;
   MetadataPrepared := True;
   CachePath := ExpandConstant('{app}\installer\LCDSirPlus-Setup.exe');
   if not ForceDirectories(ExtractFileDir(CachePath)) then
@@ -821,12 +1068,8 @@ begin
     MetadataPrepared := False;
   if not FileExists(CachePath) then
     MetadataPrepared := False;
-  if WizardIsTaskSelected('startup') then
-    MetadataTaskName := CurrentTaskName
-  else
-    MetadataTaskName := '';
-  if MetadataPrepared and not WriteOwnerMetadata(CurrentUserSid,
-      MetadataTaskName) then
+  if MetadataPrepared and not PreserveMachineStartup and not WriteOwnerMetadata(CurrentUserSid,
+      CurrentTaskName) then
     MetadataPrepared := False;
 
   if not MetadataPrepared then begin
@@ -835,6 +1078,11 @@ begin
       RaiseException('Setup could not prepare the files needed to repair or uninstall LCDSirPlus. The previous maintenance files were restored. Retry setup.')
     else
       RaiseException('Setup could not prepare the files needed to repair or uninstall LCDSirPlus, and could not restore the previous maintenance files. Personal LCDSirPlus settings were not touched. Close setup and retry.');
+  end;
+
+  if PreserveMachineStartup then begin
+    PostInstallFailed := False;
+    Exit;
   end;
 
   if WizardIsTaskSelected('startup') then
@@ -847,23 +1095,48 @@ begin
     MetadataRolledBack := RollbackPreparedMetadata;
     if MetadataRolledBack then
       RaiseException('Setup could not update the ''LCDSirPlus startup task'' in Task Scheduler > Task Scheduler Library: ' + Failure +
-        '. The previous task and maintenance files were restored. Personal LCDSirPlus settings were not touched. Retry setup.')
+        '. Maintenance rollback finished. If task restoration was uncertain, its owner record was kept for later cleanup. Personal LCDSirPlus settings were not touched. Retry setup.')
     else
       RaiseException('Setup could not update the ''LCDSirPlus startup task'' in Task Scheduler > Task Scheduler Library: ' + Failure +
         '. Setup could not restore all previous task or maintenance data. Personal LCDSirPlus settings were not touched. Close setup and retry.');
   end;
+  { Keep the named task recoverable until Task Scheduler confirms deletion. }
+  if not WizardIsTaskSelected('startup') and
+      not WriteOwnerMetadata(CurrentUserSid, '') then begin
+    RaiseException('Setup removed the LCDSirPlus startup task but could not finish updating the uninstall details. Retry setup.');
+  end;
+  PostInstallFailed := False;
+end;
+
+function GetCustomSetupExitCode: Integer;
+begin
+  Result := 0;
+  if PostInstallFailed then
+    Result := 10;
 end;
 
 function InitializeUninstall: Boolean;
 var
   OwnerSid, TaskName, Failure: String;
+  HasMetadata, HasOwner: Boolean;
 begin
   PreviousInstallDir := '';
   UninstallTaskSid := '';
   UninstallTaskName := '';
-  if not ReadOwnerMetadata(ExpandConstant('{app}'), UninstallTaskSid,
-      UninstallTaskName) then begin
-    SuppressibleMsgBox('LCDSirPlus uninstall could not verify whether it created the ''LCDSirPlus startup task'' in Task Scheduler > Task Scheduler Library. The startup task, installed files, and personal settings were left unchanged. Sign in to the Windows account that installed ''LCDSirPlus 0.3.0'', then retry uninstall from Settings > Apps > Installed apps.',
+  if IsAdminInstallMode and not TrustedMachineInstallFolder(ExpandConstant('{app}')) then begin
+    SuppressibleMsgBox('LCDSirPlus could not verify the all-users installation folder. The startup task and installed files were left unchanged.',
+      mbError, MB_OK, IDOK);
+    Result := False;
+    Exit;
+  end;
+  HasMetadata := ReadOwnerMetadata(ExpandConstant('{app}'), UninstallTaskSid, UninstallTaskName);
+  HasOwner := ReadOwnerBinding(ScopeRoot, ExpandConstant('{app}'), OwnerSid);
+  if HasOwner and (not HasMetadata or (CompareText(UninstallTaskSid, OwnerSid) <> 0)) then begin
+    UninstallTaskSid := OwnerSid;
+    UninstallTaskName := '{#StartupTaskPrefix}' + OwnerSid;
+  end
+  else if not HasMetadata then begin
+    SuppressibleMsgBox('LCDSirPlus uninstall could not verify whether it created the ''LCDSirPlus startup task'' in Task Scheduler > Task Scheduler Library. The startup task, installed files, and personal settings were left unchanged. From the original Windows account, repair this installation with verified LCDSirPlus Setup and then retry uninstall. See the recovery section of the instruction manual.',
       mbError, MB_OK, IDOK);
     Result := False;
     Exit;

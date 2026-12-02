@@ -45,6 +45,8 @@ launches under a smoke configuration with `preview_mode never` and
 `start_minimized 1`, so automation shows no desktop window. The
 invalid-configuration smoke is the one exception: its native startup-error
 dialog is the assertion.
+The virtual and normal lifecycle smokes use temporary diagnostics and profile
+directories so they do not touch the operator's logs or recovery journal.
 `-ReleaseOnly` stops after release tests and does not package.
 
 Public scripts expose PowerShell help. From the repository root, inspect the
@@ -60,9 +62,9 @@ Get-Help .\scripts\Build.ps1 -Full
 Get-Help .\scripts\Build-Manual.ps1 -Full
 ```
 
-`build.rs` copies root `lcdsirplus.txt` beside Cargo executables. It does not
-copy `lcdsirplus.local.txt`. Installed runs use the per-user configuration path
-instead.
+`build.rs` seeds `lcdsirplus.txt` beside Cargo executables when it is missing.
+Rebuilds preserve an existing file. It does not copy `lcdsirplus.local.txt`.
+Installed runs use the per-user configuration path instead.
 
 The binary uses the Windows GUI subsystem. Normal dashboard launch has no
 console. One-shot commands attach to a parent console or redirected handles.
@@ -117,15 +119,24 @@ pwsh -NoProfile -File .\scripts\Build.ps1
 ```
 
 Release packaging requires a clean unchanged Git HEAD. It runs the quality
-checks, creates the source ZIP from `git archive HEAD`, and produces
+checks, creates the source ZIP from `git archive` of the captured commit, and produces
 deterministic portable/source ZIPs and a versioned setup EXE. The source ZIP is
 the committed HEAD, never an overlay of uncommitted worktree files. Each ZIP has
 one root, `SOURCE-COMMIT.txt`, and a sorted `PACKAGE-MANIFEST.txt`. The outer
 checksum file covers the ZIPs and setup EXE.
 
 `REPRODUCIBILITY.json` records source and tool identities without local paths.
+Package validation compares the staged and portable executable, Discord DLL,
+and default configuration against both recorded builds. It also verifies that
+the source ZIP's raw byte manifest matches the build's input manifest.
 The setup is compiled twice and must match byte-for-byte. Static package tests
 do not install it.
+
+An existing output directory is preserved as a sibling backup when a release is
+published; the build prints its path and does not remove it. For standalone
+`Package-Test.ps1 -Mode All`, supply `-ExpectedPortableSha256` from a trusted
+source independent of the package directory. The script checks it before
+extracting and running the portable smoke checks.
 
 The current document inventories are:
 
@@ -164,6 +175,15 @@ cover install scope, startup-task ownership, repair, collision refusal,
 uninstall, and LocalAppData preservation. Interactive cancellation,
 over-the-shoulder approval, and second-account coexistence still need explicit
 manual checks where automation cannot reproduce them.
+For the all-users path, start setup from a normal desktop, test both the
+owner's UAC consent and an administrator approving for another account, and
+check the original user's startup task. Repeat without startup selected.
+All-users qualification requires an unused `%ProgramFiles%\LCDSirPlus` on
+the disposable system. Setup checks directory ownership, write permissions,
+and links before accepting that location.
+Also verify a same-scope repair refuses a different destination before writes,
+and that a post-install maintenance or startup-task failure returns setup exit
+code 10. A failed post-install step can leave program files installed.
 
 ## Update documentation
 
@@ -181,7 +201,9 @@ pwsh -NoProfile -File .\scripts\Build-Manual.ps1
 ```
 
 PowerShell 7 and installed Chrome or Edge are required. The script normalizes
-PDF timestamps and replaces the tracked PDF only after validation.
+PDF timestamps and records the Markdown SHA-256 digest in the PDF metadata.
+The test and packaging scripts reject a PDF whose source digest no longer
+matches the Markdown.
 
 ## Keep notices current
 

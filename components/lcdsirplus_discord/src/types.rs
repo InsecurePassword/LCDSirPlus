@@ -111,7 +111,12 @@ pub(crate) fn config_to_settings(config: &Config) -> LcsdSettings {
 
 /// The state projection into the host-owned POD (bounded, fixed layout, truncating at the
 /// documented capacities; user ids are <= 20 digits by `validate_user_id`).
-pub(crate) fn project_state(state: &DiscordState, revision: u64, out: &mut LcsdState) {
+pub(crate) fn project_state<'a>(
+    state: &DiscordState,
+    revision: u64,
+    speakers: impl Iterator<Item = &'a Speaker>,
+    out: &mut LcsdState,
+) {
     out.size = std::mem::size_of::<LcsdState>() as u32;
     out.revision = revision;
     out.connected = state.connected as u8;
@@ -124,8 +129,8 @@ pub(crate) fn project_state(state: &DiscordState, revision: u64, out: &mut LcsdS
     out.connection_state_len = write_text(&mut out.connection_state, &state.connection_state);
     out.error_len = write_text(&mut out.error, &state.error);
     out.updated_unix_ms = unix_ms(state.updated);
-    let count = state.speakers.len().min(LCSD_MAX_SPEAKERS);
-    for (index, speaker) in state.speakers.iter().take(count).enumerate() {
+    out.speaker_count = 0;
+    for (index, speaker) in speakers.take(LCSD_MAX_SPEAKERS).enumerate() {
         let mut entry = LcsdSpeaker::default();
         entry.user_id_len = write_text(&mut entry.user_id, &speaker.user_id);
         entry.name_len = write_text(&mut entry.name, &speaker.name);
@@ -134,8 +139,48 @@ pub(crate) fn project_state(state: &DiscordState, revision: u64, out: &mut LcsdS
         entry.started_unix_ms = unix_ms(speaker.started_at);
         entry.stopped_unix_ms = unix_ms(speaker.stopped_at);
         out.speakers[index] = entry;
+        out.speaker_count += 1;
     }
-    out.speaker_count = count as u32;
+}
+
+/// Rank the visible speakers before the ABI truncates the list. The count also
+/// includes speakers outside the array so the host can format its +N suffix.
+pub(crate) fn project_voice_state(
+    state: &DiscordState,
+    revision: u64,
+    config: &Config,
+    now: SystemTime,
+    out: &mut LcsdState,
+) -> Option<SystemTime> {
+    let mut next_expiry = None;
+    let mut visible = Vec::new();
+    for speaker in &state.speakers {
+        if speaker.is_self && !config.discord_show_self {
+            continue;
+        }
+        if !speaker.speaking {
+            let Some(expiry) = speaker
+                .stopped_at
+                .filter(|stopped| *stopped <= now)
+                .and_then(|stopped| stopped.checked_add(config.discord_linger))
+                .filter(|expiry| now <= *expiry)
+            else {
+                continue;
+            };
+            next_expiry =
+                Some(next_expiry.map_or(expiry, |current: SystemTime| current.min(expiry)));
+        }
+        visible.push(speaker);
+    }
+    visible.sort_unstable_by(|a, b| {
+        b.speaking
+            .cmp(&a.speaking)
+            .then_with(|| a.started_at.cmp(&b.started_at))
+            .then_with(|| a.user_id.cmp(&b.user_id))
+    });
+    project_state(state, revision, visible.iter().copied(), out);
+    out.speaker_count = visible.len() as u32;
+    next_expiry
 }
 
 impl LcsdState {

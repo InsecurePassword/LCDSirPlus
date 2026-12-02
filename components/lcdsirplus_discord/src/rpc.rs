@@ -7,13 +7,17 @@
 //! thread, file, `Config` or `model` type of the app crosses into here.
 
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::os::windows::io::AsRawHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::abi::{LcsdHostApi, LcsdState, LCSD_E_LEGACY, LCSD_E_NOT_FOUND, LCSD_OK};
+use crate::abi::{
+    LcsdHostApi, LcsdState, LCSD_E_LEGACY, LCSD_E_NOT_FOUND, LCSD_MAX_VOICE_MEMBERS,
+    LCSD_NAME_CAPACITY, LCSD_OK,
+};
 use crate::json::Json;
-use crate::types::{project_state, unix_ms, Config, DiscordState, Speaker};
+use crate::types::{project_state, project_voice_state, unix_ms, Config, DiscordState, Speaker};
 #[cfg(test)]
 use std::io::{Read, Write};
 
@@ -28,6 +32,7 @@ pub(crate) const MAX_FRAME: usize = 4 * 1024 * 1024;
 pub(crate) const MAX_TOKEN_RESPONSE: usize = 1024 * 1024;
 
 pub(crate) const PIPE_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const PIPE_RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const TOKEN_TIMEOUT: Duration = Duration::from_secs(20);
 pub(crate) const REQUIRED_SCOPES: [&str; 3] = ["rpc", "identify", "rpc.voice.read"];
 
@@ -202,25 +207,51 @@ impl Tracker {
             self.state.updated = Some(now);
             return Ok(());
         }
+        let voices = data
+            .get("voice_states")
+            .and_then(Json::as_arr)
+            .unwrap_or_default();
+        if voices.len() > LCSD_MAX_VOICE_MEMBERS {
+            return Err("Discord voice roster exceeds the supported member limit".into());
+        }
         let channel_id = field(data, "id");
+        let mut speaking = HashMap::new();
         if !channel_id.is_empty() && channel_id != self.state.channel_id {
             self.state.speakers = Vec::new();
+        } else if !channel_id.is_empty() {
+            speaking.extend(
+                self.state
+                    .speakers
+                    .drain(..)
+                    .filter(|speaker| {
+                        speaker.speaking
+                            || speaker.started_at.is_some()
+                            || speaker.stopped_at.is_some()
+                    })
+                    .map(|speaker| {
+                        (
+                            speaker.user_id,
+                            (speaker.speaking, speaker.started_at, speaker.stopped_at),
+                        )
+                    }),
+            );
         } else {
             self.state.speakers.clear();
         }
         self.state.channel_id = channel_id;
         self.state.channel_name = field(data, "name");
-        for voice in data
-            .get("voice_states")
-            .and_then(Json::as_arr)
-            .unwrap_or_default()
-        {
-            let speaker = self.speaker_from_voice(voice);
-            if speaker.user_id.is_empty() {
+        for voice in voices {
+            let mut speaker = self.speaker_from_voice(voice);
+            if validate_user_id(&speaker.user_id).is_err() {
                 continue;
             }
             if speaker.is_self {
                 self.update_self_flags(voice);
+            }
+            if let Some((active, started, stopped)) = speaking.remove(&speaker.user_id) {
+                speaker.speaking = active;
+                speaker.started_at = started;
+                speaker.stopped_at = stopped;
             }
             self.state.speakers.push(speaker);
         }
@@ -236,7 +267,10 @@ impl Tracker {
                 if id.is_empty() {
                     return Err("Discord speaking event omitted user_id".into());
                 }
-                let index = self.speaker_index_or_insert(&id);
+                validate_user_id(&id)?;
+                let Some(index) = self.speaker_index_or_insert(&id) else {
+                    return Ok(true);
+                };
                 let speaker = &mut self.state.speakers[index];
                 if event == "SPEAKING_START" {
                     speaker.speaking = true;
@@ -252,7 +286,10 @@ impl Tracker {
                 if replacement.user_id.is_empty() {
                     return Err("Discord voice state omitted user id".into());
                 }
-                let index = self.speaker_index_or_insert(&replacement.user_id);
+                validate_user_id(&replacement.user_id)?;
+                let Some(index) = self.speaker_index_or_insert(&replacement.user_id) else {
+                    return Ok(true);
+                };
                 let existing = &mut self.state.speakers[index];
                 existing.name = replacement.name;
                 existing.is_self = replacement.is_self;
@@ -285,22 +322,27 @@ impl Tracker {
     fn speaker_from_voice(&self, voice: &Json) -> Speaker {
         let user = voice.get("user").unwrap_or(&Json::Null);
         let id = field(user, "id");
+        let mut name = display_name(voice, user, &id);
+        name.truncate(name.floor_char_boundary(LCSD_NAME_CAPACITY));
         Speaker {
             user_id: id.clone(),
-            name: display_name(voice, user, &id),
+            name,
             is_self: id == self.self_id,
             ..Default::default()
         }
     }
 
-    fn speaker_index_or_insert(&mut self, id: &str) -> usize {
+    fn speaker_index_or_insert(&mut self, id: &str) -> Option<usize> {
         if let Some(index) = self
             .state
             .speakers
             .iter()
             .position(|speaker| speaker.user_id == id)
         {
-            return index;
+            return Some(index);
+        }
+        if self.state.speakers.len() >= LCSD_MAX_VOICE_MEMBERS {
+            return None;
         }
         self.state.speakers.push(Speaker {
             user_id: id.into(),
@@ -308,7 +350,7 @@ impl Tracker {
             is_self: id == self.self_id,
             ..Default::default()
         });
-        self.state.speakers.len() - 1
+        Some(self.state.speakers.len() - 1)
     }
 
     fn update_self_flags(&mut self, voice: &Json) {
@@ -653,10 +695,7 @@ pub(crate) fn remaining_timeout_ms(deadline: Instant) -> Result<i32, String> {
     Ok(remaining.as_millis().clamp(1, i32::MAX as u128) as i32)
 }
 
-pub(crate) fn exchange_token_native(
-    form: &str,
-    deadline: Instant,
-) -> Result<TokenResponse, String> {
+fn open_token_session() -> Result<WinHttpHandle, String> {
     use windows::core::{w, PCWSTR};
     use windows::Win32::Networking::WinHttp::*;
     unsafe {
@@ -665,11 +704,38 @@ pub(crate) fn exchange_token_native(
             WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
             PCWSTR::null(),
             PCWSTR::null(),
-            WINHTTP_FLAG_SECURE_DEFAULTS,
+            0,
         ));
         if session.0.is_null() {
             return Err("Discord token transport could not start".into());
         }
+        // SECURE_DEFAULTS forces async I/O. Keep its TLS floor on this synchronous worker.
+        let protocols = (WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3)
+            .to_ne_bytes();
+        WinHttpSetOption(
+            Some(session.0),
+            WINHTTP_OPTION_SECURE_PROTOCOLS,
+            Some(&protocols),
+        )
+        .map_err(|_| "Discord token transport TLS setup failed".to_string())?;
+        WinHttpSetOption(
+            Some(session.0),
+            WINHTTP_OPTION_TLS_PROTOCOL_INSECURE_FALLBACK,
+            Some(&0u32.to_ne_bytes()),
+        )
+        .map_err(|_| "Discord token transport TLS fallback setup failed".to_string())?;
+        Ok(session)
+    }
+}
+
+pub(crate) fn exchange_token_native(
+    form: &str,
+    deadline: Instant,
+) -> Result<TokenResponse, String> {
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::Networking::WinHttp::*;
+    unsafe {
+        let session = open_token_session()?;
         let timeout = remaining_timeout_ms(deadline)?;
         WinHttpSetTimeouts(session.0, timeout, timeout, timeout, timeout)
             .map_err(|_| "Discord token transport timeout setup failed".to_string())?;
@@ -740,6 +806,7 @@ pub(crate) fn exchange_token_native(
             }
             append_token_body(&mut body, &chunk[..read as usize])?;
         }
+        remaining_timeout_ms(deadline)?;
         if status / 100 != 2 {
             return Err(format!("Discord token exchange failed: HTTP {}", status));
         }
@@ -903,7 +970,7 @@ impl Pipe {
         &self,
         overlapped: &windows::Win32::System::IO::OVERLAPPED,
         canceled: &C,
-        deadline: Option<Instant>,
+        deadline: Instant,
         operation: &str,
     ) -> Result<usize, String> {
         use windows::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
@@ -912,7 +979,7 @@ impl Pipe {
                 self.cancel_and_drain(overlapped);
                 return Err("Discord session canceled".into());
             }
-            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            if Instant::now() >= deadline {
                 self.cancel_and_drain(overlapped);
                 return Err(format!("Discord IPC {} timed out", operation));
             }
@@ -953,7 +1020,7 @@ impl Pipe {
         match result {
             Ok(()) => self.completed(&overlapped, "write"),
             Err(error) if error.code() == ERROR_IO_PENDING.to_hresult() => {
-                self.wait(&overlapped, canceled, Some(deadline), "write")
+                self.wait(&overlapped, canceled, deadline, "write")
             }
             Err(_) => Err("Discord IPC write failed".into()),
         }
@@ -982,8 +1049,15 @@ impl Pipe {
         &mut self,
         data: &mut [u8],
         canceled: &C,
+        deadline: Instant,
     ) -> Result<usize, String> {
         use windows::Win32::Foundation::ERROR_IO_PENDING;
+        if canceled() {
+            return Err("Discord session canceled".into());
+        }
+        if Instant::now() >= deadline {
+            return Err("Discord IPC read timed out".into());
+        }
         unsafe {
             windows::Win32::System::Threading::ResetEvent(self.event)
                 .map_err(|_| "Discord IPC read event reset failed".to_string())?;
@@ -1000,16 +1074,21 @@ impl Pipe {
         match result {
             Ok(()) => self.completed(&overlapped, "read"),
             Err(error) if error.code() == ERROR_IO_PENDING.to_hresult() => {
-                self.wait(&overlapped, canceled, None, "read")
+                self.wait(&overlapped, canceled, deadline, "read")
             }
             Err(_) => Err("Discord IPC read failed".into()),
         }
     }
 
-    fn read_exact<C: Fn() -> bool>(&mut self, data: &mut [u8], canceled: &C) -> Result<(), String> {
+    fn read_exact<C: Fn() -> bool>(
+        &mut self,
+        data: &mut [u8],
+        canceled: &C,
+        deadline: Instant,
+    ) -> Result<(), String> {
         let mut offset = 0;
         while offset < data.len() {
-            let read = self.read_some(&mut data[offset..], canceled)?;
+            let read = self.read_some(&mut data[offset..], canceled, deadline)?;
             if read == 0 || read > data.len() - offset {
                 return Err("Discord IPC closed".into());
             }
@@ -1018,23 +1097,26 @@ impl Pipe {
         Ok(())
     }
 
-    fn read_packet<C: Fn() -> bool>(&mut self, canceled: &C) -> Result<(u32, Vec<u8>), String> {
+    fn read_packet<C: Fn() -> bool>(
+        &mut self,
+        canceled: &C,
+        deadline: Instant,
+    ) -> Result<(u32, Vec<u8>), String> {
         let mut header = [0u8; 8];
-        self.read_exact(&mut header, canceled)?;
+        self.read_exact(&mut header, canceled, deadline)?;
         let opcode = u32::from_le_bytes(header[..4].try_into().unwrap());
         let length = u32::from_le_bytes(header[4..].try_into().unwrap()) as usize;
         if length > MAX_FRAME {
             return Err(format!("Discord frame length {} exceeds limit", length));
         }
         let mut body = vec![0u8; length];
-        self.read_exact(&mut body, canceled)?;
+        self.read_exact(&mut body, canceled, deadline)?;
         Ok((opcode, body))
     }
 
     /// WO-TEL-D3-C: the bounded step primitive. A `poll_io` step may not block on an idle pipe, so
     /// the component asks the OS how many bytes are queued and waits in the shipped 20 ms quanta
-    /// until the step deadline; the frame read that follows is then already deliverable, so no
-    /// overlapped read is cancelled mid-frame (no partial-frame data loss).
+    /// until the idle deadline. A partial frame gets its own read deadline.
     pub(crate) fn data_available(
         &self,
         canceled: &dyn Fn() -> bool,
@@ -1200,21 +1282,24 @@ pub(crate) struct Rpc {
     pub(crate) api: LcsdHostApi,
     pub(crate) ready_user_id: String,
     nonce: u64,
-    pub(crate) account_changed: bool,
+    pub(crate) invalidated: bool,
     pub(crate) current_user_subscribed: bool,
     pending_refresh: bool,
     global_subscribed: bool,
     channel_subscribed: String,
+    display_config: Config,
+    next_linger_expiry: Option<SystemTime>,
     pub(crate) published: LcsdState,
 }
 
 impl Rpc {
     fn clear_session(&mut self) {
-        self.account_changed = true;
+        self.invalidated = true;
         let mut output = LcsdState::default();
         project_state(
             &disconnected_account_state(),
             self.published.revision + 1,
+            std::iter::empty(),
             &mut output,
         );
         self.published = output;
@@ -1235,15 +1320,22 @@ impl Rpc {
         self.tracker.handle(event, data, SystemTime::now())
     }
 
-    pub(crate) fn read(&mut self) -> Result<(u32, Vec<u8>), String> {
+    pub(crate) fn read(&mut self, deadline: Instant) -> Result<(u32, Vec<u8>), String> {
         let api = self.api;
-        self.file.read_packet(&|| (api.canceled)(api.context) != 0)
+        let result = self
+            .file
+            .read_packet(&|| (api.canceled)(api.context) != 0, deadline);
+        self.invalidated |= result.is_err();
+        result
     }
 
     pub(crate) fn write(&mut self, opcode: u32, body: &[u8]) -> Result<(), String> {
         let api = self.api;
-        self.file
-            .write_packet(opcode, body, &|| (api.canceled)(api.context) != 0)
+        let result = self
+            .file
+            .write_packet(opcode, body, &|| (api.canceled)(api.context) != 0);
+        self.invalidated |= result.is_err();
+        result
     }
 
     pub(crate) fn command(
@@ -1252,6 +1344,9 @@ impl Rpc {
         event: &str,
         args: Option<&str>,
     ) -> Result<Payload, String> {
+        if self.invalidated {
+            return Err("Discord session is invalidated".into());
+        }
         self.nonce += 1;
         let nonce = self.nonce.to_string();
         let mut body = format!(
@@ -1268,11 +1363,15 @@ impl Rpc {
         }
         body.push('}');
         self.write(OP_FRAME, body.as_bytes())?;
+        let deadline = Instant::now() + PIPE_RESPONSE_TIMEOUT;
         loop {
-            let (opcode, data) = self.read()?;
+            let (opcode, data) = self.read(deadline)?;
             match opcode {
                 OP_PING => self.write(OP_PONG, &data)?,
-                OP_CLOSE => return Err(close_error(&data)),
+                OP_CLOSE => {
+                    self.invalidated = true;
+                    return Err(close_error(&data));
+                }
                 OP_FRAME => {
                     let payload = match decode_payload(&data) {
                         Ok(payload) => payload,
@@ -1298,6 +1397,13 @@ impl Rpc {
     }
 
     pub(crate) fn refresh_channel(&mut self) -> Result<(), String> {
+        self.refresh_channel_with(Self::command)
+    }
+
+    fn refresh_channel_with(
+        &mut self,
+        mut command: impl FnMut(&mut Self, &str, &str, Option<&str>) -> Result<Payload, String>,
+    ) -> Result<(), String> {
         const CHANNEL_EVENTS: [&str; 5] = [
             "VOICE_STATE_CREATE",
             "VOICE_STATE_UPDATE",
@@ -1308,32 +1414,34 @@ impl Rpc {
         require_current_user_subscription(self.current_user_subscribed)?;
         for _ in 0..3 {
             self.pending_refresh = false;
-            let response = self.command("GET_SELECTED_VOICE_CHANNEL", "", None)?;
-            self.tracker
-                .set_channel(&response.data, SystemTime::now())?;
+            let response = command(self, "GET_SELECTED_VOICE_CHANNEL", "", None)?;
+            let selected = field(&response.data, "id");
             if !self.global_subscribed {
                 for event in [
                     "VOICE_CHANNEL_SELECT",
                     "VOICE_SETTINGS_UPDATE",
                     "VOICE_CONNECTION_STATUS",
                 ] {
-                    self.command("SUBSCRIBE", event, None)?;
+                    command(self, "SUBSCRIBE", event, None)?;
                 }
                 self.global_subscribed = true;
             }
-            let selected = self.tracker.state.channel_id.clone();
             if !self.channel_subscribed.is_empty() && self.channel_subscribed != selected {
                 let old = self.channel_subscribed.clone();
                 for event in CHANNEL_EVENTS {
                     let args = format!("{{\"channel_id\":{}}}", json_string(&old));
-                    let _ = self.command("UNSUBSCRIBE", event, Some(&args));
+                    command(self, "UNSUBSCRIBE", event, Some(&args))?;
                 }
                 self.channel_subscribed.clear();
             }
+            // Events received while removing the old subscriptions belong to the old roster.
+            self.tracker
+                .set_channel(&response.data, SystemTime::now())
+                .inspect_err(|_| self.invalidated = true)?;
             if !selected.is_empty() && self.channel_subscribed != selected {
                 for event in CHANNEL_EVENTS {
                     let args = format!("{{\"channel_id\":{}}}", json_string(&selected));
-                    self.command("SUBSCRIBE", event, Some(&args))?;
+                    command(self, "SUBSCRIBE", event, Some(&args))?;
                 }
                 self.channel_subscribed = selected;
             }
@@ -1346,33 +1454,50 @@ impl Rpc {
     }
 
     pub(crate) fn publish(&mut self) {
+        if self.invalidated {
+            return;
+        }
+        let now = SystemTime::now();
         let mut output = LcsdState::default();
-        project_state(
+        self.next_linger_expiry = project_voice_state(
             &self.tracker.state,
             self.published.revision + 1,
+            &self.display_config,
+            now,
             &mut output,
         );
         output.connected = 1;
         output.authenticated = 1;
         output.error_len = 0;
         output.error.fill(0);
-        output.updated_unix_ms = unix_ms(Some(SystemTime::now()));
+        output.updated_unix_ms = unix_ms(Some(now));
         self.published = output;
+    }
+
+    pub(crate) fn publish_if_linger_expired(&mut self) {
+        if self
+            .next_linger_expiry
+            .is_some_and(|expiry| SystemTime::now() > expiry)
+        {
+            self.publish();
+        }
     }
 }
 
-pub(crate) fn new_rpc(file: Pipe, api: LcsdHostApi) -> Rpc {
+pub(crate) fn new_rpc(file: Pipe, api: LcsdHostApi, display_config: Config) -> Rpc {
     Rpc {
         file,
         tracker: Tracker::default(),
         api,
         ready_user_id: String::new(),
         nonce: 0,
-        account_changed: false,
+        invalidated: false,
         current_user_subscribed: false,
         pending_refresh: false,
         global_subscribed: false,
         channel_subscribed: String::new(),
+        display_config,
+        next_linger_expiry: None,
         published: LcsdState::default(),
     }
 }
@@ -1380,7 +1505,7 @@ pub(crate) fn new_rpc(file: Pipe, api: LcsdHostApi) -> Rpc {
 pub(crate) fn runtime_handshake(rpc: &mut Rpc, client_id: &str) -> Result<String, String> {
     let handshake = format!("{{\"v\":1,\"client_id\":{}}}", json_string(client_id));
     rpc.write(OP_HANDSHAKE, handshake.as_bytes())?;
-    let (opcode, body) = rpc.read()?;
+    let (opcode, body) = rpc.read(Instant::now() + PIPE_RESPONSE_TIMEOUT)?;
     if opcode != OP_FRAME {
         return Err(format!("Discord handshake returned opcode {}", opcode));
     }
@@ -1417,7 +1542,7 @@ pub(crate) fn pipe_command(
     body.push('}');
     file.write_packet(OP_FRAME, body.as_bytes(), &canceled)?;
     loop {
-        let (opcode, body) = file.read_packet(&canceled)?;
+        let (opcode, body) = file.read_packet(&canceled, deadline)?;
         match opcode {
             OP_PING => file.write_packet(OP_PONG, &body, &canceled)?,
             OP_CLOSE => return Err(close_error(&body)),
@@ -1454,7 +1579,7 @@ pub(crate) fn authorization_handshake(
         json_string(&config.discord_client_id)
     );
     file.write_packet(OP_HANDSHAKE, handshake.as_bytes(), &canceled)?;
-    let (opcode, body) = file.read_packet(&canceled)?;
+    let (opcode, body) = file.read_packet(&canceled, deadline)?;
     if opcode != OP_FRAME {
         return Err(format!(
             "Discord authorization handshake returned opcode {}",
@@ -1679,6 +1804,36 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn audit_regression_same_channel_keeps_speaking_and_linger() {
+        let channel = |id| {
+            Json::parse(&format!(
+                r#"{{"id":"{id}","voice_states":[{{"user":{{"id":"123","username":"one"}}}},{{"user":{{"id":"456","username":"two"}}}}]}}"#
+            )).unwrap()
+        };
+        let user = |id| Json::parse(&format!(r#"{{"user_id":"{id}"}}"#)).unwrap();
+        let start = SystemTime::UNIX_EPOCH;
+        let stop = start + Duration::from_secs(1);
+        let mut tracker = Tracker::default();
+        tracker.set_channel(&channel("A"), start).unwrap();
+        tracker
+            .handle("SPEAKING_START", &user("123"), start)
+            .unwrap();
+        tracker
+            .handle("SPEAKING_START", &user("456"), start)
+            .unwrap();
+        tracker.handle("SPEAKING_STOP", &user("456"), stop).unwrap();
+
+        tracker.set_channel(&channel("A"), stop).unwrap();
+        assert!(tracker.state.speakers[0].speaking);
+        assert_eq!(tracker.state.speakers[0].started_at, Some(start));
+        assert_eq!(tracker.state.speakers[1].stopped_at, Some(stop));
+        tracker.set_channel(&channel("B"), stop).unwrap();
+        assert!(tracker.state.speakers.iter().all(|speaker| {
+            !speaker.speaking && speaker.started_at.is_none() && speaker.stopped_at.is_none()
+        }));
+    }
+
+    #[test]
     fn selected_channel_releases_old_speaker_storage_at_leave_or_handoff() {
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(10);
         let channel = |id: &str, n: usize| {
@@ -1870,6 +2025,155 @@ pub(crate) mod tests {
             .unwrap());
         tracker.set_channel(&Json::Null, now).unwrap();
         assert!(tracker.state.speakers.is_empty() && tracker.state.channel_id.is_empty());
+    }
+
+    #[test]
+    fn full_roster_requests_resync_without_discarding_known_members() {
+        let mut tracker = Tracker::default();
+        for member in 1..=LCSD_MAX_VOICE_MEMBERS {
+            tracker
+                .speaker_index_or_insert(&member.to_string())
+                .unwrap();
+        }
+        let known = Json::parse(r#"{"user_id":"1"}"#).unwrap();
+        assert!(!tracker
+            .handle("SPEAKING_START", &known, UNIX_EPOCH)
+            .unwrap());
+        let overflow = Json::parse(&format!(
+            r#"{{"user_id":"{}"}}"#,
+            LCSD_MAX_VOICE_MEMBERS + 1
+        ))
+        .unwrap();
+        assert!(tracker
+            .handle("SPEAKING_STOP", &overflow, UNIX_EPOCH)
+            .unwrap());
+        assert_eq!(tracker.state.speakers.len(), LCSD_MAX_VOICE_MEMBERS);
+        assert!(tracker.state.speakers[0].speaking);
+    }
+
+    #[test]
+    fn voice_projection_keeps_late_speakers_and_recounts_when_linger_expires() {
+        let now = UNIX_EPOCH + Duration::from_secs(10);
+        let linger = Duration::from_secs(1);
+        let config = Config {
+            discord_linger: linger,
+            ..Config::default()
+        };
+        let mut state = DiscordState {
+            speakers: vec![Speaker::default(); 8],
+            ..DiscordState::default()
+        };
+        state.speakers.push(Speaker {
+            user_id: "11".into(),
+            speaking: true,
+            ..Speaker::default()
+        });
+        for id in 20..28 {
+            state.speakers.push(Speaker {
+                user_id: id.to_string(),
+                stopped_at: Some(now),
+                ..Speaker::default()
+            });
+        }
+        let mut output = LcsdState::default();
+        assert_eq!(
+            project_voice_state(&state, 1, &config, now, &mut output),
+            Some(now + linger)
+        );
+        assert_eq!(output.speaker_count, 9);
+        assert_eq!(output.to_state().speakers[0].user_id, "11");
+        assert_eq!(
+            project_voice_state(&state, 2, &config, now + 2 * linger, &mut output),
+            None
+        );
+        assert_eq!(output.speaker_count, 1);
+    }
+
+    #[test]
+    fn winhttp_accepts_the_synchronous_tls_policy_without_connecting() {
+        assert!(open_token_session().is_ok());
+    }
+
+    #[test]
+    fn a_failed_initial_voice_subscription_is_returned_to_the_engine() {
+        let file = File::open(std::env::current_exe().unwrap()).unwrap();
+        let mut rpc = new_rpc(
+            Pipe::new(file).unwrap(),
+            stub_api(&STUB_CALLS),
+            Config::default(),
+        );
+        rpc.current_user_subscribed = true;
+        let error = rpc
+            .refresh_channel_with(|_, command, event, _| match (command, event) {
+                ("GET_SELECTED_VOICE_CHANNEL", "") => decode_payload(br#"{"data":{}}"#),
+                ("SUBSCRIBE", "VOICE_CHANNEL_SELECT") => {
+                    Err("injected subscription failure".into())
+                }
+                _ => panic!("unexpected command after subscription failure"),
+            })
+            .unwrap_err();
+        assert_eq!(error, "injected subscription failure");
+        assert!(!rpc.global_subscribed);
+    }
+
+    #[test]
+    fn an_old_speaking_event_during_unsubscribe_does_not_enter_the_new_roster() {
+        let file = File::open(std::env::current_exe().unwrap()).unwrap();
+        let mut rpc = new_rpc(
+            Pipe::new(file).unwrap(),
+            stub_api(&STUB_CALLS),
+            Config::default(),
+        );
+        rpc.current_user_subscribed = true;
+        rpc.global_subscribed = true;
+        rpc.channel_subscribed = "10".into();
+        rpc.tracker.state.channel_id = "10".into();
+        rpc.refresh_channel_with(|rpc, command, event, _| {
+            if command == "UNSUBSCRIBE" && event == "SPEAKING_START" {
+                rpc.handle_event(event, &Json::parse(r#"{"user_id":"40"}"#).unwrap())?;
+            }
+            let frame = if command == "GET_SELECTED_VOICE_CHANNEL" {
+                br#"{"data":{"id":"20","voice_states":[{"user":{"id":"50"}}]}}"#.as_slice()
+            } else {
+                br#"{"data":{}}"#.as_slice()
+            };
+            decode_payload(frame)
+        })
+        .unwrap();
+        assert_eq!(rpc.channel_subscribed, "20");
+        assert_eq!(rpc.tracker.state.speakers.len(), 1);
+        assert_eq!(rpc.tracker.state.speakers[0].user_id, "50");
+    }
+
+    #[test]
+    fn account_invalidation_blocks_healthy_publication_and_new_commands() {
+        let file = File::open(std::env::current_exe().unwrap()).unwrap();
+        let pipe = Pipe::new(file).unwrap();
+        let mut rpc = new_rpc(pipe, stub_api(&STUB_CALLS), Config::default());
+        rpc.ready_user_id = "1".into();
+        rpc.publish();
+        assert_eq!(rpc.published.authenticated, 1);
+        let event = Json::parse(r#"{"id":"2"}"#).unwrap();
+        assert!(rpc.handle_event("CURRENT_USER_UPDATE", &event).is_err());
+        rpc.publish();
+        assert_eq!(rpc.published.authenticated, 0);
+        assert_eq!(
+            rpc.command("UNSUBSCRIBE", "SPEAKING_START", None)
+                .unwrap_err(),
+            "Discord session is invalidated"
+        );
+    }
+
+    #[test]
+    fn expired_frame_deadline_invalidates_the_session() {
+        let file = File::open(std::env::current_exe().unwrap()).unwrap();
+        let pipe = Pipe::new(file).unwrap();
+        let mut rpc = new_rpc(pipe, stub_api(&STUB_CALLS), Config::default());
+        assert_eq!(
+            rpc.read(Instant::now()).unwrap_err(),
+            "Discord IPC read timed out"
+        );
+        assert!(rpc.invalidated);
     }
 
     #[test]

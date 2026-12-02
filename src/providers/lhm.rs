@@ -10,7 +10,7 @@
 #![cfg(windows)]
 #![allow(dead_code)]
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use crate::json::Json;
 
@@ -21,26 +21,33 @@ pub struct Sensor {
     pub kind: String, // temperature | load | data | smalldata | throughput | ...
     pub value: f64,
     pub valid: bool,
-    pub hardware_id: String,
-    pub hardware_type: String, // cpu | gpu | memory | network | other
+    pub hardware_id: Arc<str>,
+    pub hardware_type: Arc<str>, // cpu | gpu | memory | network | other
 }
 
 /// Flatten the LHM data.json tree into sensors with hardware context.
 pub fn collect(doc: &Json) -> Vec<Sensor> {
     let mut out = Vec::new();
-    collect_node(doc, "", "", &mut out);
+    collect_node(doc, None, None, &mut out);
     out
 }
 
-fn collect_node(node: &Json, inherited_id: &str, inherited_type: &str, out: &mut Vec<Sensor>) {
+fn collect_node(
+    node: &Json,
+    inherited_id: Option<&Arc<str>>,
+    inherited_type: Option<&Arc<str>>,
+    out: &mut Vec<Sensor>,
+) {
     let hardware_id = node
         .get("HardwareId")
         .and_then(|v| v.as_str())
-        .unwrap_or(inherited_id);
+        .map(Arc::<str>::from);
     let hardware_type = node
         .get("HardwareType")
         .and_then(|v| v.as_str())
-        .unwrap_or(inherited_type);
+        .map(|value| Arc::<str>::from(value.to_ascii_lowercase()));
+    let hardware_id = hardware_id.as_ref().or(inherited_id);
+    let hardware_type = hardware_type.as_ref().or(inherited_type);
     if let Some(sensor) = parse_leaf(node, hardware_id, hardware_type) {
         out.push(sensor);
     }
@@ -51,7 +58,11 @@ fn collect_node(node: &Json, inherited_id: &str, inherited_type: &str, out: &mut
     }
 }
 
-fn parse_leaf(leaf: &Json, inherited_id: &str, inherited_type: &str) -> Option<Sensor> {
+fn parse_leaf(
+    leaf: &Json,
+    inherited_id: Option<&Arc<str>>,
+    inherited_type: Option<&Arc<str>>,
+) -> Option<Sensor> {
     let id = leaf
         .get("SensorId")
         .or_else(|| leaf.get("Path"))
@@ -62,13 +73,6 @@ fn parse_leaf(leaf: &Json, inherited_id: &str, inherited_type: &str) -> Option<S
         .and_then(|t| t.as_str())
         .unwrap_or("")
         .to_string();
-    let (value, valid) = match leaf.get("RawValue").and_then(|v| v.as_f64()) {
-        Some(value) => (value, value.is_finite()),
-        None => parse_value(
-            leaf.get("Value").and_then(|v| v.as_str()).unwrap_or(""),
-            &id,
-        ),
-    };
     let segments: Vec<&str> = id.split('/').collect();
     // /<hardware>/<index>/<type>/<n>
     let hardware_type = match segments.get(1).copied().unwrap_or("") {
@@ -83,33 +87,57 @@ fn parse_leaf(leaf: &Json, inherited_id: &str, inherited_type: &str) -> Option<S
         .and_then(|v| v.as_str())
         .unwrap_or_else(|| segments.get(3).copied().unwrap_or(""))
         .to_ascii_lowercase();
-    let legacy_hardware_id = format!(
-        "/{}/{}",
-        segments.get(1).copied().unwrap_or(""),
-        segments.get(2).copied().unwrap_or("0")
-    );
+    let temperature = kind == "temperature";
+    let raw = leaf.get("RawValue");
+    let (value, valid) = if let Some(value) = raw.and_then(|value| value.as_f64()) {
+        (value, value.is_finite())
+    } else if let Some(value) = raw
+        .and_then(|value| value.as_str())
+        .filter(|_| temperature)
+        .and_then(|value| {
+            let parsed = value.trim().replace(',', ".").parse::<f64>().ok();
+            let (formatted, valid) = parse_value(value, &id, true);
+            parsed
+                .filter(|value| value.is_finite())
+                .or(valid.then_some(formatted))
+        })
+    {
+        (value, true)
+    } else {
+        parse_value(
+            leaf.get("Value").and_then(|v| v.as_str()).unwrap_or(""),
+            &id,
+            temperature,
+        )
+    };
+    let hardware_id = inherited_id
+        .filter(|id| !id.is_empty())
+        .cloned()
+        .unwrap_or_else(|| {
+            format!(
+                "/{}/{}",
+                segments.get(1).copied().unwrap_or(""),
+                segments.get(2).copied().unwrap_or("0")
+            )
+            .into()
+        });
     Some(Sensor {
         id,
         name,
         kind,
         value,
         valid,
-        hardware_id: if inherited_id.is_empty() {
-            legacy_hardware_id
-        } else {
-            inherited_id.to_string()
-        },
-        hardware_type: if inherited_type.is_empty() {
-            hardware_type.into()
-        } else {
-            inherited_type.to_ascii_lowercase()
-        },
+        hardware_id,
+        hardware_type: inherited_type
+            .filter(|kind| !kind.is_empty())
+            .cloned()
+            .unwrap_or_else(|| hardware_type.into()),
     })
 }
 
 /// Parse LHM's formatted value ("67.500 °C", "34.2 %", "12.3 GB") into a
 /// plain f64. Data units are LHM's 1024-based KB/MB/GB/TB.
-pub fn parse_value(text: &str, id: &str) -> (f64, bool) {
+fn parse_value(text: &str, id: &str, temperature: bool) -> (f64, bool) {
     let text = text.trim();
     if text.is_empty() || text == "-" {
         return (0.0, false);
@@ -132,6 +160,14 @@ pub fn parse_value(text: &str, id: &str) -> (f64, bool) {
         return (0.0, false);
     };
     let unit = text[end..].trim().to_lowercase();
+    if temperature {
+        let celsius = match unit.as_str() {
+            "°c" | "c" => value,
+            "°f" | "f" => (value - 32.0) * 5.0 / 9.0,
+            _ => return (0.0, false),
+        };
+        return (celsius, celsius.is_finite());
+    }
     let multiplier = if id.contains("/data/") || id.contains("/smalldata/") {
         match unit.as_str() {
             "kb" => 1024.0,
@@ -319,9 +355,9 @@ pub fn select(
     if !override_lookup(&mut sel, "cpu_temp_sensor", |s, v| s.cpu_temp = Some(v)) {
         sel.cpu_temp = best(
             sensors,
-            |s| s.hardware_type == "cpu" && s.kind == "temperature",
+            |s| s.hardware_type.as_ref() == "cpu" && s.kind == "temperature",
             |s| cpu_temp_name_score(&s.name),
-            |s| valid_temperature(s.value),
+            |s| s.valid && valid_temperature(s.value),
         );
     }
 
@@ -339,7 +375,7 @@ pub fn select(
             sensors,
             |s| in_gpu(s) && s.kind == "temperature",
             |s| i32::from(s.name.to_lowercase().contains("core")) * 100,
-            |s| valid_temperature(s.value),
+            |s| s.valid && valid_temperature(s.value),
         );
     }
 
@@ -370,6 +406,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sibling_sensors_share_inherited_hardware_metadata() {
+        let id = "x".repeat(16 * 1024);
+        let doc = Json::parse(&format!(
+            r#"{{"HardwareId":"{id}","HardwareType":"CPU","Children":[{{"SensorId":"one"}},{{"Children":[{{"SensorId":"two"}}]}}]}}"#
+        )).unwrap();
+        let [a, b]: [Sensor; 2] = collect(&doc).try_into().unwrap();
+        assert_eq!(a.hardware_id.as_ref(), id);
+        assert_eq!(a.hardware_type.as_ref(), "cpu");
+        assert!(Arc::ptr_eq(&a.hardware_id, &b.hardware_id));
+        assert!(Arc::ptr_eq(&a.hardware_type, &b.hardware_type));
+    }
+
+    #[test]
     fn lhm_eligible_singleton_does_not_need_a_score() {
         let rows = [
             sensor("/amdcpu/0/temperature/0", "CPU CORE", 45.0, true),
@@ -378,7 +427,7 @@ mod tests {
         let scores = std::cell::Cell::new(0);
         let chosen = best(
             &rows,
-            |s| s.hardware_type == "cpu",
+            |s| s.hardware_type.as_ref() == "cpu",
             |s| {
                 scores.set(scores.get() + 1);
                 cpu_temp_name_score(&s.name)
@@ -414,7 +463,7 @@ mod tests {
         let scores = std::cell::Cell::new(0);
         let winner = best(
             &sensors,
-            |s| s.hardware_type == "cpu" && s.kind == "temperature",
+            |s| s.hardware_type.as_ref() == "cpu" && s.kind == "temperature",
             |s| {
                 scores.set(scores.get() + 1);
                 cpu_temp_name_score(&s.name)
@@ -432,9 +481,10 @@ mod tests {
     }
 
     #[test]
-    fn lhm_legacy_fallback_and_preferred_vendor_presence_are_unchanged() {
+    fn lhm_legacy_fallback_skips_invalid_cpu_and_keeps_preferred_vendor() {
         let sensors = [
-            sensor("/amdcpu/0/temperature/0", "Unrecognized Ä", 43.0, false),
+            sensor("/amdcpu/0/temperature/0", "CPU Package", 0.0, false),
+            sensor("/amdcpu/0/temperature/1", "Unrecognized Ä", 43.0, true),
             sensor("/gpu-nvidia/0/load/0", "GPU Load", 70.0, true),
             sensor("/gpu-amd/0/temperature/0", "GPU Core", 51.0, true),
         ];
@@ -464,7 +514,8 @@ mod tests {
                 "/{}/{}",
                 segments.get(1).copied().unwrap_or(""),
                 segments.get(2).copied().unwrap_or("0")
-            ),
+            )
+            .into(),
             hardware_type: hardware_type.into(),
         }
     }
@@ -472,16 +523,32 @@ mod tests {
     #[test]
     fn value_parsing() {
         assert_eq!(
-            parse_value("67.500 °C", "/amdcpu/0/temperature/2"),
+            parse_value("67.500 °C", "/amdcpu/0/temperature/2", true),
             (67.5, true)
         );
-        assert_eq!(parse_value("34.2 %", "/ram/0/load/0"), (34.2, true));
+        assert_eq!(parse_value("34.2 %", "/ram/0/load/0", false), (34.2, true));
         assert_eq!(
-            parse_value("12.5 GB", "/ram/0/data/0"),
+            parse_value("12.5 GB", "/ram/0/data/0", false),
             (12.5 * 1024.0 * 1024.0 * 1024.0, true)
         );
-        assert_eq!(parse_value("", "/ram/0/data/0"), (0.0, false));
-        assert_eq!(parse_value("-", "/ram/0/data/0"), (0.0, false));
+        assert_eq!(parse_value("", "/ram/0/data/0", false), (0.0, false));
+        assert_eq!(parse_value("-", "/ram/0/data/0", false), (0.0, false));
+    }
+
+    #[test]
+    fn lhm_temperature_accepts_raw_celsius_and_converts_formatted_fahrenheit() {
+        let document = Json::parse(
+            r#"{"Children":[
+                {"SensorId":"/amdcpu/0/temperature/0","RawValue":"50.0 °C","Value":"140.0 °F"},
+                {"SensorId":"/amdcpu/0/temperature/1","Value":"122.0 °F"},
+                {"SensorId":"/amdcpu/0/temperature/2","Value":"323 K"}
+            ]}"#,
+        )
+        .unwrap();
+        let sensors = collect(&document);
+        assert_eq!((sensors[0].value, sensors[0].valid), (50.0, true));
+        assert_eq!((sensors[1].value, sensors[1].valid), (50.0, true));
+        assert!(!sensors[2].valid);
     }
 
     #[test]
@@ -579,7 +646,7 @@ mod tests {
         .unwrap();
         let sensors = collect(&doc);
         assert_eq!(sensors.len(), 1);
-        assert_eq!(sensors[0].hardware_type, "cpu");
+        assert_eq!(sensors[0].hardware_type.as_ref(), "cpu");
         assert_eq!(sensors[0].kind, "temperature");
         assert!((sensors[0].value - 67.5).abs() < 1e-9);
     }
@@ -593,7 +660,7 @@ mod tests {
         )
         .unwrap();
         let mut sensors = collect(&doc);
-        assert_eq!(sensors[0].hardware_id, "board0");
+        assert_eq!(sensors[0].hardware_id.as_ref(), "board0");
         assert_eq!(sensors[0].kind, "temperature");
         let selectors = ExtendedSelectors {
             vrm_temp: "/board/vrm".into(),

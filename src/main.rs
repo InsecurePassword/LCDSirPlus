@@ -89,6 +89,19 @@ struct Cli {
     help: bool,
 }
 
+fn path_argument(
+    args: &[String],
+    index: usize,
+    option: &str,
+) -> Result<std::path::PathBuf, String> {
+    args.get(index)
+        .filter(|value| {
+            !value.is_empty() && !value.starts_with("--") && !matches!(value.as_str(), "-h" | "-v")
+        })
+        .map(std::path::PathBuf::from)
+        .ok_or_else(|| format!("{option} requires a path"))
+}
+
 fn parse_args_from(args: impl IntoIterator<Item = impl Into<String>>) -> Result<Cli, String> {
     let mut cli = Cli {
         config: None,
@@ -122,8 +135,7 @@ fn parse_args_from(args: impl IntoIterator<Item = impl Into<String>>) -> Result<
         match arg {
             "--config" => {
                 i += 1;
-                let value = args.get(i).ok_or("--config requires a path")?;
-                cli.config = Some(std::path::PathBuf::from(value));
+                cli.config = Some(path_argument(&args, i, arg)?);
             }
             "--validate-config" => cli.validate = true,
             "--list-hwinfo-sensors" => cli.list_hwinfo_sensors = true,
@@ -171,8 +183,7 @@ fn parse_args_from(args: impl IntoIterator<Item = impl Into<String>>) -> Result<
             "--safe-mode" => cli.safe_mode = true,
             "--diagnostic-dir" => {
                 i += 1;
-                let value = args.get(i).ok_or("--diagnostic-dir requires a path")?;
-                cli.diagnostic_dir = Some(std::path::PathBuf::from(value));
+                cli.diagnostic_dir = Some(path_argument(&args, i, arg)?);
             }
             "--version" | "-v" => cli.version = true,
             "--help" | "-h" => cli.help = true,
@@ -473,7 +484,7 @@ fn main() {
         Ok(true) => recovery::Handoff::Verified,
         Ok(false) => recovery::Handoff::None,
         Err(error) => {
-            recovery::startup_failed(&error);
+            crate::log_error!("LCDSirPlus recovery handoff failed: {error}");
             // Keep the dashboard available, but do not escalate an unverified handoff.
             recovery::Handoff::Failed
         }
@@ -481,16 +492,10 @@ fn main() {
     let instance = match runtime::InstanceGuard::acquire() {
         Ok(Some(guard)) => guard,
         Ok(None) => {
-            if recovery_handoff != recovery::Handoff::None {
-                recovery::startup_failed("single-instance ownership is still held");
-            }
             report_startup_error("LCDSirPlus is already running", gui_launch);
             std::process::exit(5);
         }
         Err(error) => {
-            if recovery_handoff != recovery::Handoff::None {
-                recovery::startup_failed(&error);
-            }
             report_startup_error(
                 &format!("single-instance ownership failed: {error}"),
                 gui_launch,
@@ -505,7 +510,6 @@ fn main() {
         diagnostic_dir: cli.diagnostic_dir,
         recovery_handoff,
     });
-    drop(instance);
     let code = match result {
         Ok(code) => code,
         Err((code, message)) => {
@@ -516,6 +520,7 @@ fn main() {
             code
         }
     };
+    drop(instance);
     std::process::exit(code);
 }
 
@@ -686,6 +691,25 @@ mod tests {
             &parse_args_from(["--validate-config"]).unwrap()
         ));
         assert!(is_cli_invocation(&parse_args_from(["--help"]).unwrap()));
+    }
+
+    #[test]
+    fn audit_regression_paths_do_not_consume_switches() {
+        for (option, next) in [
+            ("--config", "--validate-config"),
+            ("--diagnostic-dir", "--safe-mode"),
+            ("--config", "-h"),
+        ] {
+            assert_eq!(
+                parse_args_from([option, next]).err(),
+                Some(format!("{option} requires a path"))
+            );
+        }
+        assert!(
+            parse_args_from(["--config", r".\--safe-mode", "--safe-mode"])
+                .unwrap()
+                .safe_mode
+        );
     }
 
     #[test]

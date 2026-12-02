@@ -706,10 +706,11 @@ impl RecentActivity {
             })
     }
 
-    fn workload_score(&self) -> Option<WorkloadScore> {
+    fn workload_score(&self, now: Instant) -> Option<WorkloadScore> {
         let latest = self
             .buckets
             .iter()
+            .filter(|bucket| now.saturating_duration_since(bucket.observed_at) <= ACTIVITY_WINDOW)
             .filter_map(|bucket| bucket.trace_second)
             .max()?;
         let mut complete: Vec<_> = self
@@ -723,11 +724,11 @@ impl RecentActivity {
         }
         let complete = &complete[complete.len() - WORKLOAD_BUCKETS..];
         let first = latest.checked_sub(WORKLOAD_BUCKETS as u64)?;
-        if complete
-            .iter()
-            .enumerate()
-            .any(|(offset, bucket)| bucket.trace_second != Some(first + offset as u64))
-        {
+        if complete.iter().enumerate().any(|(offset, bucket)| {
+            bucket.trace_second != Some(first + offset as u64)
+                || now.saturating_duration_since(bucket.observed_at)
+                    > ACTIVITY_WINDOW + Duration::from_secs(1)
+        }) {
             return None;
         }
         let gpu = workload_median(complete.iter().filter_map(|bucket| bucket.components().0));
@@ -758,6 +759,7 @@ fn workload_median(values: impl Iterator<Item = f64>) -> Option<f64> {
 struct ActivityTracker {
     candidates: HashMap<CandidateKey, RecentActivity>,
     streams: HashMap<StreamKey, CandidateKey>,
+    rejected: HashMap<StreamKey, (Instant, Option<ProcessHandle>)>,
 }
 
 impl ActivityTracker {
@@ -783,17 +785,41 @@ impl ActivityTracker {
             let invalid = key.clone();
             self.remove_key(&invalid);
         }
+        let now = frame.observed_at;
+        if self.rejected.get(&stream).is_some_and(|(until, handle)| {
+            now < *until && handle.as_ref().is_none_or(ProcessHandle::is_running)
+        }) {
+            return None;
+        }
+        self.rejected.remove(&stream);
         if *queries >= MAX_IDENTITY_QUERIES_PER_TICK {
             return None;
         }
         *queries += 1;
-        let (process, handle) = resolve(frame.pid).ok()?;
-        if process.creation_time == 0 || !process.name.eq_ignore_ascii_case(&frame.application) {
-            return None;
-        }
-        if !catalog.allows(&process) {
-            return None;
-        }
+        let (process, handle) = match resolve(frame.pid) {
+            Ok((process, handle))
+                if process.creation_time != 0
+                    && process.name.eq_ignore_ascii_case(&frame.application)
+                    && catalog.allows(&process) =>
+            {
+                (process, handle)
+            }
+            rejected => {
+                if self.rejected.len() == MAX_IDENTITY_QUERIES_PER_TICK {
+                    self.rejected.retain(|_, (until, _)| now < *until);
+                }
+                if self.rejected.len() < MAX_IDENTITY_QUERIES_PER_TICK {
+                    self.rejected.insert(
+                        stream,
+                        (
+                            now + Duration::from_millis(250),
+                            rejected.ok().and_then(|(_, handle)| handle),
+                        ),
+                    );
+                }
+                return None;
+            }
+        };
         let key = CandidateKey::new(&process);
         if !self.candidates.contains_key(&key) && self.candidates.len() == MAX_CANDIDATES {
             if let Some(evict) = self
@@ -989,7 +1015,7 @@ impl ActivityTracker {
             })
             .filter_map(|(key, activity)| {
                 activity
-                    .workload_score()
+                    .workload_score(now)
                     .map(|workload| (key, activity, workload))
             })
             .max_by(
@@ -1035,10 +1061,10 @@ impl ActivityTracker {
             })
     }
 
-    fn workload_score(&self, process: &ProcessInfo) -> Option<WorkloadScore> {
+    fn workload_score(&self, process: &ProcessInfo, now: Instant) -> Option<WorkloadScore> {
         self.candidates
             .get(&CandidateKey::new(process))?
-            .workload_score()
+            .workload_score(now)
     }
 }
 
@@ -1058,7 +1084,7 @@ fn ranking_decision(
 ) -> Option<RankedCandidate> {
     if let Some(best) = activity.best_workload(now, 0, catalog) {
         if current.pid != 0 {
-            if let Some(workload) = activity.workload_score(current) {
+            if let Some(workload) = activity.workload_score(current, now) {
                 if best.process != *current
                     && best.workload?.value >= workload.value + SWITCH_MARGIN
                 {
@@ -1478,6 +1504,7 @@ impl Stats {
             frame_time_ms: Metric::valid(current, now),
             stutters: self.stutters,
             session_start: self.session_start,
+            ..Default::default()
         }
     }
 }
@@ -1720,6 +1747,27 @@ fn worker_tick_count(thread: std::thread::ThreadId) -> u64 {
 #[cfg(not(test))]
 fn worker_tick() {}
 
+#[cfg(test)]
+type NoDemandProbe = (mpsc::Sender<usize>, mpsc::Receiver<()>, usize);
+
+#[cfg(test)]
+thread_local! {
+    static NO_DEMAND_PROBE: std::cell::RefCell<Option<NoDemandProbe>> = const {
+        std::cell::RefCell::new(None)
+    };
+}
+
+#[cfg(test)]
+fn report_no_demand_probe() {
+    NO_DEMAND_PROBE.with(|slot| {
+        if let Some((ack, step, calls)) = slot.borrow().as_ref() {
+            if ack.send(*calls).is_ok() {
+                let _ = step.recv_timeout(Duration::from_secs(5));
+            }
+        }
+    });
+}
+
 fn run(
     config: Arc<RwLock<Config>>,
     generation: Arc<AtomicU64>,
@@ -1728,6 +1776,7 @@ fn run(
     tx: mpsc::Sender<Update>,
 ) {
     let mut capture = Capture::default();
+    let mut no_demand_settled = false;
     let mut current_generation = 0;
     let mut request = (
         0u64,
@@ -1748,6 +1797,7 @@ fn run(
                 continue;
             }
             capture = Capture::default();
+            no_demand_settled = false;
             current_generation = request_generation;
         }
         // WO-TEL-D2 (S2, U-3): no displayed presentmon-backed module
@@ -1764,15 +1814,25 @@ fn run(
         // the worker tick the demand `unpark` edge drives (<=100 ms render cadence +
         // an immediate wake).
         if !crate::telemetry::demanded(consumers.load(Ordering::Relaxed), "presentmon") {
-            if capture.stop_and_report_cleanup(&tx, request_generation, Instant::now()) {
-                // WO-OPT02C (C1.3): same shipped retry gate as the generation arm.
-                std::thread::park_timeout(worker_idle_deadline(
-                    &[capture.retry_after],
-                    Instant::now(),
-                ));
-                continue;
+            if !no_demand_settled {
+                #[cfg(test)]
+                NO_DEMAND_PROBE.with(|slot| {
+                    if let Some((_, _, calls)) = slot.borrow_mut().as_mut() {
+                        *calls += 1;
+                    }
+                });
+                if capture.stop_and_report_cleanup(&tx, request_generation, Instant::now()) {
+                    // WO-OPT02C (C1.3): same shipped retry gate as the generation arm.
+                    std::thread::park_timeout(worker_idle_deadline(
+                        &[capture.retry_after],
+                        Instant::now(),
+                    ));
+                    continue;
+                }
+                capture.unavailable(&tx, request_generation, "no display consumer".into());
+                // A later stop still needs to clear any completed teardown diagnostic.
+                no_demand_settled = capture.stop_diagnostic.is_empty();
             }
-            capture.unavailable(&tx, request_generation, "no display consumer".into());
             // WO-OPT02C (C1.3/C1.1): the zero-demand park has NOTHING in this file to
             // wait for - the reconcile gates are behind the demand gate, so a
             // target-poll deadline that is already due must NOT collapse the park
@@ -1782,9 +1842,12 @@ fn run(
             // `wake_workers` unparks this handle, so adoption is the publish cadence,
             // not the park. The shipped narrative's "50 ms loop" is now "an immediate
             // unpark", which is why the 150 ms re-arm bound stays an UPPER bound.
+            #[cfg(test)]
+            report_no_demand_probe();
             std::thread::park_timeout(worker_idle_deadline(&[], Instant::now()));
             continue;
         }
+        no_demand_settled = false;
         capture.reconcile(&cfg, request_generation, &tx, &|target, key| {
             confirm_start_request(
                 &config,
@@ -1817,6 +1880,8 @@ fn run(
             // F-AUD-OPT02C2-3: the deadline is computed where it is consumed, so the
             // running-capture branch cannot read it (no behavior change).
             let step = capture.idle_deadline(&cfg, Instant::now());
+            #[cfg(test)]
+            report_no_demand_probe();
             std::thread::park_timeout(step);
         }
     }
@@ -1853,6 +1918,7 @@ struct Capture {
     stderr: Option<Arc<std::sync::Mutex<BoundedDiagnostic>>>,
     stderr_reader: Option<std::thread::JoinHandle<()>>,
     target: ProcessInfo,
+    target_process: Option<ProcessHandle>,
     key: String,
     parser: Parser,
     stats: Option<Stats>,
@@ -1861,6 +1927,8 @@ struct Capture {
     last_publish: Option<Instant>,
     last_unavailable: String,
     activity: ActivityTracker,
+    session_id: u64,
+    selection_reset: bool,
     catalog: CatalogCache,
     challenger: Option<ChallengerState>,
     started_at: Option<Instant>,
@@ -1878,6 +1946,9 @@ impl Capture {
     /// verifier; after a timeout the shipped decline is retried by the target-poll gate,
     /// which IS in this set.
     fn idle_deadline(&self, cfg: &Config, now: Instant) -> Duration {
+        if self.stop_incomplete() {
+            return worker_idle_deadline(&[self.retry_after], now);
+        }
         worker_idle_deadline(
             &[
                 self.last_target_poll.map(|last| last + TARGET_POLL),
@@ -1898,7 +1969,7 @@ impl Capture {
     /// the `line_overflow` reset fires on loss (including queue saturation), so this is
     /// the one shape with a data edge, not a timer.
     fn capture_running(&self) -> bool {
-        self.child.is_some() && self.lines.is_some()
+        self.child.is_some() && self.lines.is_some() && !self.stop_incomplete()
     }
 
     /// WO-OPT02C (C1.4): the inter-iteration step while a capture runs. The reader
@@ -1923,6 +1994,12 @@ impl Capture {
         confirm_start: &dyn Fn(&ProcessInfo, &str) -> Result<(), String>,
     ) {
         let now = Instant::now();
+        if self.stop_incomplete() {
+            if self.stop_and_report_cleanup(tx, generation, now) {
+                return;
+            }
+            self.last_target_poll = None;
+        }
         let presenting = cfg.presentmon_target_mode == "presenting";
         if cfg.safe_mode || !cfg.presentmon_enabled || cfg.presentmon_target_mode == "disabled" {
             if self.stop_and_report_cleanup(tx, generation, now) {
@@ -1963,6 +2040,7 @@ impl Capture {
                                         generation,
                                         game: GameStats {
                                             active: true,
+                                            session_id: self.session_id,
                                             process_name: target.name.clone(),
                                             game_name: Path::new(&target.name)
                                                 .file_stem()
@@ -2053,7 +2131,11 @@ impl Capture {
             return;
         }
         if presenting {
+            let before = self.catalog.checked_at;
             self.catalog.refresh(now);
+            if self.catalog.checked_at != before {
+                self.activity.rejected.clear();
+            }
             self.activity
                 .apply_catalog(selection_catalog(cfg, &self.catalog.state));
             self.activity.validate_processes();
@@ -2099,7 +2181,7 @@ impl Capture {
                 if stale_publishes(&self.last_unavailable, phase) {
                     if let Some(stats) = self.stats.as_mut() {
                         let detail = stale_detail(phase);
-                        let game = stale_game(
+                        let mut game = stale_game(
                             stats,
                             SystemTime::now(),
                             now,
@@ -2107,6 +2189,10 @@ impl Capture {
                             &self.target.name,
                             phase,
                         );
+                        if game.active {
+                            game.session_id = self.session_id;
+                            game.last_frame = Some(last);
+                        }
                         self.last_unavailable = detail.to_string();
                         let _ = tx.send(Update {
                             generation,
@@ -2120,6 +2206,7 @@ impl Capture {
         }
         if presenting {
             self.pick_presenter(cfg, now, foreground_ranking_pid);
+            self.publish_selection_reset(tx, generation);
             if self.target.pid == 0 {
                 self.unavailable(
                     tx,
@@ -2152,7 +2239,7 @@ impl Capture {
                 if stale_publishes(&self.last_unavailable, phase) {
                     if let Some(stats) = self.stats.as_mut() {
                         let detail = stale_detail(phase);
-                        let game = stale_game(
+                        let mut game = stale_game(
                             stats,
                             SystemTime::now(),
                             now,
@@ -2160,6 +2247,10 @@ impl Capture {
                             &self.target.name,
                             phase,
                         );
+                        if game.active {
+                            game.session_id = self.session_id;
+                            game.last_frame = Some(last);
+                        }
                         self.last_unavailable = detail.to_string();
                         let _ = tx.send(Update {
                             generation,
@@ -2179,6 +2270,7 @@ impl Capture {
         if self.target.pid == 0 {
             self.pick_presenter(cfg, now, foreground_pid);
         }
+        self.publish_selection_reset(tx, generation);
     }
 
     fn pick_presenter(&mut self, cfg: &Config, now: Instant, foreground_pid: impl FnOnce() -> u32) {
@@ -2211,7 +2303,7 @@ impl Capture {
         };
         let current = self
             .activity
-            .workload_score(&self.target)
+            .workload_score(&self.target, now)
             .map(|score| score.value)
             .unwrap_or(0.0);
         if workload.value < current + SWITCH_MARGIN {
@@ -2262,6 +2354,11 @@ impl Capture {
         // Command cannot launch an existing file handle. Holding both file identities and every
         // parent without delete sharing narrows the remaining same-user path race to CreateProcess.
         let presenting = cfg.presentmon_target_mode == "presenting";
+        let target_process = if presenting {
+            None
+        } else {
+            Some(pin_target_process(&target)?)
+        };
         let session_name = new_session_name(if presenting {
             std::process::id()
         } else {
@@ -2296,6 +2393,7 @@ impl Capture {
             }
         };
         self.child = Some(child);
+        self.target_process = target_process;
         let Some(stdout) = self.child.as_mut().and_then(|child| child.stdout.take()) else {
             return Err(self.stop_error("PresentMon stdout pipe unavailable".into()));
         };
@@ -2332,6 +2430,8 @@ impl Capture {
         self.stderr = Some(diagnostic);
         self.stderr_reader = Some(stderr_reader);
         self.target = target;
+        self.session_id = self.session_id.wrapping_add(1);
+        self.selection_reset = false;
         self.key = key;
         self.parser = Parser::default();
         self.stats =
@@ -2448,6 +2548,15 @@ impl Capture {
         if selected_invalid {
             self.select_presenter(ProcessInfo::default(), cfg);
         }
+        // A CSV row carries a PID, not a creation time. Discard the whole batch
+        // if the bound process exited before publication.
+        if self
+            .target_process
+            .as_ref()
+            .is_some_and(|process| !process.is_running())
+        {
+            return Err("PresentMon target process exited".into());
+        }
         if self
             .line_overflow
             .as_ref()
@@ -2455,6 +2564,7 @@ impl Capture {
         {
             return Err("PresentMon output overflowed; statistics reset".into());
         }
+        self.publish_selection_reset(tx, generation);
         if self.last_frame > self.last_publish
             && self
                 .last_publish
@@ -2467,12 +2577,14 @@ impl Capture {
             // DISJOINT FIELDS of `Capture`, so the process name goes in by reference:
             // no `to_string()`/`clone()` is added to this path (that allocation is the
             // one this unit removes, not one to reintroduce).
-            let game = self.stats.as_mut().unwrap().model(
+            let mut game = self.stats.as_mut().unwrap().model(
                 SystemTime::now(),
                 now,
                 cfg.presentmon_window,
                 &self.target.name,
             );
+            game.session_id = self.session_id;
+            game.last_frame = self.last_frame;
             let _ = tx.send(Update {
                 generation,
                 available: game.active,
@@ -2488,6 +2600,9 @@ impl Capture {
         if self.target == target {
             return;
         }
+        self.selection_reset |= self.last_publish.is_some()
+            && self.last_unavailable != stale_detail(StalePhase::Expired);
+        self.session_id = self.session_id.wrapping_add(1);
         self.target = target;
         self.challenger = None;
         self.stats = (self.target.pid != 0)
@@ -2495,6 +2610,16 @@ impl Capture {
         self.last_frame = None;
         self.last_publish = None;
         self.last_unavailable.clear();
+    }
+
+    fn publish_selection_reset(&mut self, tx: &mpsc::Sender<Update>, generation: u64) {
+        if std::mem::take(&mut self.selection_reset) {
+            let _ = tx.send(Update {
+                generation,
+                detail: "presenter changed; waiting for frames".into(),
+                ..Default::default()
+            });
+        }
     }
 
     fn stop(&mut self) -> String {
@@ -2511,6 +2636,9 @@ impl Capture {
     ) -> String {
         let mut shutdown = Vec::new();
         self.stop_diagnostic.clear();
+        self.lines = None;
+        self.pump_line = None;
+        self.line_overflow = None;
         if let Some(mut child) = self.child.take() {
             if let Err(error) = stop_child(&mut child) {
                 self.stop_diagnostic = format!("teardown: {error}");
@@ -2525,9 +2653,6 @@ impl Capture {
                 return String::new();
             }
         }
-        self.lines = None;
-        self.pump_line = None;
-        self.line_overflow = None;
         let deadline = Instant::now() + Duration::from_millis(STOP_TIMEOUT_MS.into());
         if let Some(reader) = self.reader.take() {
             if let Err(error) = join_thread_bounded(reader, deadline) {
@@ -2545,6 +2670,7 @@ impl Capture {
         }
         self.cleanup_owned_session(&mut cleanup);
         self.target = ProcessInfo::default();
+        self.target_process = None;
         self.key.clear();
         self.stats = None;
         self.activity = ActivityTracker::default();
@@ -2578,6 +2704,10 @@ impl Capture {
 
     fn teardown_pending(&self) -> bool {
         self.child.is_some() || self.owned_session.is_some()
+    }
+
+    fn stop_incomplete(&self) -> bool {
+        self.teardown_pending() && !self.stop_diagnostic.is_empty()
     }
 
     fn stop_error(&mut self, reason: String) -> String {
@@ -2654,12 +2784,12 @@ fn retry_pending(retry_after: Option<Instant>, now: Instant) -> bool {
 /// `idle <= STALE_AFTER` is fresh (no projection at all), `idle > 2 * STALE_AFTER` is the
 /// expired/unavailable arm.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum StalePhase {
+pub(crate) enum StalePhase {
     Stale,
     Expired,
 }
 
-fn stale_phase(idle: Duration) -> Option<StalePhase> {
+pub(crate) fn stale_phase(idle: Duration) -> Option<StalePhase> {
     if idle <= STALE_AFTER {
         return None;
     }
@@ -3658,62 +3788,7 @@ fn foreground_process() -> Result<ProcessInfo, String> {
     }
 }
 
-/// WO-OPT06 (A1): the value the presenting-ranking closures pass as the foreground preference.
-/// The shipped expression was `foreground_process().map(|p| p.pid).unwrap_or(0)`, so ranking saw
-/// `0` - "no preference" - on EVERY failure path of the full identity chain, and the pid only when
-/// that chain succeeded. This helper reproduces exactly that outcome with the cheapest queries that
-/// decide it, and drops the work ranking discards (the 64 KiB UTF-16 buffer, the image-path query,
-/// the creation-time query and the owned path/name strings).
-///
-/// Dropped rows 4-8 are safe for a pid under TWO conditions, and the comment states both, because
-/// the second is NOT re-checked per iteration (F-AUD-OPT06-1):
-/// (a) ENTRY: `ActivityTracker::record` admits a candidate only after `open_process_info`
-///     succeeded, so rows 4-8 passed at least once; and
-/// (b) CONTINUATION: every iteration that ranks runs `validate_processes` FIRST, and the
-///     foreground pid is filtered through the candidates.
-/// For a pid that never passed (a), `required_pid` filtering yields nothing = the shipped 0.
-/// For a pid that passed once and LATER denies the image query while still running, (b) does not
-/// catch it: `validate_processes` checks handle LIVENESS (`ProcessHandle::is_running`), not a
-/// re-validation of the image/creation-time identity. Shipped ranking then yields `0` (no
-/// preference) and this path yields the pid. That is the residual, measured as of 2026-11-23:
-/// row-4-shaped processes (OpenProcess succeeds, `QueryFullProcessImageNameW` fails, the production
-/// mask `PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE`, `PROCESS_NAME_WIN32`) are **0 of
-/// ~417 pids** across three back-to-back probes (the auditor's own probe twice, the manager's
-/// interleaved). An earlier 2-of-420 sighting (`VGC.exe`, `LCore.exe`) is NOT reproducible: the
-/// round-1 probe's source is not preserved, `VGC.exe` is not running here, and `LCore.exe` answers
-/// the image query with BOTH the 32,768-unit and 260-unit buffers (last error 0). On a
-/// NON-ELEVATED host the protected/SYSTEM class fails at `OpenProcess` and lands in row 3a, so a
-/// genuine row-4 sighting needs an elevated or PPL-adjacent probe (denied at the QUERY) or the
-/// exit race. Population today: 0 - and 0 today proves NOTHING about an anti-cheat title, because
-/// the image-query policy is per-process and per-build. No such pid is presenting in any count, so
-/// no live pair exists here. Registered as F-AUD-OPT06-1 (P2) with the owner-manual
-/// repro (run a game under a protected driver and confirm the presenting choice is unchanged).
-/// WO-OPT07 (A1) RULED THAT ROW (NEQ), so the shipped 0 is BEHAVIOUR, not an equivalence, and the
-/// row stays OPEN for the owner: in the two branches where the foreground value is read -
-/// `best_workload(now, foreground.pid, ..)` here at :1064, reached from TWO producers,
-/// `prepare_presenting` -> `pick_presenter` with `self.target` = default (`current.pid == 0`: the
-/// startup state, the target-not-in-set reset at :2049-2051, the expiry reset at :2080-2084) AND
-/// `reconcile:2029-2030` -> `pick_presenter:2097` with `current.pid != 0` and NO workload score for
-/// the current target (:1052), so the divergence is WIDER than the first producer alone - and
-/// `best_activity(now, foreground.pid, ..)` at :1074 (producer: no candidate carries a workload
-/// score, i.e. a CSV without valid CPU/GPU occupancy (:640-645), fewer than 3 consecutive complete
-/// trace seconds, or per-second gaps) -
-/// the shipped 0 and the pid pick DIFFERENT winners, pinned by
-/// `ranking_foreground_divergent_row_flips_the_presenting_choice`. The round-1 closing proposal
-/// ("gate the ranking input on the pid being a CURRENT candidate, a tracked flag") is a NO-OP for
-/// this row and was dropped: the row's own premises make that predicate true (the pid was admitted
-/// at entry by (a) and is kept running by (b)), so the flag yields the pid, not the shipped 0; and
-/// for a pid OUTSIDE the candidate set the value is already outcome-equal to 0 through the
-/// `required_pid` filtering (:977, :1012). The only mechanism that reproduces the shipped 0 is
-/// re-running the identity query per ranking iteration, which restores the 5 allocations / 1
-/// over-256-byte block (65,536 B) / 4 small blocks per call measured in unit 58's A3 census - a
-/// revert of this unit, not a fix, so it is NOT done here. No proxy (name compare, creation-time
-/// re-read, handle cache) is substituted: a proxy that diverges is a silent behaviour change.
-/// Identity validation of candidates, targets, challengers and the selected presenter is NOT
-/// relaxed anywhere: only the ranking input is. The relaxation applies to EVERY pid on the
-/// dropped rows 4-8, and its outcome matches the shipped one for rows 1-3 (kept) and for every
-/// pid that is not a current candidate; for the divergent current-candidate row it does NOT
-/// match - that gap is F-AUD-OPT06-1, ruled NEQ above, and it is open to the owner's decision.
+/// Foreground ranking drops the preference if any current identity check fails.
 fn foreground_ranking_pid() -> u32 {
     ranking_foreground_pid_for(foreground_window_pid())
 }
@@ -3721,13 +3796,13 @@ fn foreground_ranking_pid() -> u32 {
 /// WO-OPT06 (A1): the composition, factored over a pid so every row of the failure-path table is
 /// testable against the shipped builder (`ranking_foreground_value_matches_the_shipped_identity_chain_on_reachable_pids`).
 fn ranking_foreground_pid_for(pid: u32) -> u32 {
-    ranking_foreground_pid(pid, foreground_process_openable(pid))
+    ranking_foreground_pid(pid, pid != 0 && foreground_process_identified(pid))
 }
 
 /// WO-OPT06 (A1): the outcome contract, pure so every row of the failure-path table is testable.
 /// `0` is the shipped `Err`/absent-window value (no foreground preference).
-fn ranking_foreground_pid(window_pid: u32, openable: bool) -> u32 {
-    if window_pid == 0 || !openable {
+fn ranking_foreground_pid(window_pid: u32, identified: bool) -> u32 {
+    if window_pid == 0 || !identified {
         0
     } else {
         window_pid
@@ -3748,23 +3823,40 @@ fn foreground_window_pid() -> u32 {
     }
 }
 
-/// WO-OPT06: the kept query - `OpenProcess` with the shipped access mask, closed on drop. The mask
-/// is identical to `open_process_info`'s so this probe fails exactly where the shipped chain's
-/// first query fails (access denied on an elevated/protected process, exited pid, invalid pid),
-/// which is the row that decides whether ranking sees the pid or `0`.
-fn foreground_process_openable(pid: u32) -> bool {
+thread_local! {
+    // Lazily keep one buffer for ranking without allocating owned identities on every call.
+    static FOREGROUND_PATH: std::cell::RefCell<(Vec<u16>, String)> =
+        const { std::cell::RefCell::new((Vec::new(), String::new())) };
+}
+
+fn foreground_process_identified(pid: u32) -> bool {
     unsafe {
-        match OpenProcess(
+        let Ok(handle) = OpenProcess(
             PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
             false,
             pid,
-        ) {
-            Ok(handle) => {
-                drop(ProcessHandle(handle));
-                true
+        ) else {
+            return false;
+        };
+        let handle = ProcessHandle(handle);
+        FOREGROUND_PATH.with(|scratch| {
+            let mut scratch = scratch.borrow_mut();
+            let (units, text) = &mut *scratch;
+            units.resize(32_768, 0);
+            let Ok(len) = query_process_image(&handle, units) else {
+                return false;
+            };
+            if len == 0 || len > units.len() {
+                return false;
             }
-            Err(_) => false,
-        }
+            text.clear();
+            text.extend(
+                char::decode_utf16(units[..len].iter().copied())
+                    .map(|ch| ch.unwrap_or(char::REPLACEMENT_CHARACTER)),
+            );
+            valid_image_name(Path::new(text)).is_some()
+                && process_creation_time(&handle).is_ok_and(|creation| creation != 0)
+        })
     }
 }
 
@@ -3772,7 +3864,19 @@ fn process_info(pid: u32) -> Result<ProcessInfo, String> {
     if pid == 0 {
         return Ok(ProcessInfo::default());
     }
-    open_process_info(pid).map(|(process, _)| process)
+    let (process, handle) = open_process_info(pid)?;
+    if !handle.is_running() {
+        return Err(format!("process {pid} has exited"));
+    }
+    Ok(process)
+}
+
+fn pin_target_process(target: &ProcessInfo) -> Result<ProcessHandle, String> {
+    let (current, process) = open_process_info(target.pid)?;
+    if current.creation_time != target.creation_time || !process.is_running() {
+        return Err("PresentMon target process changed before capture".into());
+    }
+    Ok(process)
 }
 
 fn open_process_info(pid: u32) -> Result<(ProcessInfo, ProcessHandle), String> {
@@ -3785,37 +3889,19 @@ fn open_process_info(pid: u32) -> Result<(ProcessInfo, ProcessHandle), String> {
         .map_err(|e| format!("open process {pid}: {e}"))?;
         let handle = ProcessHandle(handle);
         let mut path = vec![0u16; 32_768];
-        let mut len = path.len() as u32;
-        QueryFullProcessImageNameW(
-            handle.0,
-            PROCESS_NAME_WIN32,
-            windows::core::PWSTR(path.as_mut_ptr()),
-            &mut len,
-        )
-        .map_err(|e| format!("query process {pid}: {e}"))?;
-        if len == 0 || len as usize > path.len() {
+        let len = query_process_image(&handle, &mut path)
+            .map_err(|e| format!("query process {pid}: {e}"))?;
+        if len == 0 || len > path.len() {
             return Err(format!("query process {pid}: invalid image path"));
         }
-        path.truncate(len as usize);
+        path.truncate(len);
         let path = PathBuf::from(String::from_utf16_lossy(&path));
-        let name = path
-            .file_name()
-            .and_then(|value| value.to_str())
-            .unwrap_or("")
+        let name = valid_image_name(&path)
+            .ok_or_else(|| format!("query process {pid}: empty image name"))?
             .to_string();
-        if name.is_empty() {
-            return Err(format!("query process {pid}: empty image name"));
-        }
         let image_path = path.to_string_lossy().into_owned();
-        let (mut created, mut exited, mut kernel, mut user) = (
-            FILETIME::default(),
-            FILETIME::default(),
-            FILETIME::default(),
-            FILETIME::default(),
-        );
-        GetProcessTimes(handle.0, &mut created, &mut exited, &mut kernel, &mut user)
+        let creation_time = process_creation_time(&handle)
             .map_err(|e| format!("query process {pid} creation time: {e}"))?;
-        let creation_time = ((created.dwHighDateTime as u64) << 32) | created.dwLowDateTime as u64;
         if creation_time == 0 {
             return Err(format!("query process {pid}: invalid creation time"));
         }
@@ -3831,40 +3917,118 @@ fn open_process_info(pid: u32) -> Result<(ProcessInfo, ProcessHandle), String> {
     }
 }
 
+fn query_process_image(handle: &ProcessHandle, path: &mut [u16]) -> windows::core::Result<usize> {
+    let mut len = path.len() as u32;
+    unsafe {
+        QueryFullProcessImageNameW(
+            handle.0,
+            PROCESS_NAME_WIN32,
+            windows::core::PWSTR(path.as_mut_ptr()),
+            &mut len,
+        )?;
+    }
+    Ok(len as usize)
+}
+
+fn valid_image_name(path: &Path) -> Option<&str> {
+    path.file_name()?.to_str().filter(|name| !name.is_empty())
+}
+
+fn process_creation_time(handle: &ProcessHandle) -> windows::core::Result<u64> {
+    let (mut created, mut exited, mut kernel, mut user) = (
+        FILETIME::default(),
+        FILETIME::default(),
+        FILETIME::default(),
+        FILETIME::default(),
+    );
+    unsafe { GetProcessTimes(handle.0, &mut created, &mut exited, &mut kernel, &mut user)? };
+    Ok(((created.dwHighDateTime as u64) << 32) | created.dwLowDateTime as u64)
+}
+
 fn find_named_process(name: &str) -> Result<ProcessInfo, String> {
     unsafe {
-        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
-            .map_err(|e| format!("enumerate processes: {e}"))?;
+        let snapshot = ProcessHandle(
+            CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+                .map_err(|e| format!("enumerate processes: {e}"))?,
+        );
         let mut entry = PROCESSENTRY32W {
             dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
             ..Default::default()
         };
-        let mut found = None;
-        if Process32FirstW(snapshot, &mut entry).is_ok() {
-            loop {
+        let mut have_entry = Process32FirstW(snapshot.0, &mut entry).is_ok();
+        let matching = std::iter::from_fn(|| {
+            while have_entry {
                 let end = entry
                     .szExeFile
                     .iter()
                     .position(|v| *v == 0)
                     .unwrap_or(MAX_PATH as usize);
                 let process_name = String::from_utf16_lossy(&entry.szExeFile[..end]);
+                let pid = entry.th32ProcessID;
+                have_entry = Process32NextW(snapshot.0, &mut entry).is_ok();
                 if process_name.eq_ignore_ascii_case(name) {
-                    found = Some(process_info(entry.th32ProcessID));
-                    break;
-                }
-                if Process32NextW(snapshot, &mut entry).is_err() {
-                    break;
+                    return Some(pid);
                 }
             }
-        }
-        let _ = CloseHandle(snapshot);
-        found.transpose().map(Option::unwrap_or_default)
+            None
+        });
+        first_named_process(name, matching, process_info)
     }
+}
+
+fn first_named_process(
+    name: &str,
+    matching: impl Iterator<Item = u32>,
+    mut resolve: impl FnMut(u32) -> Result<ProcessInfo, String>,
+) -> Result<ProcessInfo, String> {
+    let mut first_error = None;
+    for pid in matching {
+        match resolve(pid) {
+            Ok(process) if process.name.eq_ignore_ascii_case(name) => return Ok(process),
+            Ok(_) => {
+                first_error
+                    .get_or_insert_with(|| format!("process {pid} no longer matches {name}"));
+            }
+            Err(error) => {
+                first_error.get_or_insert(error);
+            }
+        }
+    }
+    first_error.map_or_else(|| Ok(ProcessInfo::default()), Err)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn named_capture_skips_unreadable_and_replaced_processes() {
+        let named = |pid, name: &str| ProcessInfo {
+            pid,
+            creation_time: pid as u64,
+            name: name.into(),
+            ..Default::default()
+        };
+        let result = first_named_process("game.exe", [1, 2, 3].into_iter(), |pid| match pid {
+            1 => Err("first match inaccessible".into()),
+            2 => Ok(named(pid, "replaced.exe")),
+            3 => Ok(named(pid, "Game.exe")),
+            _ => unreachable!(),
+        });
+        assert_eq!(result.unwrap(), named(3, "Game.exe"));
+        let error = first_named_process("game.exe", [1, 2].into_iter(), |pid| {
+            Err(format!("process {pid} inaccessible"))
+        });
+        assert_eq!(error.unwrap_err(), "process 1 inaccessible");
+    }
+
+    #[test]
+    fn capture_pins_the_creation_time_of_the_selected_process() {
+        let mut target = process_info(std::process::id()).unwrap();
+        assert!(pin_target_process(&target).unwrap().is_running());
+        target.creation_time ^= 1;
+        assert!(pin_target_process(&target).is_err());
+    }
 
     /// EC-8 (P1 §2 EC-8, acceptance 2): a generation bump while the worker is idle clears the
     /// capture, and with it the publication-dedupe state, so the new generation republishes its
@@ -4498,6 +4662,37 @@ mod tests {
     }
 
     #[test]
+    fn a_csv_batch_is_not_published_after_the_bound_process_exits() {
+        // A terminated process handle, like this signaled event, completes a zero-time wait.
+        let exited = ProcessHandle(unsafe {
+            windows::Win32::System::Threading::CreateEventW(None, true, true, None).unwrap()
+        });
+        let (line_tx, line_rx) = line_channel(LINE_QUEUE_CAPACITY);
+        line_tx.send(PINNED_HEADER.into()).unwrap();
+        line_tx.send(PINNED_ROW_A.into()).unwrap();
+        let cfg = Config {
+            presentmon_target_mode: "foreground".into(),
+            ..Config::default()
+        };
+        let mut capture = Capture::default();
+        capture.lines = Some(line_rx);
+        capture.target = ProcessInfo {
+            pid: 2888,
+            creation_time: 1,
+            name: "dwm.exe".into(),
+            ..Default::default()
+        };
+        capture.target_process = Some(exited);
+        capture.stats = Some(Stats::new(30.0, cfg.presentmon_window));
+        let (tx, rx) = mpsc::channel();
+        assert_eq!(
+            capture.drain(&cfg, 1, &tx, Instant::now()).unwrap_err(),
+            "PresentMon target process exited"
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
     fn drained_frames_need_no_discarded_parser_clock() {
         let (line_tx, line_rx) = line_channel(LINE_QUEUE_CAPACITY);
         line_tx.send(PINNED_HEADER.into()).unwrap();
@@ -4907,6 +5102,7 @@ mod tests {
         let mut capture = Capture::default();
         capture.target = strongest;
         capture.stats = Some(Stats::new(1.0, cfg.presentmon_window));
+        capture.last_publish = Some(now);
         capture
             .stats
             .as_mut()
@@ -4929,6 +5125,75 @@ mod tests {
         );
         let reset = capture.stats.as_ref().unwrap();
         assert!(reset.frames.is_empty() && reset.session_start.is_none() && reset.stutters == 0);
+        let (tx, rx) = mpsc::channel();
+        capture.publish_selection_reset(&tx, 7);
+        capture.publish_selection_reset(&tx, 7);
+        let update = rx.try_recv().unwrap();
+        assert_eq!(update.generation, 7);
+        assert!(!update.game.active && update.game.process_name.is_empty());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn rejected_rows_do_not_exhaust_the_identity_budget_for_a_game() {
+        let mut activity = ActivityTracker::default();
+        let desktop = Frame {
+            pid: 1,
+            application: "desktop.exe".into(),
+            ..Default::default()
+        };
+        let game = Frame {
+            pid: 2,
+            application: "game.exe".into(),
+            ..desktop.clone()
+        };
+        let catalog = CatalogState::Available(vec![r"c:\test\game.exe".into()]);
+        let mut queries = 0;
+        let mut resolve = |pid| {
+            let name = if pid == desktop.pid {
+                &desktop.application
+            } else {
+                &game.application
+            };
+            Ok((
+                ProcessInfo {
+                    pid,
+                    creation_time: 1,
+                    name: name.clone(),
+                    image_path: format!(r"C:\Test\{name}"),
+                },
+                None,
+            ))
+        };
+        let protected = ProcessInfo::default();
+        for _ in 0..MAX_IDENTITY_QUERIES_PER_TICK {
+            assert!(activity
+                .record(
+                    &desktop,
+                    &protected,
+                    &catalog,
+                    &mut queries,
+                    &mut |_| true,
+                    &mut resolve
+                )
+                .is_none());
+        }
+        assert_eq!(queries, 1);
+        assert_eq!(
+            activity
+                .record(
+                    &game,
+                    &protected,
+                    &catalog,
+                    &mut queries,
+                    &mut |_| true,
+                    &mut resolve
+                )
+                .unwrap()
+                .pid,
+            game.pid,
+        );
+        assert_eq!(queries, 2);
     }
 
     #[test]
@@ -5592,7 +5857,14 @@ mod tests {
         }
         for (process, expected) in [(&current, 0.60), (&best, 0.80), (&foreground, 0.66)] {
             assert!(
-                (capture.activity.workload_score(process).unwrap().value - expected).abs() < 1e-9
+                (capture
+                    .activity
+                    .workload_score(process, base + Duration::from_secs(3))
+                    .unwrap()
+                    .value
+                    - expected)
+                    .abs()
+                    < 1e-9
             );
         }
 
@@ -5731,8 +6003,9 @@ mod tests {
             record_cpu_workload_second(&mut activity, &valid, observed_at, second, 1.0, 95);
         }
 
-        assert!(activity.workload_score(&invalid).is_none());
-        assert!((activity.workload_score(&valid).unwrap().value - 0.95).abs() < 1e-9);
+        let now = base + Duration::from_secs(3);
+        assert!(activity.workload_score(&invalid, now).is_none());
+        assert!((activity.workload_score(&valid, now).unwrap().value - 0.95).abs() < 1e-9);
     }
 
     #[test]
@@ -5755,7 +6028,9 @@ mod tests {
                 100,
             );
         }
-        let partial = activity.workload_score(&process).unwrap();
+        let partial = activity
+            .workload_score(&process, base + Duration::from_secs(3))
+            .unwrap();
         assert_eq!(partial.window, 2);
         assert!((partial.value - 0.20).abs() < 1e-9);
 
@@ -5767,9 +6042,27 @@ mod tests {
             0.40,
             100,
         );
-        let completed = activity.workload_score(&process).unwrap();
+        let completed = activity
+            .workload_score(&process, base + Duration::from_secs(4))
+            .unwrap();
         assert_eq!(completed.window, 3);
         assert!((completed.value - 0.30).abs() < 1e-9);
+
+        let later = base + Duration::from_secs(10);
+        activity.record_test_process(
+            &Frame {
+                pid: process.pid,
+                application: process.name.clone(),
+                observed_at: later,
+                frame_ms: 16.0,
+                ..Default::default()
+            },
+            &process,
+        );
+        assert!(activity.workload_score(&process, later).is_none());
+        assert!(activity
+            .best_activity(later, 0, &CatalogState::Unavailable)
+            .is_some());
     }
 
     #[test]
@@ -5824,8 +6117,9 @@ mod tests {
                 0.0395,
             );
         }
-        let game_score = capture.activity.workload_score(&game).unwrap().value;
-        let ui_score = capture.activity.workload_score(&ui).unwrap().value;
+        let now = base + Duration::from_secs(3);
+        let game_score = capture.activity.workload_score(&game, now).unwrap().value;
+        let ui_score = capture.activity.workload_score(&ui, now).unwrap().value;
         let expected_game = 0.65 * (0.2021 / (0.2021 + 0.05)) + 0.35 * 0.9918;
         let expected_ui = 0.65 * (0.0174 / (0.0174 + 0.05)) + 0.35 * 0.0395;
         assert!((game_score - expected_game).abs() < 1e-9);
@@ -5913,20 +6207,7 @@ mod tests {
         assert_eq!(selected.target, comparable_foreground);
     }
 
-    /// WO-OPT06 (A1): the shipped ranking expression is
-    /// `foreground_process().map(|p| p.pid).unwrap_or(0)`, so ranking saw `0` (no preference) on
-    /// every failure path of the full identity chain. This is the outcome contract that the
-    /// ranking-only relaxation must keep, stated per row. The rows whose shipped `Err` happens
-    /// AFTER `OpenProcess` succeeded (image-path query, image name, creation-time query) are the
-    /// rows whose query this unit drops. Their outcome contract is `0` on a pid that is not a
-    /// candidate, which is the case these rows produce at ENTRY. The CONTINUATION case - a pid
-    /// that passed identity once, later denies the image query while still running and is a
-    /// current candidate - is NOT covered by the dropped queries; it is registered as
-    /// F-AUD-OPT06-1 (P2) in the `foreground_ranking_pid` header, measured 0 of ~417 pids today,
-    /// and closed by the follow-up unit's current-candidate flag. The eligibility row of
-    /// `ranking_decision_keeps_the_shipped_foreground_eligibility_and_tie_breaks` proves the
-    /// entry-shaped case: such a pid is not an activity candidate, so `0` and the pid give the
-    /// same decision.
+    /// Full identity failure always means no preference, even for a prior candidate.
     #[test]
     fn ranking_foreground_pid_contract_covers_every_shipped_failure_path() {
         let rows = [
@@ -5951,6 +6232,7 @@ mod tests {
                 0,
             ),
             ("OpenProcess on an invalid pid", 4244, false, 0),
+            ("image or creation-time query later fails", 4242, false, 0),
             (
                 "shipped chain Ok: image, name and creation time all valid",
                 4245,
@@ -5984,20 +6266,23 @@ mod tests {
         let mut mismatches = 0usize;
         for pid in [std::process::id(), 0, 4, 0x0011_0000, u32::MAX] {
             let shipped = process_info(pid).map(|process| process.pid).unwrap_or(0);
-            let openable = foreground_process_openable(pid);
             let new = ranking_foreground_pid_for(pid);
             if shipped != new {
                 mismatches += 1;
             }
             println!(
-                "A1-EQUIV pid={pid} shipped={shipped} new={new} openable={openable} shipped-chain={} MATCH={}",
-                if shipped == 0 && pid != 0 { "Err" } else { "Ok" },
+                "A1-EQUIV pid={pid} shipped={shipped} new={new} shipped-chain={} MATCH={}",
+                if shipped == 0 && pid != 0 {
+                    "Err"
+                } else {
+                    "Ok"
+                },
                 shipped == new
             );
         }
         assert_eq!(
             mismatches, 0,
-            "the ranking-only relaxation must return 0 exactly where the shipped chain returned Err"
+            "ranking must return 0 exactly where the full identity chain returned Err"
         );
     }
 
@@ -6195,7 +6480,7 @@ mod tests {
         );
         assert_eq!(
             workload_with_pid, near,
-            "this tree's outcome: the within-margin foreground pid keeps the shipped preference"
+            "a raw pid would prefer the within-margin foreground even when identity failed"
         );
         assert_ne!(
             workload_with_0, workload_with_pid,
@@ -6421,13 +6706,14 @@ mod tests {
         let base_foreground = measure(&mut || {
             std::hint::black_box(foreground_process().map(|process| process.pid).unwrap_or(0));
         });
-        // changed: the ranking path of this unit.
+        // Warm the retained ranking scratch before measuring repeated queries.
+        assert_eq!(ranking_foreground_pid_for(self_pid), self_pid);
         let changed1 = measure(&mut || {
-            std::hint::black_box(foreground_ranking_pid());
+            std::hint::black_box(ranking_foreground_pid_for(self_pid));
         });
         let changed20 = measure(&mut || {
             for _ in 0..20 {
-                std::hint::black_box(foreground_ranking_pid());
+                std::hint::black_box(ranking_foreground_pid_for(self_pid));
             }
         });
 
@@ -8265,6 +8551,20 @@ mod tests {
             Some("LCDSirPlus-99-owned"),
             "(vii) a refused cleanup keeps the session claim so the retry re-attempts it"
         );
+        let (_line_tx, lines) = line_channel(4);
+        capture.lines = Some(lines);
+        capture.schedule_retry(Instant::now());
+        let (tx, updates) = mpsc::channel();
+        assert!(!capture.capture_running(), "refused captures must not pump");
+        capture.reconcile(&Config::default(), 1, &tx, &|_, _| {
+            panic!("must not open a new capture during teardown cooldown")
+        });
+        let update = updates.try_recv().expect("cleanup remains unavailable");
+        assert!(!update.available);
+        assert!(update.detail.contains("cleanup retry cooldown"));
+        if let Some(mut child) = capture.child.take() {
+            let _ = child.wait();
+        }
     }
 
     /// WO-U46I (#3a) PRE-RED, STRUCTURAL FORM (the runtime form needs the gate runner, which has
@@ -8850,6 +9150,7 @@ mod tests {
             frame_time_ms: Metric::valid(current, now),
             stutters: stats.stutters,
             session_start: stats.session_start,
+            ..Default::default()
         }
     }
 
@@ -9533,6 +9834,100 @@ mod tests {
         assert_eq!(
             expired_window.1, 0,
             "A3 counter: the expired arm builds no model, so it discards none"
+        );
+    }
+
+    #[test]
+    fn settled_no_demand_wakes_do_not_repeat_cleanup() {
+        let cfg = Arc::new(RwLock::new(Config {
+            presentmon_enabled: false,
+            ..Config::default()
+        }));
+        let generation = Arc::new(AtomicU64::new(1));
+        let consumers = Arc::new(AtomicU64::new(0));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let (tx, updates) = mpsc::channel();
+        let (ack_tx, ack_rx) = mpsc::channel();
+        let (step_tx, step_rx) = mpsc::channel();
+        let task = {
+            let generation = Arc::clone(&generation);
+            let consumers = Arc::clone(&consumers);
+            let shutdown = Arc::clone(&shutdown);
+            std::thread::spawn(move || {
+                NO_DEMAND_PROBE.with(|slot| {
+                    slot.replace(Some((ack_tx, step_rx, 0)));
+                });
+                run(cfg, generation, consumers, shutdown, tx);
+            })
+        };
+        struct Stop(Arc<AtomicBool>);
+        impl Drop for Stop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let _stop = Stop(Arc::clone(&shutdown));
+        let measure = || {
+            ack_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("worker reached park")
+        };
+        let resume = || {
+            task.thread().unpark();
+            step_tx.send(()).unwrap();
+        };
+        let reason = |generation, expected| {
+            let row = updates
+                .try_recv()
+                .expect("transition produced its original status");
+            assert_eq!(
+                (row.generation, row.detail.as_str()),
+                (generation, expected)
+            );
+            assert!(!row.available && !row.error && !row.game.active);
+            assert!(matches!(updates.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        };
+
+        let first = measure();
+        reason(1, "no display consumer");
+        resume();
+        let idle1 = measure();
+        resume();
+        let idle2 = measure();
+        assert!(matches!(updates.try_recv(), Err(mpsc::TryRecvError::Empty)));
+
+        generation.store(2, Ordering::SeqCst);
+        resume();
+        let changed = measure();
+        reason(2, "no display consumer");
+        resume();
+        let settled = measure();
+        assert!(matches!(updates.try_recv(), Err(mpsc::TryRecvError::Empty)));
+
+        // Demand resumes, but disabled configuration disallows every native operation.
+        consumers.store(
+            crate::telemetry::extended_consumer_bit("presentmon"),
+            Ordering::Relaxed,
+        );
+        resume();
+        let demand = measure();
+        reason(2, "disabled");
+        consumers.store(0, Ordering::Relaxed);
+        resume();
+        let parked = measure();
+        reason(2, "no display consumer");
+        shutdown.store(true, Ordering::Release);
+        resume();
+        task.join().unwrap();
+
+        assert_eq!(first, 1);
+        assert_eq!(changed - idle2, 1);
+        assert_eq!(demand, settled);
+        assert_eq!(parked - demand, 1);
+        assert_eq!(
+            [idle1 - first, idle2 - idle1, settled - changed],
+            [0, 0, 0],
+            "settled no-demand wakes do not invoke cleanup again"
         );
     }
 

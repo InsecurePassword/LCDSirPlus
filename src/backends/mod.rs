@@ -185,9 +185,19 @@ pub enum BackendState {
 
 pub enum Message {
     State(BackendState),
-    Buttons(Vec<Event>),
+    Buttons {
+        events: Vec<Event>,
+        pending_releases: [bool; 4],
+    },
     PhysicalHealthy(BackendKind),
     ReconnectStarted,
+}
+
+fn canceled_buttons(tracker: &mut ButtonTracker, source: &'static str) -> Message {
+    Message::Buttons {
+        events: tracker.disconnect(Instant::now(), source),
+        pending_releases: [false; 4],
+    }
 }
 
 /// WO-OPT02A (finding O1): the real wake edge for one inbound message.
@@ -254,6 +264,66 @@ type Pixels = Box<[u8; crate::model::WIDTH * crate::model::HEIGHT]>;
 /// resident buffer inside the queue instead of a per-frame allocation.
 type FrameBytes = [u8; crate::model::WIDTH * crate::model::HEIGHT];
 
+type HangDisplay = (usize, crate::model::HungTarget);
+
+struct QueuedFrame {
+    pixels: Pixels,
+    hang: Option<HangDisplay>,
+}
+
+#[cfg(test)]
+impl std::ops::Deref for QueuedFrame {
+    type Target = FrameBytes;
+
+    fn deref(&self) -> &Self::Target {
+        &self.pixels
+    }
+}
+
+#[derive(Default)]
+struct PhysicalPresentation {
+    shown: Option<HangDisplay>,
+    released_at: Option<Instant>,
+    action: std::sync::Weak<Mutex<bool>>,
+}
+
+impl PhysicalPresentation {
+    fn show(&mut self, hang: Option<&HangDisplay>) {
+        if self.shown.as_ref() != hang {
+            self.invalidate();
+            self.shown = hang.cloned();
+        }
+    }
+
+    fn invalidate(&mut self) {
+        self.shown = None;
+        self.released_at = None;
+        if let Some(action) = std::mem::take(&mut self.action).upgrade() {
+            *action.lock().unwrap() = true;
+        }
+    }
+
+    fn authorizes(&self, slot: usize, target: &crate::model::HungTarget, at: Instant) -> bool {
+        self.shown.as_ref().is_some_and(|(shown_slot, shown)| {
+            *shown_slot == slot
+                && shown == target
+                && self.released_at.is_some_and(|since| since <= at)
+        })
+    }
+
+    // Buffered HID input may have arrived before the frame was written.
+    fn observe_release(&mut self, tracker: &ButtonTracker, at: Instant) {
+        if self.released_at.is_none()
+            && self
+                .shown
+                .as_ref()
+                .is_some_and(|(slot, _)| tracker.released(*slot))
+        {
+            self.released_at = Some(at);
+        }
+    }
+}
+
 /// EC-2 test seam: bounded event ledger for the buffer-exclusivity proof.
 /// Events: (`new`|`fill`|`read`|`release`, queue address, buffer address,
 /// first content byte). The producer records `new`/`fill` at spare pop and
@@ -317,7 +387,7 @@ fn excl_record(kind: &'static str, queue: &CommandQueue, pixels: &Pixels) {
 }
 
 struct CommandQueue {
-    latest: Mutex<Option<Pixels>>,
+    latest: Mutex<Option<QueuedFrame>>,
     /// EC-2 steady-state reuse: the frame-buffer free list. The producer fills
     /// a recycled `Box` popped here (the allocation survives; only its bytes are
     /// rewritten); the worker pushes a buffer here once it has finished reading
@@ -338,7 +408,8 @@ struct CommandQueue {
     /// (spec: non-optional, the device may reset out of band), on the blanking
     /// device closes after a submit/poll loss, and structurally on
     /// reconfigure/stop, which spawn a brand-new queue.
-    last_accepted: Mutex<Option<FrameBytes>>,
+    last_accepted: Mutex<Option<(FrameBytes, Option<HangDisplay>)>>,
+    presented: Mutex<PhysicalPresentation>,
     shutdown: AtomicBool,
     reconnect: AtomicBool,
     wake: SyncSender<()>,
@@ -349,17 +420,25 @@ struct CommandQueue {
 }
 
 impl CommandQueue {
+    #[cfg(test)]
     fn submit(&self, pixels: &FrameBytes) {
+        self.submit_tagged(pixels, None);
+    }
+
+    fn submit_tagged(&self, pixels: &FrameBytes, hang: Option<HangDisplay>) {
         {
             let mut last = self.last_accepted.lock().unwrap();
-            if last.as_ref() == Some(pixels) {
+            if last
+                .as_ref()
+                .is_some_and(|(before, target)| before == pixels && *target == hang)
+            {
                 // Intended display retention, not an error path: no state
                 // message, no slot write, no buffer rotation and no wake
                 // happen here (EC-2: a skipped frame never pops or fills a
                 // buffer, so the ping-pong rotation cannot disturb newest-wins).
                 return;
             }
-            *last = Some(*pixels);
+            *last = Some((*pixels, hang.clone()));
         }
         let mut buffer = match self.spare.lock().unwrap().pop() {
             Some(buffer) => buffer,
@@ -373,11 +452,14 @@ impl CommandQueue {
         buffer.copy_from_slice(pixels);
         #[cfg(test)]
         excl_record("fill", self, &buffer);
-        let displaced = self.latest.lock().unwrap().replace(buffer);
+        let displaced = self.latest.lock().unwrap().replace(QueuedFrame {
+            pixels: buffer,
+            hang,
+        });
         if let Some(old) = displaced {
             // Latest-wins overwrite: the displaced buffer was never taken, so
             // the producer still owns it and recycles it, not drops it.
-            self.release(old);
+            self.release(old.pixels);
         }
         #[cfg(test)]
         self.wake_sends.fetch_add(1, Ordering::SeqCst);
@@ -406,13 +488,18 @@ impl CommandQueue {
         *self.last_accepted.lock().unwrap() = None;
     }
 
-    fn take_latest(&self) -> Option<Pixels> {
+    fn take_latest(&self) -> Option<QueuedFrame> {
         self.latest.lock().unwrap().take()
     }
 
     fn shutdown(&self) {
         self.shutdown.store(true, Ordering::Release);
+        self.invalidate_presentation();
         let _ = self.wake.try_send(());
+    }
+
+    fn invalidate_presentation(&self) {
+        self.presented.lock().unwrap().invalidate();
     }
 
     fn is_shutdown(&self) -> bool {
@@ -424,6 +511,7 @@ impl CommandQueue {
         // no longer known-visible: the next frame goes out even if identical.
         self.invalidate_identity();
         self.reconnect.store(true, Ordering::Release);
+        self.invalidate_presentation();
         let _ = self.wake.try_send(());
     }
 }
@@ -496,6 +584,7 @@ impl Backend {
             latest: Mutex::new(None),
             spare: Mutex::new(Vec::with_capacity(4)),
             last_accepted: Mutex::new(None),
+            presented: Mutex::new(PhysicalPresentation::default()),
             shutdown: AtomicBool::new(false),
             reconnect: AtomicBool::new(false),
             wake: wake_tx,
@@ -544,8 +633,39 @@ impl Backend {
         })
     }
 
-    pub fn submit(&self, frame: &crate::render::Frame) {
-        self.commands.submit(&frame.pixels);
+    pub fn submit(&self, frame: &crate::render::Frame, hang: Option<HangDisplay>) {
+        self.commands.submit_tagged(&frame.pixels, hang);
+    }
+
+    pub fn showed_hang_target(
+        &self,
+        slot: usize,
+        target: &crate::model::HungTarget,
+        at: Instant,
+    ) -> bool {
+        self.commands
+            .presented
+            .lock()
+            .unwrap()
+            .authorizes(slot, target, at)
+    }
+
+    pub fn authorize_hang_action(
+        &self,
+        slot: usize,
+        target: &crate::model::HungTarget,
+        at: Instant,
+    ) -> Option<Arc<Mutex<bool>>> {
+        let mut presentation = self.commands.presented.lock().unwrap();
+        if !presentation.authorizes(slot, target, at)
+            || self.commands.is_shutdown()
+            || self.commands.reconnect.load(Ordering::Acquire)
+        {
+            return None;
+        }
+        let action = Arc::new(Mutex::new(false));
+        presentation.action = Arc::downgrade(&action);
+        Some(action)
     }
 
     /// Wake backoff and reacquire the device, without resetting SDK quarantine.
@@ -567,8 +687,7 @@ impl Backend {
     /// WO-U46G item 5: the rebuild is a `Result`. `stop` runs first (the old
     /// worker is joined, its channels closed), so on a spawn failure `self` is
     /// the stopped backend: the app keeps its loop, publishes the named loss
-    /// row, submits drop into the shutdown queue, and no thread exists to
-    /// restart - the ladder owns re-attempts, so there is no restart storm.
+    /// row and retries worker creation on its reconnect schedule.
     pub fn reconfigure(
         &mut self,
         kind: BackendKind,
@@ -773,6 +892,7 @@ impl PhysicalDevice {
 struct ScriptedDevice {
     scenario: &'static str,
     session: usize,
+    poll_count: std::cell::Cell<usize>,
 }
 
 /// F-2 scenario: session 1 fails the frame submit; every later call succeeds.
@@ -782,6 +902,8 @@ const SCRIPT_SUBMIT_LOSS: &str = "scripted-submit-loss";
 /// later call succeeds.
 #[cfg(test)]
 const SCRIPT_POLL_LOSS: &str = "scripted-poll-loss";
+#[cfg(test)]
+const SCRIPT_OWNER_LOSS: &str = "scripted-owner-loss";
 /// EC-2 scenario: the device consumes frames with zero recording allocations,
 /// so the counting allocator sees only the frame path (queue slot + keys).
 #[cfg(test)]
@@ -857,6 +979,15 @@ impl ScriptedDevice {
     }
 
     fn poll(&self, _timeout: Duration) -> Result<Option<[bool; 4]>, LossError> {
+        if self.scenario == SCRIPT_OWNER_LOSS {
+            let count = self.poll_count.get() + 1;
+            self.poll_count.set(count);
+            return Ok(match count {
+                1 => Some([false; 4]),
+                2 => Some([true, false, false, false]),
+                _ => None,
+            });
+        }
         if self.scenario == SCRIPT_HID_PACK {
             HID_PACK_POLL.with(|slot| {
                 let slot = slot.borrow();
@@ -895,6 +1026,7 @@ type OpenPhysical = fn(BackendKind, &str) -> Result<PhysicalDevice, LossError>;
 type ProbeCandidates = fn(BackendKind) -> bool;
 
 fn open_physical(kind: BackendKind, friendly_name: &str) -> Result<PhysicalDevice, LossError> {
+    hid::check_hid_drain()?;
     // WO-U46G item 3 (audit finding #6) supersedes WO-U46B's refusal for a mode
     // that cannot own the SDK: the circuit guards SDK calls only, so the branch
     // is entered only by a mode that may own an SDK device. An explicit `hid`
@@ -910,13 +1042,7 @@ fn open_physical(kind: BackendKind, friendly_name: &str) -> Result<PhysicalDevic
     // reaches this function in production (`worker()` routes it to
     // `virtual_worker`).
     if sdk::circuit_open() && sdk_permits_ownership(kind) {
-        // F-REC-1 (WO-U45A-REC-RECOVERY): the ladder pass is the recovery
-        // tick clock - one tick per pass, so fresh-open attempts can never
-        // run faster than the configured reconnect cadence. The resolver
-        // authorizes at most one fresh open per episode window and the first
-        // successful call through the fresh owner closes the circuit; a
-        // refusal publishes the byte-identical circuit-open row, so the
-        // 11/18 ladder shape is unchanged.
+        // The worker's reconnect backoff paces fresh SDK opens.
         if let Some(device) = sdk::try_circuit_recovery(friendly_name) {
             return Ok(PhysicalDevice::Sdk(device));
         }
@@ -976,13 +1102,24 @@ fn device_candidates_present(kind: BackendKind) -> bool {
     }
 }
 
-fn ownership_changed(device: &PhysicalDevice) -> Result<bool, LossError> {
+fn ownership_changed(device: &mut PhysicalDevice) -> Result<bool, LossError> {
     // The scripted seam has no owner to enumerate: the real probe reads live
     // LCore.exe state, which would route the worker to the ownership site instead
     // of the device-loss site a scripted test is driving.
     #[cfg(test)]
-    if let PhysicalDevice::Scripted(_) = device {
+    if let PhysicalDevice::Scripted(device) = device {
+        if device.scenario == SCRIPT_OWNER_LOSS && device.poll_count.get() == 3 {
+            return Err(LossError::new(
+                LossCause::ProbeFail,
+                "injected owner probe failure".into(),
+            ));
+        }
         return Ok(false);
+    }
+    if let PhysicalDevice::Sdk(device) = device {
+        return device
+            .owner_changed()
+            .map_err(|reason| LossError::new(LossCause::ProbeFail, reason));
     }
     let present =
         sdk::lcore_present().map_err(|reason| LossError::new(LossCause::ProbeFail, reason))?;
@@ -996,12 +1133,12 @@ fn ownership_conflict(kind: BackendKind, lcore_present: bool) -> bool {
     )
 }
 
-fn next_frame(commands: &CommandQueue, replay: &mut Option<Pixels>) -> Option<Pixels> {
+fn next_frame(commands: &CommandQueue, replay: &mut Option<QueuedFrame>) -> Option<QueuedFrame> {
     if let Some(newest) = commands.take_latest() {
         if let Some(stale) = replay.take() {
             // The replay store's buffer was never taken by a device: the
             // worker is done with it, so it returns to reuse (EC-2).
-            commands.release(stale);
+            commands.release(stale.pixels);
         }
         Some(newest)
     } else {
@@ -1026,8 +1163,8 @@ fn physical_worker(
     probe: ProbeCandidates,
 ) {
     let mut backoff = reconnect;
-    let mut replay: Option<Pixels> = None;
-    let mut current: Option<Pixels> = None;
+    let mut replay: Option<QueuedFrame> = None;
+    let mut current: Option<QueuedFrame> = None;
     let mut tracker = ButtonTracker::default();
     let mut absent_passes: usize = 0;
     let mut terminal = false;
@@ -1090,9 +1227,7 @@ fn physical_worker(
                 msg_tx.send(Message::State(BackendState::Connected {
                     kind: active_kind,
                 }));
-                msg_tx.send(Message::Buttons(
-                    tracker.disconnect(Instant::now(), active_kind.name()),
-                ));
+                msg_tx.send(canceled_buttons(&mut tracker, active_kind.name()));
                 let mut last_sent: Option<Vec<u8>> = None;
                 let mut last_health: Option<Instant> = None;
                 backoff = reconnect;
@@ -1108,34 +1243,25 @@ fn physical_worker(
                         if replay.is_none() {
                             replay = current.take();
                         }
+                        msg_tx.send(canceled_buttons(&mut tracker, active_kind.name()));
                         let _ = device.close(false);
                         msg_tx.send(Message::State(BackendState::Discovering));
-                        msg_tx.send(Message::Buttons(
-                            tracker.disconnect(Instant::now(), active_kind.name()),
-                        ));
                         continue 'outer;
                     }
-                    match ownership_changed(&device) {
-                        Ok(true) => {
-                            if replay.is_none() {
-                                replay = current.take();
-                            }
-                            let _ = device.close(false);
-                            msg_tx.send(Message::State(BackendState::Discovering));
-                            msg_tx.send(Message::Buttons(
-                                tracker.disconnect(Instant::now(), active_kind.name()),
-                            ));
-                            continue 'outer;
+                    let ownership = ownership_changed(&mut device);
+                    if !matches!(ownership, Ok(false)) {
+                        commands.invalidate_presentation();
+                        if replay.is_none() {
+                            replay = current.take();
                         }
-                        Err(error) => {
-                            if replay.is_none() {
-                                replay = current.take();
-                            }
-                            let _ = device.close(false);
-                            msg_tx.send(disconnect(&error));
-                            continue 'outer;
+                        // Publish loss of input before a native close can block.
+                        msg_tx.send(canceled_buttons(&mut tracker, active_kind.name()));
+                        let _ = device.close(false);
+                        match ownership {
+                            Ok(_) => msg_tx.send(Message::State(BackendState::Discovering)),
+                            Err(error) => msg_tx.send(disconnect(&error)),
                         }
-                        Ok(false) => {}
+                        continue 'outer;
                     }
                     let mut pixels = next_frame(commands, &mut replay);
                     if pixels.is_none() {
@@ -1149,16 +1275,21 @@ fn physical_worker(
                         pixels = next_frame(commands, &mut replay);
                     }
 
-                    if let Some(pixels) = pixels {
+                    if let Some(queued) = pixels {
                         #[cfg(test)]
-                        commands.record_read(&pixels);
-                        let frame = transform_pixels(&pixels, &orientation, invert);
+                        commands.record_read(&queued.pixels);
+                        let frame = transform_pixels(&queued.pixels, &orientation, invert);
                         let key = match active_kind {
                             BackendKind::Hid => pack_report(&frame).to_vec(),
                             BackendKind::Sdk => frame.logitech_bytes(),
                             _ => unreachable!(),
                         };
-                        if last_sent.as_ref() != Some(&key) {
+                        let previous_hang = current.as_ref().and_then(|frame| frame.hang.as_ref());
+                        if previous_hang.is_some() && previous_hang != queued.hang.as_ref() {
+                            commands.invalidate_presentation();
+                        }
+                        if last_sent.as_ref() != Some(&key) || previous_hang != queued.hang.as_ref()
+                        {
                             match device.submit(
                                 #[cfg(test)]
                                 &frame,
@@ -1166,15 +1297,25 @@ fn physical_worker(
                             ) {
                                 Ok(sent) => {
                                     last_sent = Some(sent);
-                                    if let Some(old) = current.replace(pixels) {
+                                    if previous_hang.is_some() || queued.hang.is_some() {
+                                        let mut presentation = commands.presented.lock().unwrap();
+                                        if !commands.is_shutdown()
+                                            && !commands.reconnect.load(Ordering::Acquire)
+                                        {
+                                            presentation.show(queued.hang.as_ref());
+                                        }
+                                    }
+                                    if let Some(old) = current.replace(queued) {
                                         // Transform, key pack and device submit
                                         // are done: the old frame's buffer is
                                         // free for producer reuse (EC-2).
-                                        commands.release(old);
+                                        commands.release(old.pixels);
                                     }
                                 }
                                 Err(mut error) => {
-                                    replay = Some(pixels);
+                                    commands.invalidate_presentation();
+                                    replay = Some(queued);
+                                    msg_tx.send(canceled_buttons(&mut tracker, active_kind.name()));
                                     if let Err(close_error) = device.close(true) {
                                         error = append_close_failure(error, &close_error);
                                     }
@@ -1182,9 +1323,6 @@ fn physical_worker(
                                     // close blanked the panel: drop the cached content.
                                     commands.invalidate_identity();
                                     msg_tx.send(disconnect(&error));
-                                    msg_tx.send(Message::Buttons(
-                                        tracker.disconnect(Instant::now(), active_kind.name()),
-                                    ));
                                     if sleep_interruptible(commands, wake_rx, backoff) {
                                         break 'outer;
                                     }
@@ -1193,40 +1331,53 @@ fn physical_worker(
                                 }
                             }
                         } else {
-                            if let Some(old) = current.replace(pixels) {
+                            if let Some(old) = current.replace(queued) {
                                 // Key-equal frame: the buffer was read for
                                 // transform and pack, never submitted; now free.
-                                commands.release(old);
+                                commands.release(old.pixels);
                             }
                         }
                     }
 
                     let poll = device.poll(button_poll.max(Duration::from_millis(10)));
                     let completed_at = Instant::now();
-                    if last_sent.is_some()
-                        && poll.is_ok()
-                        && health_report_due(last_health, completed_at)
-                    {
-                        msg_tx.send(Message::PhysicalHealthy(active_kind));
-                        last_health = Some(completed_at);
-                    }
                     match poll {
-                        Ok(Some(buttons)) => {
-                            let events = tracker.observe(
-                                Instant::now(),
-                                buttons,
-                                debounce,
-                                active_kind.name(),
-                            );
-                            if !events.is_empty() {
-                                msg_tx.send(Message::Buttons(events));
+                        Ok(buttons) => {
+                            let before = tracker.pending_releases();
+                            let events = match buttons {
+                                Some(buttons) => tracker.observe(
+                                    completed_at,
+                                    buttons,
+                                    debounce,
+                                    active_kind.name(),
+                                ),
+                                None => tracker.settle(completed_at, debounce, active_kind.name()),
+                            };
+                            let pending_releases = tracker.pending_releases();
+                            if current.as_ref().is_some_and(|frame| frame.hang.is_some()) {
+                                commands
+                                    .presented
+                                    .lock()
+                                    .unwrap()
+                                    .observe_release(&tracker, completed_at);
+                            }
+                            if !events.is_empty() || before != pending_releases {
+                                msg_tx.send(Message::Buttons {
+                                    events,
+                                    pending_releases,
+                                });
+                            }
+                            if last_sent.is_some() && health_report_due(last_health, completed_at) {
+                                msg_tx.send(Message::PhysicalHealthy(active_kind));
+                                last_health = Some(completed_at);
                             }
                         }
-                        Ok(None) => {}
                         Err(mut error) => {
+                            commands.invalidate_presentation();
                             if replay.is_none() {
                                 replay = current.take();
                             }
+                            msg_tx.send(canceled_buttons(&mut tracker, active_kind.name()));
                             if let Err(close_error) = device.close(true) {
                                 error = append_close_failure(error, &close_error);
                             }
@@ -1234,9 +1385,6 @@ fn physical_worker(
                             // frame, so the next submitted frame goes out.
                             commands.invalidate_identity();
                             msg_tx.send(disconnect(&error));
-                            msg_tx.send(Message::Buttons(
-                                tracker.disconnect(Instant::now(), active_kind.name()),
-                            ));
                             if sleep_interruptible(commands, wake_rx, backoff) {
                                 break 'outer;
                             }
@@ -1328,7 +1476,7 @@ fn virtual_fallback_loop(
         if let Some(frame) = commands.take_latest() {
             // EC-2: the virtual device reads nothing, so a taken frame is free
             // for producer reuse the moment it leaves the slot.
-            commands.release(frame);
+            commands.release(frame.pixels);
         }
         if wake_rx.recv_timeout(Duration::from_millis(100)).is_err() && commands.is_shutdown() {
             return;
@@ -1341,9 +1489,6 @@ fn virtual_worker(
     wake_rx: Receiver<()>,
     msg_tx: impl Publish<Message>,
 ) {
-    msg_tx.send(Message::State(BackendState::Connected {
-        kind: BackendKind::Virtual,
-    }));
     virtual_fallback_loop(&commands, &wake_rx, &msg_tx);
     msg_tx.send(Message::State(BackendState::ShutDown));
 }
@@ -1606,6 +1751,7 @@ mod tests {
                 latest: Mutex::new(None),
                 spare: Mutex::new(Vec::with_capacity(4)),
                 last_accepted: Mutex::new(None),
+                presented: Mutex::new(PhysicalPresentation::default()),
                 shutdown: AtomicBool::new(false),
                 reconnect: AtomicBool::new(false),
                 wake,
@@ -1842,6 +1988,8 @@ mod tests {
             SCRIPT_SUBMIT_LOSS
         } else if friendly_name == SCRIPT_POLL_LOSS {
             SCRIPT_POLL_LOSS
+        } else if friendly_name == SCRIPT_OWNER_LOSS {
+            SCRIPT_OWNER_LOSS
         } else if friendly_name == SCRIPT_QUIET {
             SCRIPT_QUIET
         } else if friendly_name == SCRIPT_EXCL {
@@ -1861,9 +2009,16 @@ mod tests {
             events.push((scenario, "open", session, Vec::new()));
             session
         };
+        if scenario == SCRIPT_OWNER_LOSS && session != 1 {
+            return Err(LossError::new(
+                LossCause::DeviceAbsent,
+                "injected failed reopen".into(),
+            ));
+        }
         Ok(PhysicalDevice::Scripted(ScriptedDevice {
             scenario,
             session,
+            poll_count: std::cell::Cell::new(0),
         }))
     }
 
@@ -1875,6 +2030,109 @@ mod tests {
             .filter(|event| event.0 == scenario)
             .map(|event| (event.1, event.2, event.3.clone()))
             .collect()
+    }
+
+    #[test]
+    fn physical_action_requires_a_shown_released_target_and_is_revoked_without_edges() {
+        let (commands, _wake) = command_queue();
+        let (_tx, msg_rx) = std::sync::mpsc::channel();
+        let backend = Backend {
+            commands,
+            msg_rx,
+            thread: None,
+        };
+        let a = crate::model::HungTarget {
+            pid: 10,
+            ..Default::default()
+        };
+        let b = crate::model::HungTarget {
+            pid: 11,
+            ..Default::default()
+        };
+        let mut tracker = ButtonTracker::default();
+        let before = Instant::now();
+        backend
+            .commands
+            .presented
+            .lock()
+            .unwrap()
+            .show(Some(&(0, a.clone())));
+        let healthy = before + Duration::from_millis(1);
+        assert!(tracker
+            .observe(healthy, [true, false, false, false], Duration::ZERO, "hid")
+            .is_empty());
+        backend
+            .commands
+            .presented
+            .lock()
+            .unwrap()
+            .observe_release(&tracker, healthy);
+        assert!(!backend.showed_hang_target(0, &a, healthy));
+        let released = healthy + Duration::from_millis(1);
+        assert!(tracker
+            .observe(released, [false; 4], Duration::ZERO, "hid")
+            .is_empty());
+        backend
+            .commands
+            .presented
+            .lock()
+            .unwrap()
+            .observe_release(&tracker, released);
+        assert!(!backend.showed_hang_target(0, &a, before));
+        assert!(!backend.showed_hang_target(0, &b, released));
+        let permit = backend.authorize_hang_action(0, &a, released).unwrap();
+        assert!(!*permit.lock().unwrap());
+        assert!(tracker.disconnect(released, "hid").is_empty());
+        backend.commands.invalidate_presentation();
+        assert!(*permit.lock().unwrap());
+        assert!(backend.authorize_hang_action(0, &a, released).is_none());
+    }
+
+    #[test]
+    fn owner_probe_failure_cancels_a_press_before_failed_reopen() {
+        let (commands, wake) = command_queue();
+        let (tx, msg_rx) = std::sync::mpsc::channel();
+        let mut backend = Backend {
+            commands,
+            msg_rx,
+            thread: None,
+        };
+        let worker_commands = Arc::clone(&backend.commands);
+        backend.thread = Some(std::thread::spawn(move || {
+            let interval = Duration::from_millis(10);
+            physical_worker(
+                BackendKind::Hid,
+                &worker_commands,
+                &wake,
+                &tx,
+                interval,
+                interval,
+                interval,
+                Duration::from_millis(1),
+                "normal".into(),
+                false,
+                SCRIPT_OWNER_LOSS.into(),
+                open_scripted,
+                probe_never,
+            );
+        }));
+        let mut edges = Vec::new();
+        loop {
+            let message = backend.msg_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            match message {
+                Message::Buttons { events, .. } => edges.extend(events),
+                Message::State(BackendState::Disconnected {
+                    cause: LossCause::DeviceAbsent,
+                    ..
+                }) => break,
+                _ => {}
+            }
+        }
+        backend.shutdown();
+        assert_eq!(edges.len(), 2);
+        assert!(edges[0].down && !edges[0].canceled);
+        assert!(!edges[1].down && edges[1].canceled);
+        assert_eq!(edges[0].index, edges[1].index);
     }
 
     #[test]
@@ -1988,7 +2246,8 @@ mod tests {
         ));
         assert!(matches!(
             messages.next(),
-            Some(Message::Buttons(events)) if events.is_empty()
+            Some(Message::Buttons { events, pending_releases })
+                if events.is_empty() && pending_releases == [false; 4]
         ));
         assert!(matches!(
             messages.next(),
@@ -2169,8 +2428,8 @@ mod tests {
             "the config change is visible device work"
         );
 
-        backend.submit(&frame);
-        backend.submit(&frame);
+        backend.submit(&frame, None);
+        backend.submit(&frame, None);
         assert_eq!(
             backend.commands.wake_sends.load(Ordering::SeqCst),
             1,
@@ -2188,7 +2447,7 @@ mod tests {
             !Arc::ptr_eq(&before, &backend.commands),
             "reconfigure replaces the queue, so the identity cache starts empty"
         );
-        backend.submit(&frame);
+        backend.submit(&frame, None);
         assert_eq!(
             backend.commands.wake_sends.load(Ordering::SeqCst),
             1,
@@ -2306,7 +2565,10 @@ mod tests {
     #[test]
     fn newest_pending_frame_replaces_stale_transition_replay() {
         let (queue, _) = command_queue();
-        let mut replay = Some(pixels(1));
+        let mut replay = Some(QueuedFrame {
+            pixels: pixels(1),
+            hang: None,
+        });
         queue.submit(&pixels(2));
         queue.submit(&pixels(3));
         assert_eq!(next_frame(&queue, &mut replay).unwrap()[0], 3);
@@ -3127,6 +3389,7 @@ mod tests {
             Ok(PhysicalDevice::Scripted(ScriptedDevice {
                 scenario: "scripted-health-progress",
                 session: 1,
+                poll_count: std::cell::Cell::new(0),
             }))
         }
         let (commands, wake) = command_queue();
@@ -3294,6 +3557,7 @@ mod tests {
             Ok(PhysicalDevice::Scripted(ScriptedDevice {
                 scenario: "scripted-circuit-reopen",
                 session: 1,
+                poll_count: std::cell::Cell::new(0),
             }))
         }
         let base = Duration::from_millis(1);

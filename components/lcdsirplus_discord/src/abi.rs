@@ -41,6 +41,7 @@ pub const LCSD_STATE_CAPACITY: usize = 24;
 pub const LCSD_ERROR_CAPACITY: usize = 96;
 pub const LCSD_STATUS_CAPACITY: usize = 128;
 pub const LCSD_MAX_SPEAKERS: usize = 8;
+pub const LCSD_MAX_VOICE_MEMBERS: usize = 1024;
 
 /// The settings the host hands the component: exactly the fields `session_config_changed`
 /// compares, plus the overlay options the shipped renderer reads. Fixed layout, size-checked.
@@ -213,6 +214,7 @@ pub struct LcsdState {
     pub error_len: u32,
     pub error: [u8; LCSD_ERROR_CAPACITY],
     pub updated_unix_ms: u64,
+    /// Total visible speakers; the fixed array contains at most LCSD_MAX_SPEAKERS.
     pub speaker_count: u32,
     pub speakers: [LcsdSpeaker; LCSD_MAX_SPEAKERS],
 }
@@ -268,6 +270,7 @@ pub struct LcsdV1 {
     ) -> i32,
     pub stop: extern "system" fn(handle: *mut std::ffi::c_void) -> i32,
     pub join: extern "system" fn(handle: *mut std::ffi::c_void) -> i32,
+    /// Refuses in-flight work. The caller must prevent new calls during final release.
     pub release: extern "system" fn(handle: *mut std::ffi::c_void) -> i32,
     pub authorize: extern "system" fn(
         settings: *const LcsdSettings,

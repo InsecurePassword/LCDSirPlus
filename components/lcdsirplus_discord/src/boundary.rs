@@ -76,33 +76,6 @@ fn shared_identity_rules_are_byte_identical_across_the_boundary() {
 }
 
 #[test]
-fn json_copy_is_byte_identical_to_the_app_module() {
-    // Audit §10(vii): the disclosed duplication is 366 lines / 312 production lines, and it is a
-    // verbatim copy, so the two parsers cannot parse a payload differently.
-    let mine = lf(include_str!("json.rs"));
-    let app = lf(include_str!("../../../src/json.rs"));
-    assert_eq!(mine, app, "the component's json copy must stay verbatim");
-    let lines = mine.lines().count();
-    assert_eq!(
-        lines, 366,
-        "the shipped module is 366 lines (audit §10(vii))"
-    );
-    let cut = mine
-        .find("#[cfg(test)]")
-        .expect("json carries a test region");
-    assert_eq!(
-        mine[..cut].lines().count() + 1,
-        312,
-        "the duplicated production region is the shipped 312 lines (L1-L312, the attribute line included)"
-    );
-    assert_eq!(
-        lines - (mine[..cut].lines().count() + 1),
-        54,
-        "the test region is 54 lines, so 4 shipped tests travel with the copy"
-    );
-}
-
-#[test]
 fn handshake_refuses_bad_magic_version_or_size() {
     // ABI v1 refuses every handshake mismatch with a null table: the host then reports the
     // provider unavailable and never calls component code.
@@ -394,7 +367,7 @@ fn state_entry_enforces_its_capacity_and_the_projection_is_field_for_field() {
         },
     ];
     let mut pod = LcsdState::default();
-    project_state(&state, 7, &mut pod);
+    project_state(&state, 7, state.speakers.iter(), &mut pod);
     assert_eq!(pod.revision, 7);
     assert_eq!(pod.speaker_count, 2);
     let read_back = pod.to_state();
@@ -406,7 +379,7 @@ fn state_entry_enforces_its_capacity_and_the_projection_is_field_for_field() {
     let mut long = state.clone();
     long.error = "x".repeat(500);
     long.channel_name = "y".repeat(200);
-    project_state(&long, 1, &mut pod);
+    project_state(&long, 1, long.speakers.iter(), &mut pod);
     assert!(
         pod.error_len as usize <= 96,
         "the error buffer is capacity-bound"

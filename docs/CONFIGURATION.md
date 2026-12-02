@@ -32,7 +32,7 @@ any PowerShell window, an installed copy can use:
 
 Most valid changes apply while the app runs. Invalid changes are rejected and
 the last valid settings stay active. `preview_scale`, `log_level`,
-`log_max_bytes`, and `log_backups` take effect after restart. The five advanced
+`log_max_bytes`, and `log_backups` take effect after restart. The four advanced
 compatibility-only settings are accepted but ignored.
 
 ## Write valid lines
@@ -109,6 +109,9 @@ the canonical [50-value button option reference](../modules.md) and the manual's
 | `ccd_source` | `auto` | `auto`, `manual` | Automatic CPU-domain detection or manual lists. |
 | `ccd_cache_processors` | `auto` | `auto` or logical processor list such as `0,1,2` or `0-15`; each `0..63` | Cache-domain list in manual mode. |
 | `ccd_frequency_processors` | `auto` | Same list syntax and range; cannot overlap cache list | Frequency-domain list in manual mode. |
+
+Automatic CCD detection uses one CPU bar on systems with multiple Windows
+processor groups. The manual processor lists describe a single group.
 
 The cache and frequency lists must both be `auto` or both be explicit. Explicit
 lists take effect only with `ccd_source manual`; otherwise automatic detection
@@ -203,9 +206,14 @@ HWiNFO only and does not start, configure, restart, or license it.
 |---|---|---|---|
 | `gpu_provider` | `auto` | `auto`, `nvapi`, `adlx`, `off` | NVIDIA/AMD GPU data source. |
 
-`auto` tries NVIDIA then AMD. Installed vendor drivers can supply GPU load,
-video memory, temperature, and some power readings. LibreHardwareMonitor can
-replace only missing temperature or exact configured power readings.
+`auto` tries NVIDIA NVAPI then AMD ADLX. Neither is required to run LCDSirPlus
+or attach to the G13. Intel-only systems do not currently have a native GPU
+provider; GPU load and video memory may be unavailable. LibreHardwareMonitor
+can supply missing temperature and exact configured power readings.
+LCDSirPlus opens the NVIDIA board-power library when a slot displays
+`CPU_GPU_POWER` and releases its handle when no slot displays it. GPU load,
+video memory, and temperature remain available independently. The NVIDIA
+driver can keep the library mapped until LCDSirPlus exits after its first use.
 
 ## Use PresentMon
 
@@ -251,8 +259,8 @@ unsupported shape, automatic workload fallback may still select another app.
 There is no user-maintained game list.
 
 With `presentmon_deferred 1`, unavailable PresentMon button options are skipped
-only for display. The saved selection does not change. `PROC_HANG` is never
-selected as the temporary result. An all-unavailable list
+only for display. The saved selection does not change. `PROC_HANG` and
+`DISCORD` are never selected as temporary replacements. An all-unavailable list
 shows `CLEAR`. Set it to `0` to keep the selected inactive panel.
 
 With `presentmon_persist 1`, automatic mode allows generic workload selection
@@ -297,9 +305,9 @@ PID is also unsupported. SteelSeries GG may coexist but is not read or required.
 | Key | Default | Accepted value or constraint | What it controls |
 |---|---:|---|---|
 | `headset_enabled` | `1` | boolean | Receiver battery reading; safe mode disables it. |
-| `headset_poll_ms` | `15000` (`auto`) | `1000..600000` | Read interval. |
-| `headset_query_timeout_ms` | `1200` (`auto`) | `100..10000` | Complete query time limit. |
-| `headset_stale_ms` | `45000` (`auto`) | at least poll interval; at most `3600000` | Reading age limit. |
+| `headset_poll_ms` | `300000` (`auto`) | `1000..600000` | Read interval; 5 minutes by default. |
+| `headset_query_timeout_ms` | `1200` (`auto`) | `100..10000` | Budget for interface discovery and status probes. An in-progress native call or I/O cancellation can extend it. |
+| `headset_stale_ms` | `1200000` (`auto`) | at least poll interval; at most `3600000` | Reading age limit; 20 minutes by default. |
 
 ## Set controller, audio, and network options
 
@@ -371,18 +379,16 @@ file, but repeating the same spelling in one file is an error.
 | Key | Default | Accepted value or constraint | What it controls |
 |---|---|---|---|
 | `discord_enabled` | `1` | boolean | Discord voice-state integration; safe mode disables Discord access by the normal dashboard. |
-| `discord_client_id` | empty | digits only | Public application ID. Empty means not configured. |
+| `discord_client_id` | empty | up to 64 ASCII digits | Public application ID. Empty means not configured. |
 | `discord_linger_ms` | `700` | `0..10000` | How long the provider keeps a speaker in the published voice state after speaking stops. |
 | `discord_max_speakers` | `2` | `1..4` | Speaker entries the provider tracks before reporting `+N`. |
 | `discord_show_self` | `0` | boolean | Include the current user in the published voice state. |
 | `discord_show_channel` | `0` | boolean | Voice channel name carried in the published voice state. |
 
-The panel no longer shows a speaker list. The automatic full-screen
-active-speaker takeover was removed, because only the hung-window feature may
-replace your selected display without your request; `PROVIDER_STATUS` keeps
-reporting the `Discord` connection row, and the settings above continue to shape
-the provider's published voice state. No replacement speaker pane exists, and
-retiring these four settings is a separate product decision.
+Explicitly select `DISCORD` in a slot to show speakers and, optionally, the
+channel. The settings above control that pane. It never takes over the screen
+or starts monitoring when another slot option is temporarily unavailable.
+`PROVIDER_STATUS` includes Discord in its aggregate count.
 
 The client ID is not secret. Each user creates a Discord application and
 authorizes each Discord account. The authorization command requires the client
@@ -439,6 +445,24 @@ them but ignores their values. New files should omit them.
 | `time_format` | `HH:mm:ss` | non-empty reserved string; not validated as a Windows format | Ignored; Windows Short time controls output. |
 | `discord_redirect_uri` | `http://127.0.0.1` | exactly one reserved string | No redirect is sent, registered, or opened. |
 | `hang_button` | `3` | integer `1..4` | The slot containing selected `PROC_HANG` owns the actual button. |
+| `warning` | — | Boolean | Retired; ignored. |
+| `temperature_warning_enabled` | — | Boolean | Retired; ignored. |
+| `memory_warning_enabled` | — | Boolean | Retired; ignored. |
+| `headset_estimate_hours` | — | Boolean | Retired; ignored. |
+| `headset_warn_percent` | — | Integer | Retired; ignored. |
+| `headset_critical_percent` | — | Integer | Retired; ignored. |
+| `critical_alert_linger_ms` | — | Non-negative integer | Retired; ignored. |
+| `bottleneck_sustain_ms` | — | Non-negative integer | Retired; ignored. |
+| `cpu_temp_warning` | — | Finite number | Retired; ignored. |
+| `cpu_temp_critical` | — | Finite number | Retired; ignored. |
+| `gpu_temp_warning` | — | Finite number | Retired; ignored. |
+| `gpu_temp_critical` | — | Finite number | Retired; ignored. |
+| `memory_warning` | — | Finite number | Retired; ignored. |
+| `vmem_warning` | — | Finite number | Retired; ignored. |
+| `bottleneck_cpu_percent` | — | Finite number | Retired; ignored. |
+| `bottleneck_gpu_percent` | — | Finite number | Retired; ignored. |
+| `bottleneck_memory_percent` | — | Finite number | Retired; ignored. |
+| `bottleneck_disk_mbps` | — | Finite number | Retired; ignored. |
 
 ## Retired: alerts, warnings, and bottleneck
 
@@ -448,27 +472,16 @@ attention-demanding warnings. The complete non-hang warning/alert subsystem and
 the complete bottleneck classifier were deleted, not disabled: no evaluator,
 threshold, retained episode, severity ranking, linger timer, queue,
 acknowledgement state, full-screen warning, pane flash, `ALERTS` option,
-`BOTTLENECK` option, or alarm-only polling remains, and there is no hidden
-toggle, no compatibility shim, and no replacement alarm classifier.
+`BOTTLENECK` option, or alarm-only polling remains.
 
 The hung-process `PROC_HANG` feature is the only remaining attention path. Its
 detection, target presentation, short-press and long-press handling,
 cancellation, safe-mode refusal, guarded termination, audit lines, and outcomes
 are unchanged, and no ordinary alert can intercept its input or cover its panel.
 
-These settings are retired. They are ordinary unknown keys now: a file that
-still sets one is rejected with the normal `unknown key` diagnostic, and the
-last valid configuration stays active. Remove the lines; nothing is ignored,
-and no recurring obsolete-key warning is emitted.
-
-```text
-bottleneck_cpu_percent   bottleneck_gpu_percent   bottleneck_memory_percent
-bottleneck_disk_mbps     bottleneck_sustain_ms    warning
-temperature_warning_enabled   memory_warning_enabled
-cpu_temp_warning         cpu_temp_critical        gpu_temp_warning
-gpu_temp_critical        memory_warning           vmem_warning
-critical_alert_linger_ms headset_warn_percent     headset_critical_percent
-```
+The retired alert and bottleneck keys listed above are accepted for older
+profiles. `ALERTS` and `BOTTLENECK` are skipped in old slot lists; a slot with
+only those options shows `CLOCK`. The settings file is not rewritten.
 
 `headset_enabled` and the battery polling controls stay, and keep reporting
 headset battery percentage, charging, online, and AC states: only the
@@ -477,22 +490,32 @@ stay as graph scales (see "Set graph ceilings"). No warning setting may force a
 faster render cadence any more, so `render_interval_ms` keeps only its own
 `25..5000` bound and your chosen interval is honored.
 
-The shipped template and a migrated copy of an installed file are provided with
-the release notes; the migration removes only the retired assignments and the
-retired `ALERTS`/`BOTTLENECK` button values, preserves every other line, order,
-quote, and include, and replaces a button list that became empty with `CLOCK`.
-Default slot 4 is now `THERMALS POWER_LIMIT`.
-
-`headset_estimate_hours` retired the same way, and its compatibility-only entry
-was removed with it. It was parsed, validated and ignored, so it kept old files
-valid; that is no longer true. A file that still sets it is rejected as an
-unknown key, a running instance keeps its last valid configuration, and
-`--validate-config` exits 2. Remove the line.
-
 `CPU_CACHE_TEMP` and `CPU_FREQ_TEMP` are retired button values: no data source
 ever published them, so both showed `N/A`. A slot line naming either one is now
 rejected with `unknown button option`, and the last valid configuration stays
 active. Replace the name with `CPU_TEMP`.
+
+## Migrate settings before upgrading
+
+1. Back up `lcdsirplus.txt` and all its included files, keeping their relative
+   paths. Installed settings are under `%LOCALAPPDATA%\LCDSirPlus\Config`.
+   Portable settings are beside the old executable.
+2. Work on a copy of that config tree. Replace `CPU_CACHE_TEMP` and
+   `CPU_FREQ_TEMP` with `CPU_TEMP`. You can remove the ignored alert and
+   bottleneck settings and slot options when convenient. If you remove the last
+   option from a list, put `CLOCK` in it. Keep other settings and include paths.
+3. Verify the new portable download and extract it into a separate folder.
+   Use its executable to validate the copied tree:
+
+   ```powershell
+   .\LCDSirPlus.exe --validate-config --config "C:\path\to\copied\lcdsirplus.txt"
+   ```
+
+   Correct every reported error before proceeding. Keep your backup.
+4. Exit the old dashboard. For an installed copy, put the validated settings
+   and includes in the existing Config folder before running setup. For a
+   portable copy, place the validated tree beside the new executable. Keep the
+   config filenames and relative include paths intact.
 
 ## Set logging
 
@@ -502,7 +525,8 @@ active. Replace the name with `CPU_TEMP`.
 | `log_max_bytes` | `2097152` | `65536..104857600`; restart required | Size of each log file. |
 | `log_backups` | `3` | `1..20`; restart required | Rotated log count. |
 
-The default log is `%LOCALAPPDATA%\LCDSirPlus\lcdsirplus.log`. An explicit
+The default log is `%LOCALAPPDATA%\LCDSirPlus\lcdsirplus.log`. A standalone
+virtual hardware test uses `lcdsirplus.virtual.log` there. An explicit
 `--diagnostic-dir PATH` chooses another directory for that run.
 
 ## Include another file

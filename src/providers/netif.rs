@@ -12,6 +12,13 @@ use windows::Win32::NetworkManagement::Ndis::IF_OPER_STATUS;
 const IF_TYPE_SOFTWARE_LOOPBACK: u32 = 24;
 const IF_OPER_STATUS_UP: i32 = 1;
 
+fn physical_and_up(interface_type: u32, status: IF_OPER_STATUS, flags: u8) -> bool {
+    // The first MIB_IF_ROW2 flag is HardwareInterface.
+    flags & 1 != 0
+        && interface_type != IF_TYPE_SOFTWARE_LOOPBACK
+        && status == IF_OPER_STATUS(IF_OPER_STATUS_UP)
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct NetThroughput {
     /// Receive bytes/second across all physical interfaces.
@@ -54,15 +61,14 @@ fn snapshot() -> Result<SystemCounters, String> {
         let rows = std::ptr::addr_of!((*table).Table) as *const MIB_IF_ROW2;
         let slice = std::slice::from_raw_parts(rows, (*table).NumEntries as usize);
         for row in slice {
-            // Skip loopback and non-operational interfaces.
-            if row.Type == IF_TYPE_SOFTWARE_LOOPBACK {
-                continue;
+            if physical_and_up(
+                row.Type,
+                row.OperStatus,
+                row.InterfaceAndOperStatusFlags._bitfield,
+            ) {
+                out.entries
+                    .push((row.InterfaceIndex as usize, row.InOctets, row.OutOctets));
             }
-            if row.OperStatus != IF_OPER_STATUS(IF_OPER_STATUS_UP) {
-                continue;
-            }
-            out.entries
-                .push((row.InterfaceIndex as usize, row.InOctets, row.OutOctets));
         }
         FreeMibTable(table.cast());
         Ok(out)
@@ -140,6 +146,15 @@ impl NetProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_active_physical_interfaces_contribute() {
+        let up = IF_OPER_STATUS(IF_OPER_STATUS_UP);
+        assert!(physical_and_up(6, up, 1)); // Ethernet
+        assert!(!physical_and_up(131, up, 0)); // Tunnel
+        assert!(!physical_and_up(IF_TYPE_SOFTWARE_LOOPBACK, up, 1));
+        assert!(!physical_and_up(6, IF_OPER_STATUS(2), 1)); // Down
+    }
 
     #[test]
     fn failure_clears_baseline_and_recovery_requires_a_new_interval() {

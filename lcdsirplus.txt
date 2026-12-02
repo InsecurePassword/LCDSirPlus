@@ -45,7 +45,9 @@ ccd_frequency_processors auto
 # Logitech G13 connection. Auto selects the SDK when validated LCore.exe is
 # present and otherwise tries direct access. Direct access requires exact
 # LCore.exe and logi_lamparray_service.AMD64.exe to both be absent and stops if
-# running processes cannot be checked. LCDSirPlus does not stop either program.
+# running processes cannot be checked. Direct access does not stop either
+# program. Separate one-shot connection recovery can restart an unresponsive,
+# verified LCore.exe; see the instruction manual.
 # Hardware discovery checks at most 256 HID interfaces through the first exact
 # G13 match, reports that candidate and earlier rejections without device paths,
 # performs no writes, and does not inspect competing processes. A discovery
@@ -132,9 +134,9 @@ stutter_threshold_ms    33.34
 # exact receiver list.
 
 headset_enabled         1
-headset_poll_ms         auto          # 15000
+headset_poll_ms         auto          # 300000 (5 minutes)
 headset_query_timeout_ms auto         # 1200
-headset_stale_ms        auto          # 45000
+headset_stale_ms        auto          # 1200000 (20 minutes)
 
 # XInput controller battery.
 controller_enabled      1

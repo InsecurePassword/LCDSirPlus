@@ -2,10 +2,27 @@
 
 ## Release status
 
-These notes describe the LCDSirPlus 0.3.0 release. Older b7 builds do not
-contain every delta below and are not final 0.3.0 builds.
+These draft notes describe the unreleased LCDSirPlus 0.3.0, pending qualification.
+Older b7 builds do not contain every delta below and are not final 0.3.0 builds.
 
 ## Deltas
+
+- SteelSeries headset battery readings now default to a five-minute poll
+  interval and become stale after 20 minutes without a successful reading.
+  If you set a shorter stale timeout, also set a poll interval no longer than
+  that timeout.
+
+- Any administrator can upgrade the shared all-users installation in place.
+  Setup preserves the startup task and ownership records when the original
+  account cannot be verified. Repairs stay in the registered install folder. Setup reports
+  a failed post-install repair or startup-task step as a failed install.
+- Invalid configuration saves no longer hide a valid repair to a new include.
+  A failed preview startup reports an error instead of leaving a hidden process.
+- Discord starts voice monitoring only when its slot is explicitly selected.
+  Credential removal reports a partial failure if records cannot be removed.
+- PresentMon stops publishing a capture while its cleanup is pending and
+  discards expired workload scores. LibreHardwareMonitor temperature values
+  are shown in Celsius even when its web view uses Fahrenheit.
 
 - Adds one-shot recovery for a lost, previously working physical G13
   connection while LCDSirPlus remains responsive: one LCDSirPlus relaunch,
@@ -14,7 +31,7 @@ contain every delta below and are not final 0.3.0 builds.
   records failures; initial connection failures and application crashes do
   not trigger recovery. Safe mode disables these restart actions.
 
-- Adds three fixed main layouts, four button slots, and 51 exact display values.
+- Adds three fixed main layouts, four button slots, and 50 exact display values.
   [modules.md](modules.md) is the sole option table.
 - Adds trusted Logitech Gaming Software access, direct Logitech G13 HID access,
   and a virtual preview that does not require a G13 or take focus from the active
@@ -47,7 +64,7 @@ contain every delta below and are not final 0.3.0 builds.
   completely: the evaluators, thresholds, retained episodes, severity ranking,
   linger and re-arm timers, queues, acknowledgement, pane flashing and
   inversion, full-screen warning takeover, the `ALERTS` and `BOTTLENECK`
-  options, their 17 settings, and the collector demand that existed only to
+  options, their active settings, and the collector demand that existed only to
   feed them are deleted, with no disabled implementation, hidden toggle,
   empty manager, always-CLEAR shim, or replacement alarm classifier. Nothing
   ordinary can request attention, flash, latch after recovery, or consume a
@@ -65,26 +82,19 @@ contain every delta below and are not final 0.3.0 builds.
   outcomes. It is the only remaining attention path. Its limits stay honest: a
   `TerminateProcess` request can return before the process exits, so a
   requested termination is never reported as a confirmed one.
-- Removes the automatic full-screen Discord speaker takeover. The Discord
-  provider, its dynamic component, authorization, credentials, and lazy
-  lifecycle are unchanged, and `PROVIDER_STATUS` keeps reporting the Discord
-  connection state; no speaker list is drawn on the panel, and no replacement
-  pane was added.
+- Removes the automatic full-screen Discord speaker takeover. Select `DISCORD`
+  in a button slot to show voice speakers and the channel. `PROVIDER_STATUS`
+  still reports Discord connection state.
 - Keeps network probing and the destructive hung-window action off by default.
 - Adds independent download/inbound and upload/outbound network graph ceilings,
   both defaulting to `1000` Mbps.
 
 ## Migration
 
-- Existing installed settings are preserved during update or repair, except the
-  retired alert/bottleneck settings. The current parser rejects each of the 17
-  retired keys and both retired button options as ordinary unknown input, with
-  the normal diagnostic, and the last valid configuration stays active. The
-  supplied migration removes only those lines and the retired `ALERTS` and
-  `BOTTLENECK` button values, preserves every other line, order, quoting, and
-  include, and replaces a button list that became empty with `CLOCK`. Default
-  slot 4 becomes `THERMALS POWER_LIMIT`. Reapplying the migration changes
-  nothing. Nothing is silently ignored and no obsolete-key warning repeats.
+- Update and repair preserve installed settings as written. Before upgrading an
+  older copy, follow [Migrate settings before upgrading](docs/CONFIGURATION.md#migrate-settings-before-upgrading).
+  Old alert and bottleneck settings no longer block startup: the retired
+  settings are ignored and the retired slot options are skipped.
 - Existing `network_graph_ceiling_mbps` lines remain active and set both new
   directional ceilings at their parse position. Later directional assignments
   replace one direction; a later legacy assignment replaces both.
@@ -129,9 +139,3 @@ and then remove its folder.
   supported; Bluetooth-only and wired models are not.
 - The destructive hung-window action can lose unsaved work. Its physical
   behavior has not completed release testing, and no end-user test is supported.
-- The packaged `docs/LCDSirPlus-Instruction-Manual.pdf` predates the
-  alert/warning and bottleneck removal and describes obsolete behavior,
-  including the retired options, the 17 retired settings, alert
-  acknowledgement, and the automatic speaker takeover. The Markdown manual is
-  authoritative; regenerating the PDF is the separate packaging lane, and no
-  distribution-ready claim applies to the current PDF.

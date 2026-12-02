@@ -146,8 +146,8 @@ impl ButtonTransitions {
     }
 }
 
-/// Run the full sequence. Blocks for `min(duration, steps*2s)`; the final
-/// dashboard stage holds for the remainder of `duration`.
+/// Run stages until the duration is used up; an individual native call may
+/// finish after the deadline. A short run reports the unfinished stage.
 pub fn run(
     transport: &Transport<'_>,
     test: &TestConfig,
@@ -163,6 +163,7 @@ fn run_with_clock(
     let mut results = Vec::new();
     let mut buttons = Vec::new();
     let start = clock.now();
+    let deadline = start + test.duration;
     let mut last_report = None;
     let mut button_transitions = ButtonTransitions::default();
 
@@ -183,19 +184,23 @@ fn run_with_clock(
 
     for (index, (name, draw)) in steps.iter().enumerate() {
         let step = index + 1;
+        let stage_end = clock.now() + test.step_duration;
         let (result, observed, error) = run_step(
             transport,
             step,
             name,
             draw,
             tick,
-            test.step_duration,
+            stage_end.min(deadline),
             test.submit_interval,
             test.backend_name,
             clock,
             &mut last_report,
             &mut button_transitions,
         );
+        let error = error.or_else(|| {
+            (stage_end > deadline).then(|| "test duration expired before stage finished".into())
+        });
         buttons.extend(observed);
         tick += 1;
         let failed = error.is_some();
@@ -215,19 +220,23 @@ fn run_with_clock(
     if transport_error.is_none() {
         let dashboard = test.dashboard.clone().unwrap_or_else(placeholder_dashboard);
         let hold_frame = dashboard.clone();
+        let stage_end = clock.now() + test.step_duration;
         let (result, observed, error) = run_step(
             transport,
             10,
             "normal-dashboard",
             move |_| dashboard.clone(),
             tick,
-            test.step_duration,
+            stage_end.min(deadline),
             test.submit_interval,
             test.backend_name,
             clock,
             &mut last_report,
             &mut button_transitions,
         );
+        let error = error.or_else(|| {
+            (stage_end > deadline).then(|| "test duration expired before stage finished".into())
+        });
         buttons.extend(observed);
         results.push(StepResult {
             step: 10,
@@ -240,11 +249,7 @@ fn run_with_clock(
             return (results, buttons);
         }
         // Hold the dashboard for the remaining duration.
-        let remaining = test
-            .duration
-            .saturating_sub(clock.now().duration_since(start));
-        let hold_until = clock.now() + remaining;
-        while clock.now() < hold_until {
+        while clock.now() < deadline {
             let tick_started = clock.now();
             let report = encode(transport, &hold_frame);
             if last_report.as_ref() != Some(&report) {
@@ -254,18 +259,23 @@ fn run_with_clock(
                 }
                 last_report = Some(report);
             }
+            let time_left = deadline.saturating_duration_since(clock.now());
+            if time_left.is_zero() {
+                break;
+            }
             if let Err(error) = poll_buttons(
                 transport,
                 &mut buttons,
                 &mut button_transitions,
-                test.submit_interval,
+                test.submit_interval.min(time_left),
             ) {
                 results.last_mut().unwrap().error = Some(error);
                 break;
             }
             clock.sleep(
                 test.submit_interval
-                    .saturating_sub(clock.now().duration_since(tick_started)),
+                    .saturating_sub(clock.now().duration_since(tick_started))
+                    .min(deadline.saturating_duration_since(clock.now())),
             );
         }
     }
@@ -281,7 +291,7 @@ fn run_step(
     _name: &'static str,
     mut draw: impl FnMut(u64) -> Frame,
     mut tick: u64,
-    step_duration: Duration,
+    deadline: Instant,
     submit_interval: Duration,
     backend_name: &str,
     clock: &dyn Clock,
@@ -291,7 +301,6 @@ fn run_step(
     let mut buttons = Vec::new();
     let mut submissions = 0usize;
     let mut error = None;
-    let deadline = clock.now() + step_duration;
     while clock.now() < deadline && error.is_none() {
         let tick_started = clock.now();
         let mut frame = if step == 7 {
@@ -309,14 +318,27 @@ fn run_step(
             *last_report = Some(report);
             submissions += 1;
         }
-        if let Err(e) = poll_buttons(transport, &mut buttons, button_transitions, submit_interval) {
+        let time_left = deadline.saturating_duration_since(clock.now());
+        if time_left.is_zero() {
+            break;
+        }
+        if let Err(e) = poll_buttons(
+            transport,
+            &mut buttons,
+            button_transitions,
+            submit_interval.min(time_left),
+        ) {
             error = Some(e);
             break;
         }
         tick += 1;
         // Input may complete immediately; pacing is always tied to the
         // monotonic tick start, so LCD updates never exceed 10 Hz by default.
-        clock.sleep(submit_interval.saturating_sub(clock.now().duration_since(tick_started)));
+        clock.sleep(
+            submit_interval
+                .saturating_sub(clock.now().duration_since(tick_started))
+                .min(deadline.saturating_duration_since(clock.now())),
+        );
     }
     (submissions, buttons, error)
 }
@@ -597,7 +619,7 @@ mod tests {
             "static",
             border_and_corners,
             0,
-            Duration::from_millis(500),
+            clock.now() + Duration::from_millis(500),
             Duration::from_millis(100),
             "HID",
             &clock,
@@ -644,6 +666,23 @@ mod tests {
     }
 
     #[test]
+    fn short_duration_stops_and_reports_the_unfinished_stage() {
+        let test = TestConfig {
+            duration: Duration::from_millis(1),
+            ..short_test()
+        };
+        let clock = FakeClock::new();
+        let (results, _) = run_with_clock(&Transport::Virtual, &test, &clock);
+        assert_eq!(clock.elapsed.get(), test.duration);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].submissions, 1);
+        assert_eq!(
+            results[0].error.as_deref(),
+            Some("test duration expired before stage finished")
+        );
+    }
+
+    #[test]
     fn held_button_is_canceled_on_normal_completion_without_duplicate_release() {
         let io = FakeIo::default();
         io.reads
@@ -687,22 +726,38 @@ mod tests {
 
     #[test]
     fn virtual_transport_runs_all_steps_without_error() {
-        let test = TestConfig {
-            duration: Duration::from_millis(50),
-            backend_name: "virtual",
-            dashboard: None,
-            step_duration: Duration::from_millis(5),
-            submit_interval: Duration::from_millis(1),
-        };
-        let (results, _buttons) = run(&Transport::Virtual, &test);
-        assert_eq!(results.len(), STEP_COUNT);
-        assert!(
-            results.iter().all(|r| r.error.is_none()),
-            "virtual transport never fails"
-        );
-        assert!(results.iter().all(|r| r.submissions >= 1));
-        assert_eq!(results[0].name, "all-pixels-off");
-        assert_eq!(results[9].name, "normal-dashboard");
+        for script in [
+            include_str!("../scripts/Test.ps1"),
+            include_str!("../scripts/Package-Test.ps1"),
+        ] {
+            let invocation = script
+                .lines()
+                .find(|line| {
+                    line.contains("--backend")
+                        && line.contains("virtual")
+                        && line.contains("--duration-secs")
+                })
+                .expect("virtual smoke invocation");
+            let seconds = invocation
+                .split_whitespace()
+                .map(|arg| arg.trim_matches(['\'', '"', ',']))
+                .skip_while(|arg| *arg != "--duration-secs")
+                .nth(1)
+                .expect("virtual smoke duration")
+                .parse()
+                .unwrap();
+            let test = TestConfig {
+                duration: Duration::from_secs(seconds),
+                backend_name: "virtual",
+                ..Default::default()
+            };
+            let (results, _) = run_with_clock(&Transport::Virtual, &test, &FakeClock::new());
+            assert_eq!(results.len(), STEP_COUNT);
+            assert!(results.iter().all(|r| r.error.is_none()), "{invocation}");
+            assert!(results.iter().all(|r| r.submissions >= 1));
+            assert_eq!(results[0].name, "all-pixels-off");
+            assert_eq!(results[9].name, "normal-dashboard");
+        }
     }
 
     #[test]

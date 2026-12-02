@@ -2,11 +2,16 @@
 //!
 //! Enumeration is strict: exactly one candidate matching VID/PID, usage
 //! page/usage, and the 8/992-byte report contract is accepted. All I/O is
-//! overlapped with bounded timeouts; stuck operations are canceled and
-//! drained before the handle closes.
+//! overlapped. A cancellation that outlasts the drain budget keeps its handle
+//! and buffers until Windows reports completion.
 
 #![cfg(windows)]
 
+use std::cell::RefCell;
+use std::os::windows::io::{AsRawHandle, BorrowedHandle};
+use std::ptr::NonNull;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use windows::core::PCWSTR;
@@ -20,8 +25,8 @@ use windows::Win32::Devices::HumanInterfaceDevice::{
     GUID_DEVINTERFACE_HID, HIDD_ATTRIBUTES, HIDP_CAPS, PHIDP_PREPARSED_DATA,
 };
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_IO_PENDING, ERROR_NO_MORE_FILES, ERROR_OPERATION_ABORTED, GENERIC_READ,
-    GENERIC_WRITE, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    CloseHandle, ERROR_IO_INCOMPLETE, ERROR_IO_PENDING, ERROR_NO_MORE_FILES,
+    ERROR_OPERATION_ABORTED, GENERIC_READ, GENERIC_WRITE, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_OVERLAPPED, FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE,
@@ -30,7 +35,7 @@ use windows::Win32::Storage::FileSystem::{
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
-use windows::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
+use windows::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject, INFINITE};
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
 use super::g13::{
@@ -40,6 +45,7 @@ use super::g13::{
 use super::{LossCause, LossError};
 
 const IO_TIMEOUT: Duration = Duration::from_secs(1);
+const CANCEL_DRAIN_MS: u32 = 50;
 const MAX_INTERFACES_VISITED: usize = 256;
 const COMPETING_OWNERS: [(&str, &str); 2] = [
     (
@@ -349,7 +355,10 @@ unsafe fn open_path(device_path: &str, share: FILE_SHARE_MODE) -> Result<HANDLE,
 }
 
 unsafe fn describe(handle: HANDLE, device_path: &str) -> Result<CandidateInfo, String> {
-    let mut attrs = HIDD_ATTRIBUTES::default();
+    let mut attrs = HIDD_ATTRIBUTES {
+        Size: std::mem::size_of::<HIDD_ATTRIBUTES>() as u32,
+        ..Default::default()
+    };
     if !HidD_GetAttributes(handle, &mut attrs).as_bool() {
         return Err("HidD_GetAttributes failed".into());
     }
@@ -389,18 +398,62 @@ fn validate_input_id(id: u8) -> Result<(), LossError> {
 
 /// An opened, validated G13 vendor collection.
 pub struct HidDevice {
+    io: RefCell<Option<HidIo>>,
+}
+
+struct HidIo {
     handle: HANDLE,
     read_event: HANDLE,
     write_event: HANDLE,
+    storage: NonNull<HidStorage>,
+    pending: bool,
+    _claim: HidClaim,
 }
 
-// HANDLE is a raw wrapper; the device thread owns it exclusively.
-unsafe impl Send for HidDevice {}
+struct HidStorage {
+    overlapped: OVERLAPPED,
+    buffer: [u8; G13_OUTPUT_REPORT_LENGTH],
+}
+
+// The owner moves the allocation without moving its kernel-visible storage.
+unsafe impl Send for HidIo {}
+
+static HID_ACTIVE: AtomicBool = AtomicBool::new(false);
+static HID_DRAIN: Mutex<Option<HidIo>> = Mutex::new(None);
+
+struct HidClaim;
+
+impl Drop for HidClaim {
+    fn drop(&mut self) {
+        HID_ACTIVE.store(false, Ordering::Release);
+    }
+}
+
+/// Refuse a replacement while Windows still owns a previous transfer's buffers.
+pub(super) fn check_hid_drain() -> Result<(), LossError> {
+    let mut draining = HID_DRAIN.lock().unwrap();
+    if let Some(io) = draining.as_mut() {
+        let _ = io.completion();
+        if io.pending {
+            return Err(LossError::new(
+                LossCause::OwnerConflict,
+                "previous HID operation has not finished canceling".into(),
+            ));
+        }
+        draining.take();
+    }
+    Ok(())
+}
 
 impl HidDevice {
     /// Open the first matching G13 collection. Returns discovery evidence
     /// alongside the device so callers can log exact selection reasons.
     pub fn open() -> Result<(HidDevice, Discovery), LossError> {
+        check_hid_drain()?;
+        HID_ACTIVE
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| LossError::new(LossCause::OwnerConflict, "HID owner is active".into()))?;
+        let claim = HidClaim;
         owner_gate(observed_owners())?;
         let discovery = discover();
         let Some(candidate) = discovery.candidates.first() else {
@@ -446,9 +499,17 @@ impl HidDevice {
         .map_err(|reason| LossError::new(LossCause::ProbeFail, reason))?;
         Ok((
             HidDevice {
-                handle,
-                read_event,
-                write_event,
+                io: RefCell::new(Some(HidIo {
+                    handle,
+                    read_event,
+                    write_event,
+                    storage: NonNull::from(Box::leak(Box::new(HidStorage {
+                        overlapped: OVERLAPPED::default(),
+                        buffer: [0; G13_OUTPUT_REPORT_LENGTH],
+                    }))),
+                    pending: false,
+                    _claim: claim,
+                })),
             },
             discovery,
         ))
@@ -456,34 +517,127 @@ impl HidDevice {
 
     /// Write one 992-byte output report with a bounded timeout.
     pub fn write_report(&self, report: &[u8; G13_OUTPUT_REPORT_LENGTH]) -> Result<(), LossError> {
-        owner_guarded(observed_owners(), || self.write_report_unchecked(report))
+        owner_guarded(observed_owners(), || {
+            self.io
+                .borrow_mut()
+                .as_mut()
+                .ok_or_else(closed)?
+                .write(report)
+        })
     }
 
-    fn write_report_unchecked(
+    pub fn read_input_timeout(
         &self,
-        report: &[u8; G13_OUTPUT_REPORT_LENGTH],
-    ) -> Result<(), LossError> {
-        unsafe { ResetEvent(self.write_event) }.map_err(|e| {
-            LossError::new(LossCause::ProbeFail, format!("HID reset write event: {e}"))
-        })?;
-        let mut overlapped = self.new_overlapped(self.write_event);
+        buffer: &mut [u8; G13_INPUT_REPORT_LENGTH],
+        timeout: Duration,
+    ) -> Result<bool, LossError> {
+        self.io
+            .borrow_mut()
+            .as_mut()
+            .ok_or_else(closed)?
+            .read(buffer, timeout)
+    }
+
+    pub fn close(&mut self) -> Result<(), LossError> {
+        let blank_result = self.write_report(&super::g13::blank_report());
+        self.close_without_blank();
+        blank_result
+            .map_err(|e| LossError::new(e.cause, format!("HID blank on close: {}", e.detail)))
+    }
+
+    pub fn close_without_blank(&mut self) {
+        if let Some(io) = self.io.get_mut().take() {
+            if io.pending {
+                io.quarantine();
+            }
+        }
+    }
+}
+
+impl Drop for HidDevice {
+    fn drop(&mut self) {
+        self.close_without_blank();
+    }
+}
+
+fn closed() -> LossError {
+    LossError::new(LossCause::ProbeFail, "HID device is closed".into())
+}
+
+impl HidIo {
+    fn quarantine(self) {
+        let event = unsafe { (&raw const (*self.overlapped()).hEvent).read() };
+        let wait_event = unsafe { BorrowedHandle::borrow_raw(event.0) }.try_clone_to_owned();
+        // Keep ownership even if a reaper cannot start. The next open can reap it.
+        *HID_DRAIN.lock().unwrap() = Some(self);
+        let reaper = wait_event.and_then(|event| {
+            std::thread::Builder::new()
+                .name("g13-hid-reaper".into())
+                .spawn(move || {
+                    let wait_handle = HANDLE(event.as_raw_handle().cast());
+                    if unsafe { WaitForSingleObject(wait_handle, INFINITE) } == WAIT_OBJECT_0 {
+                        let _ = check_hid_drain();
+                    } else {
+                        crate::log_warn!("HID reaper could not wait for cancellation");
+                    }
+                })
+        });
+        if let Err(error) = reaper {
+            crate::log_warn!("HID reaper could not start: {error}");
+        }
+    }
+
+    // No borrow of the Rust owner may reborrow storage while Windows uses it.
+    fn overlapped(&self) -> *mut OVERLAPPED {
+        unsafe { &raw mut (*self.storage.as_ptr()).overlapped }
+    }
+
+    fn buffer(&self) -> *mut [u8; G13_OUTPUT_REPORT_LENGTH] {
+        unsafe { &raw mut (*self.storage.as_ptr()).buffer }
+    }
+
+    fn begin(&mut self, event: HANDLE) -> Result<(), LossError> {
+        if self.pending {
+            return Err(LossError::new(
+                LossCause::CallTimeout,
+                "previous HID operation has not finished canceling".into(),
+            ));
+        }
+        unsafe { ResetEvent(event) }
+            .map_err(|e| LossError::new(LossCause::ProbeFail, format!("HID reset event: {e}")))?;
+        unsafe {
+            self.overlapped().write(OVERLAPPED {
+                hEvent: event,
+                ..Default::default()
+            });
+        }
+        Ok(())
+    }
+
+    fn write(&mut self, report: &[u8; G13_OUTPUT_REPORT_LENGTH]) -> Result<(), LossError> {
+        self.begin(self.write_event)?;
         let result = unsafe {
+            self.buffer().write(*report);
             windows::Win32::Storage::FileSystem::WriteFile(
                 self.handle,
-                Some(report.as_slice()),
+                Some(&*self.buffer()),
                 None,
-                Some(&mut overlapped),
+                Some(self.overlapped()),
             )
         };
         match result {
             Ok(()) => validate_transfer(
                 "HID write",
-                self.overlapped_result(&overlapped, "HID write")?,
+                self.overlapped_result("HID write")?,
                 G13_OUTPUT_REPORT_LENGTH,
             ),
             Err(e) if e.code() == ERROR_IO_PENDING.to_hresult() => {
-                let transferred =
-                    self.wait_pending(self.write_event, &overlapped, IO_TIMEOUT, "HID write")?;
+                self.pending = true;
+                let transferred = self
+                    .wait_pending(self.write_event, IO_TIMEOUT, "HID write")?
+                    .ok_or_else(|| {
+                        LossError::new(LossCause::CallTimeout, "HID write timed out".into())
+                    })?;
                 validate_transfer("HID write", transferred, G13_OUTPUT_REPORT_LENGTH)
             }
             Err(e) => Err(LossError::new(
@@ -494,96 +648,72 @@ impl HidDevice {
     }
 
     /// Read one 8-byte input report. `Ok(false)` means timeout with no data.
-    pub fn read_input_timeout(
-        &self,
+    fn read(
+        &mut self,
         buffer: &mut [u8; G13_INPUT_REPORT_LENGTH],
         timeout: Duration,
     ) -> Result<bool, LossError> {
-        unsafe { ResetEvent(self.read_event) }.map_err(|e| {
-            LossError::new(LossCause::ProbeFail, format!("HID reset read event: {e}"))
-        })?;
-        let mut overlapped = self.new_overlapped(self.read_event);
+        self.begin(self.read_event)?;
         let result = unsafe {
             windows::Win32::Storage::FileSystem::ReadFile(
                 self.handle,
-                Some(buffer.as_mut_slice()),
+                Some(&mut (&mut *self.buffer())[..G13_INPUT_REPORT_LENGTH]),
                 None,
-                Some(&mut overlapped),
+                Some(self.overlapped()),
             )
         };
-        match result {
-            Ok(()) => {
-                let transferred = self.overlapped_result(&overlapped, "HID read")?;
-                validate_transfer("HID read", transferred, G13_INPUT_REPORT_LENGTH)?;
-                validate_input_id(buffer[0])?;
-                Ok(true)
-            }
+        let transferred = match result {
+            Ok(()) => Some(self.overlapped_result("HID read")?),
             Err(e) if e.code() == ERROR_IO_PENDING.to_hresult() => {
-                match unsafe { WaitForSingleObject(self.read_event, timeout.as_millis() as u32) } {
-                    WAIT_OBJECT_0 => {
-                        let transferred = self.overlapped_result(&overlapped, "HID read")?;
-                        validate_transfer("HID read", transferred, G13_INPUT_REPORT_LENGTH)?;
-                        validate_input_id(buffer[0])?;
-                        Ok(true)
-                    }
-                    WAIT_TIMEOUT => {
-                        self.cancel_and_drain(&overlapped, "HID read")?;
-                        Ok(false)
-                    }
-                    result => {
-                        self.cancel_and_drain(&overlapped, "HID read")?;
-                        Err(LossError::new(
-                            LossCause::ProbeFail,
-                            format!("HID read wait failed: {result:?}"),
-                        ))
-                    }
-                }
+                self.pending = true;
+                self.wait_pending(self.read_event, timeout, "HID read")?
             }
-            Err(e) => Err(LossError::new(
-                LossCause::ProbeFail,
-                format!("HID read: {e} (code {:#010x})", e.code().0 as u32),
-            )),
-        }
-    }
-
-    #[allow(clippy::field_reassign_with_default)]
-    fn new_overlapped(&self, event: HANDLE) -> OVERLAPPED {
-        let mut overlapped = OVERLAPPED::default();
-        overlapped.hEvent = event;
-        overlapped
-    }
-
-    fn overlapped_result(&self, overlapped: &OVERLAPPED, label: &str) -> Result<u32, LossError> {
-        let mut transferred = 0u32;
-        unsafe { GetOverlappedResult(self.handle, overlapped, &mut transferred, false) }.map_err(
-            |e| {
-                LossError::new(
+            Err(e) => {
+                return Err(LossError::new(
                     LossCause::ProbeFail,
-                    format!("{label} completion: {e} (code {:#010x})", e.code().0 as u32),
-                )
-            },
-        )?;
-        Ok(transferred)
+                    format!("HID read: {e} (code {:#010x})", e.code().0 as u32),
+                ));
+            }
+        };
+        let Some(transferred) = transferred else {
+            return Ok(false);
+        };
+        validate_transfer("HID read", transferred, G13_INPUT_REPORT_LENGTH)?;
+        buffer.copy_from_slice(unsafe { &(&*self.buffer())[..G13_INPUT_REPORT_LENGTH] });
+        validate_input_id(buffer[0])?;
+        Ok(true)
+    }
+
+    fn completion(&mut self) -> windows::core::Result<u32> {
+        let mut transferred = 0u32;
+        let result =
+            unsafe { GetOverlappedResult(self.handle, self.overlapped(), &mut transferred, false) };
+        self.pending = result
+            .as_ref()
+            .is_err_and(|error| error.code() == ERROR_IO_INCOMPLETE.to_hresult());
+        result.map(|()| transferred)
+    }
+
+    fn overlapped_result(&mut self, label: &str) -> Result<u32, LossError> {
+        self.completion().map_err(|e| {
+            LossError::new(
+                LossCause::ProbeFail,
+                format!("{label} completion: {e} (code {:#010x})", e.code().0 as u32),
+            )
+        })
     }
 
     fn wait_pending(
-        &self,
+        &mut self,
         event: HANDLE,
-        overlapped: &OVERLAPPED,
         timeout: Duration,
         label: &str,
-    ) -> Result<u32, LossError> {
+    ) -> Result<Option<u32>, LossError> {
         match unsafe { WaitForSingleObject(event, timeout.as_millis() as u32) } {
-            WAIT_OBJECT_0 => self.overlapped_result(overlapped, label),
-            WAIT_TIMEOUT => {
-                self.cancel_and_drain(overlapped, label)?;
-                Err(LossError::new(
-                    LossCause::CallTimeout,
-                    format!("{label} timed out"),
-                ))
-            }
+            WAIT_OBJECT_0 => self.overlapped_result(label).map(Some),
+            WAIT_TIMEOUT => self.cancel_and_drain(event, label),
             result => {
-                self.cancel_and_drain(overlapped, label)?;
+                self.cancel_and_drain(event, label)?;
                 Err(LossError::new(
                     LossCause::ProbeFail,
                     format!("{label} wait failed: {result:?}"),
@@ -592,40 +722,34 @@ impl HidDevice {
         }
     }
 
-    fn cancel_and_drain(&self, overlapped: &OVERLAPPED, label: &str) -> Result<(), LossError> {
+    fn cancel_and_drain(&mut self, event: HANDLE, label: &str) -> Result<Option<u32>, LossError> {
         unsafe {
-            let _ = CancelIoEx(self.handle, Some(overlapped));
-            let mut transferred = 0u32;
-            match GetOverlappedResult(self.handle, overlapped, &mut transferred, true) {
-                Ok(()) => Ok(()),
-                Err(error) if error.code() == ERROR_OPERATION_ABORTED.to_hresult() => Ok(()),
-                Err(error) => Err(LossError::new(
-                    LossCause::ProbeFail,
-                    format!("{label} cancellation completion: {error}"),
-                )),
-            }
+            let _ = CancelIoEx(self.handle, Some(self.overlapped()));
+            let _ = WaitForSingleObject(event, CANCEL_DRAIN_MS);
+        }
+        match self.completion() {
+            Ok(transferred) => Ok(Some(transferred)),
+            Err(error) if error.code() == ERROR_OPERATION_ABORTED.to_hresult() => Ok(None),
+            Err(_) if self.pending => Err(LossError::new(
+                LossCause::CallTimeout,
+                format!("{label} cancellation did not finish"),
+            )),
+            Err(error) => Err(LossError::new(
+                LossCause::ProbeFail,
+                format!("{label} cancellation completion: {error}"),
+            )),
         }
     }
+}
 
-    /// Blank the panel, cancel any pending I/O, and close handles.
-    pub fn close(&mut self) -> Result<(), LossError> {
-        let blank_result = self.write_report(&super::g13::blank_report());
-        self.close_handles();
-        blank_result
-            .map_err(|e| LossError::new(e.cause, format!("HID blank on close: {}", e.detail)))
-    }
-
-    /// Close immediately without a final write when LCore.exe is found running.
-    pub fn close_without_blank(&mut self) {
-        self.close_handles();
-    }
-
-    fn close_handles(&mut self) {
+impl Drop for HidIo {
+    fn drop(&mut self) {
+        debug_assert!(!self.pending);
         unsafe {
-            let _ = CancelIoEx(self.handle, None);
             let _ = CloseHandle(self.handle);
             let _ = CloseHandle(self.read_event);
             let _ = CloseHandle(self.write_event);
+            drop(Box::from_raw(self.storage.as_ptr()));
         }
     }
 }

@@ -14,6 +14,7 @@ Renders the repository instruction manual PDF.
 param()
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'Package.Common.ps1')
 $repo = Split-Path $PSScriptRoot -Parent
 $source = Join-Path $repo 'docs\INSTRUCTION-MANUAL.md'
 $output = Join-Path $repo 'docs\LCDSirPlus-Instruction-Manual.pdf'
@@ -60,7 +61,9 @@ try {
     if (-not (Test-Path -LiteralPath $source -PathType Leaf)) {
         throw "manual source not found: $source"
     }
-    $markdown = ConvertFrom-Markdown -Path $source
+    $markdownText = [IO.File]::ReadAllText($source)
+    $title = Get-ManualPdfTitle $markdownText
+    $markdown = ConvertFrom-Markdown -InputObject $markdownText
     $css = @'
 <style>
 @page { size: A4; margin: 16mm 14mm 18mm; }
@@ -88,7 +91,7 @@ blockquote { border-left: 3px solid #85929e; margin-left: 0; padding-left: 10px;
         '$1',
         [Text.RegularExpressions.RegexOptions]::IgnoreCase -bor [Text.RegularExpressions.RegexOptions]::Singleline
     )
-    $html = '<!doctype html><html><head><meta charset="utf-8"><title>LCDSirPlus Instruction Manual</title>' + $css + '</head><body>' + $body + '</body></html>'
+    $html = '<!doctype html><html><head><meta charset="utf-8"><title>' + $title + '</title>' + $css + '</head><body>' + $body + '</body></html>'
     [IO.File]::WriteAllText($tempHtml, $html, [Text.UTF8Encoding]::new($false))
 
     $browsers = @(
@@ -109,9 +112,12 @@ blockquote { border-left: 3px solid #85929e; margin-left: 0; padding-left: 10px;
         try {
             $startInfo = [Diagnostics.ProcessStartInfo]::new($browser)
             $startInfo.UseShellExecute = $false
+            $startInfo.CreateNoWindow = $true
             foreach ($argument in @(
                 '--headless',
                 '--disable-gpu',
+                '--disable-background-networking',
+                '--no-first-run',
                 '--no-pdf-header-footer',
                 "--user-data-dir=$tempProfile",
                 "--print-to-pdf=$tempPdf",
@@ -130,6 +136,7 @@ blockquote { border-left: 3px solid #85929e; margin-left: 0; padding-left: 10px;
             }
             Normalize-PdfMetadata $tempPdf
             Assert-ValidPdf $tempPdf
+            Assert-ManualPdfSource $source $tempPdf
 
             if (Test-Path -LiteralPath $output -PathType Leaf) {
                 $backup = Join-Path $outputDirectory ('.LCDSirPlus-Manual-' + $id + '.bak.pdf')

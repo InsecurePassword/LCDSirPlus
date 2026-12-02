@@ -19,6 +19,8 @@ pub const MAX_CONFIG_TOKEN_BYTES: usize = 16 * 1024;
 pub const MAX_CONFIG_STRING_BYTES: usize = 4 * 1024;
 pub const MAX_CONFIG_LIST_ITEMS: usize = 256;
 const MAX_CCD_PROCESSOR_INDEX: u32 = 63;
+pub(crate) const DEFAULT_HEADSET_POLL: Duration = Duration::from_secs(300);
+pub(crate) const DEFAULT_HEADSET_STALE_AFTER: Duration = Duration::from_secs(1200);
 
 /// WO-OPT01 (C1): the content signature of one configuration file.
 ///
@@ -37,6 +39,15 @@ pub struct FileSignature {
 }
 
 impl FileSignature {
+    pub(crate) fn over_limit(path: &std::path::Path, limit: usize) -> Option<Self> {
+        let metadata = std::fs::metadata(path).ok()?;
+        Some(Self {
+            modified: metadata.modified().ok(),
+            len: metadata.len().max(limit as u64 + 1),
+            digest: format!("oversized:{limit}"),
+        })
+    }
+
     /// The signature of `bytes` as they were read from `path`. `None` when the
     /// metadata cannot be read, which the watcher treats as "unseen": such a
     /// path is never marked applied.
@@ -320,9 +331,9 @@ impl Default for Config {
             .collect(),
             stutter_threshold_ms: 33.34,
             headset_enabled: true,
-            headset_poll: Duration::from_secs(15),
+            headset_poll: DEFAULT_HEADSET_POLL,
             headset_query_timeout: Duration::from_millis(1200),
-            headset_stale_after: Duration::from_secs(45),
+            headset_stale_after: DEFAULT_HEADSET_STALE_AFTER,
             controller_enabled: true,
             controller_index: -1,
             controller_poll: Duration::from_secs(10),
@@ -659,6 +670,12 @@ pub fn validate(c: &Config) -> Result<(), String> {
     }
     if !c.discord_client_id.is_empty() && !c.discord_client_id.chars().all(|r| r.is_ascii_digit()) {
         return Err("discord_client_id must contain digits only".into());
+    }
+    if c.discord_client_id.len() > crate::providers::discord::LCSD_CLIENT_ID_CAPACITY {
+        return Err(format!(
+            "discord_client_id must have at most {} digits",
+            crate::providers::discord::LCSD_CLIENT_ID_CAPACITY
+        ));
     }
     check_range_i32("hang_button", c.hang_button, 1, 4)?;
     check_range_u64("hang_hold_ms", c.hang_hold.as_millis() as u64, 1000, 10000)?;
@@ -1162,6 +1179,17 @@ mod tests {
             };
             assert!(validate(&c).is_err());
         }
+    }
+
+    #[test]
+    fn audit_regression_discord_client_id_fits_the_abi() {
+        let mut config = Config {
+            discord_client_id: "7".repeat(64),
+            ..Config::default()
+        };
+        assert!(validate(&config).is_ok());
+        config.discord_client_id.push('8');
+        assert!(validate(&config).is_err());
     }
 
     #[test]

@@ -28,6 +28,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2.0
+. (Join-Path $PSScriptRoot 'Package.Common.ps1')
 
 function Assert-LocalDirectory {
     param([string]$Path, [string]$Label)
@@ -73,18 +74,6 @@ function Get-SourceFiles {
         [StringComparer]::Ordinal.Compare($left.Relative, $right.Relative)
     })
     $array
-}
-
-function Get-SourceManifest {
-    param([object[]]$Files)
-    $lines = foreach ($file in $Files) {
-        $item = Get-Item -LiteralPath $file.FullName -Force
-        $hash = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-        "$hash`t$($item.Length)`t$($file.Relative)"
-    }
-    $text = ($lines -join "`n") + "`n"
-    $aggregate = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($text))).ToLowerInvariant()
-    [pscustomobject]@{ Lines = @($lines); Count = @($lines).Count; Sha256 = $aggregate }
 }
 
 function Assert-ManifestsEqual {

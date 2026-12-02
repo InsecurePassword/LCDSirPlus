@@ -412,7 +412,7 @@ where
     let Some(remaining) = deadline.remaining() else {
         return Outcome::Loss;
     };
-    let outcome = icmp(ipv4, remaining);
+    let outcome = icmp(ipv4, remaining / 2);
     if matches!(outcome, Outcome::Success(_)) {
         return outcome;
     }
@@ -551,6 +551,27 @@ mod tests {
         assert_eq!(route("auto", ipv6), Route::Tcp);
         assert_eq!(route("tcp", ipv6), Route::Tcp);
         assert_eq!(route("icmp", ipv6), Route::Invalid);
+    }
+
+    #[test]
+    fn auto_reserves_time_for_tcp_when_ping_is_silent() {
+        let total = Duration::from_secs(10);
+        let deadline = Deadline::new(total);
+        let result = auto_probe(
+            Ipv4Addr::LOCALHOST,
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 443)),
+            deadline,
+            &mut || true,
+            |_, ping_budget| {
+                assert!(ping_budget <= total / 2);
+                Outcome::Loss
+            },
+            |_, tcp_deadline, _| {
+                assert_eq!(tcp_deadline.0, deadline.0);
+                Outcome::Success(1.0)
+            },
+        );
+        assert!(matches!(result, Outcome::Success(1.0)));
     }
 
     #[test]

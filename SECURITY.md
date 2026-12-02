@@ -2,8 +2,8 @@
 
 ## Supported versions
 
-LCDSirPlus 0.3.0 is the currently supported release. Older b7 builds are not
-supported 0.3.0 builds.
+LCDSirPlus 0.3.0 is unreleased and pending qualification. Older b7 builds are
+not supported 0.3.0 builds. Security reports for the development version are welcome.
 
 ## Report a vulnerability
 

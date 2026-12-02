@@ -33,7 +33,7 @@ src/slots.rs                   four slot lists and temporary display choice
 
 | Owner | Responsibility |
 |---|---|
-| Main thread | Active configuration, slot state, rendering, actions. |
+| Main thread | Active configuration, slot state, rendering, action scheduling. |
 | G13 thread | Connection selection, HID handles, latest frame, button edges. |
 | SDK owner thread | Trusted Logitech DLL lifetime and all SDK calls. |
 | UI thread | Preview window, tray icon, mouse events. |
@@ -41,9 +41,16 @@ src/slots.rs                   four slot lists and temporary display choice
 | PresentMon worker | One owned child, catalog read, selection, frame statistics. |
 | Discord worker | Verified Discord Desktop connection, authorization, voice state. |
 | Hung-window worker | Query-only window checks and confirmed target list. |
+| Hung-window action | One on-demand worker; final checks and action result. |
 
 Only the G13 thread touches the device. It keeps only the newest pending frame.
-Button edges are debounced before the main thread receives them.
+Button edges are debounced before the main thread receives them. Healthy HID
+timeouts can settle a reported edge. A reported release blocks a destructive
+hold while it debounces, and device loss or worker replacement clears physical
+presses.
+A failed device-worker restart after a settings change is retried on the
+configured reconnect schedule. Settings reload and shutdown can cancel a
+hung-window action before its final process call.
 
 Normal runtime and nonvirtual hardware tests use the per-session
 `Local\LCDSirPlus.Runtime` mutex. Read-only commands and virtual hardware tests
@@ -63,35 +70,42 @@ The SDK DLL is loaded from the signed canonical LCore installation after path,
 file identity, AMD64 image, export, version, company, product, signer, and
 certificate checks. The loaded module must still match the checked file.
 
-A non-returning native call quarantines the SDK owner and opens the backend
-circuit, and opens are refused while the episode is unresolved (a trust-pipeline
-failure that blocks the DLL stays permanently refused). Since 2026-11-18
-(WO-U45A-REC-RECOVERY) every circuit-open refusal pass on the reconnect ladder
-is also a recovery tick: the ladder observes device presence via the existing
-LCore identity discovery and LCore aliveness via the existing bounded read-only
-probe, and after three consecutive present-and-responsive ticks it authorizes
-exactly one fresh open through the same trusted open path, with one attempt per
-authorization and an attempt gap that grows exponentially, bounded, on the
-ladder's own clock. The quarantined owner thread stays detached (its call is
-unreturnable), at most one may be in flight per episode, and if it ever returns
-it self-retires. The first successful send or poll through the fresh owner
-closes the circuit, emits one recovery audit line, and the worker's existing
-Connected and completed-work health publications carry the recovery to the
-app, which clears the loss labels on real health only. LCore is never
-terminated on this path, and the ladder's row shape and cadence are unchanged.
-Authorization is refused while more than one open is in flight or once the
-detached-owner bound is reached (`src/backends/sdk.rs:315-319`). The detached-owner
-census is the process's resource ledger, not episode state: an episode reset keeps
-it, and an entry leaves only when that owner actually retires
-(`src/backends/sdk.rs:263-282`, `retire` at `src/backends/sdk.rs:233`), so the bound
-accumulates across episodes for the life of the process.
+While connected, SDK mode checks a fresh `LCore.exe` census on each worker
+iteration. On supported Windows versions it uses
+[`SystemBasicProcessInformation`](https://learn.microsoft.com/en-us/windows/win32/api/winternl/nf-winternl-ntquerysysteminformation#systembasicprocessinformation)
+and matches the process ID and sequence number recorded at open. Older Windows
+versions use Toolhelp and match the process ID. A missing or replaced owner
+requires discovery again; ambiguity or probe failure closes the session.
+
+The SDK refreshes every submitted frame. Between submissions it refreshes
+at the first poll at or after 250 ms since the last display update. Button
+and connection queries continue on every SDK poll.
+
+SDK dispatch and reply share a three-second deadline. A timeout quarantines
+the owner and opens the backend circuit. The worker releases that session
+without waiting for another call to blank the display.
+The backend worker keeps checking on the configured reconnect schedule
+(5 seconds initially, increasing to 60 seconds by default). Each pass can
+attempt one fresh SDK session through the same trusted open path. This works
+when LCore is running in the tray with no visible window. A successful device
+round-trip through the current owner closes the circuit; the display and button
+handling can then resume. This path does not terminate LCore.
+
+The worker keeps checking even when the eight-detached-owner limit has been
+reached, and can open another session as soon as a retained owner returns and
+frees a slot. The count tracks still-running native calls across reconnects.
+A rejected DLL still cannot be loaded.
 
 Direct HID requires both exact `LCore.exe` and
 `logi_lamparray_service.AMD64.exe` to be absent and fails closed if process
 enumeration fails. Both names are checked before open, after open, and before
 each write. `LCore.exe` is additionally checked while direct HID is idle;
-LampArray is not polled while idle. LCDSirPlus never terminates competing
-Logitech software.
+LampArray is not polled while idle. Direct HID never terminates competing
+Logitech software. The separate one-shot connection recovery may restart a
+verified unresponsive `LCore.exe`, as documented in the instruction manual.
+HID cancellation has a short drain budget. An operation still pending after
+that budget retains its handle and buffers; a new physical connection waits
+until Windows reports completion.
 
 `--hardware-discover` scans at most 256 HID interfaces until the first exact G13
 match. It reports that candidate plus preceding rejection reasons, omits device
@@ -157,6 +171,14 @@ LibreHardwareMonitor is user-managed and restricted to loopback HTTP. Exact
 SensorIds come from its live `data.json`, not diagnostics. Total power is never
 created by adding components; CPU plus GPU power is a separate subtotal.
 
+Discord account changes and pipe timeouts end the current connection. Credential
+refresh and local clear use the same per-store exclusive file lock; a clear
+reports a busy store while authorization or refresh owns it. Voice events can
+track up to 1,024 members. A new member at that limit triggers a refresh from
+Discord, and an oversized snapshot is refused. The DLL ranks visible speakers
+before filling its eight-entry array and sends the total for the `+N` label.
+App and DLL compile the same JSON parser source.
+
 Network throughput uses Windows counters and sends no traffic. The optional
 quality worker accepts one IP literal, one overall timeout, and no new I/O after
 disable or safe mode. Policy changes discard prior probe history.
@@ -220,7 +242,12 @@ only the approved adjacent executable. Arguments are passed without a shell.
 Default `presenting` starts one child across presenter changes. Rows are grouped
 by process identity. Invalid, excluded, LCDSirPlus, ended, or changed identities
 are rejected. Only the selected identity owns full statistics. A switch resets
-the session without restarting the child.
+the published session and both frame graphs without restarting the child.
+Foreground preference requires a fresh image and creation-time check. Ranking
+reuses its path buffers and does not construct an owned process identity.
+Foreground and named-process captures hold the selected process handle and
+discard CSV batches if that process has exited. Name lookup skips unusable
+matches and tries the next matching Windows process.
 
 Automatic mode can read the fixed current-user NVIDIA App
 `ApplicationStorage.json`. Input size, record count, path count, file identity,
@@ -243,16 +270,16 @@ workload ranking is available only when the catalog is unavailable.
 catalog is valid. It does not bypass identity checks, exclusions, limits,
 switching rules, expiry, or cleanup.
 
-Frame readings become stale after five seconds and expire after ten. Shutdown
-stops and joins only the LCDSirPlus-owned child and trace session.
+Frame readings become stale five seconds after the last frame observed by the
+worker and expire after ten. The coordinator uses that same monotonic timestamp
+and policy, including when the worker stops publishing. Brief, bounded rejection
+records prevent a rejected stream from consuming the process-query budget.
+Shutdown stops and joins only the LCDSirPlus-owned child and trace session.
 
 The pre-spawn confirmation verifies the executable on a dedicated verifier thread
 and the worker waits a bounded time for it
 (`src/providers/presentmon.rs:1276`, `:2839`), so a hung signature check cannot
-block the panel loop. The coordinator's freshness pass covers the PresentMon game
-metrics on the worker's own success stamp: past one bound FPS, 1%-low, 0.1%-low and
-frame time read stale, and past twice that bound they read unavailable
-(`src/telemetry.rs:1315-1341`). Provider demand for PresentMon follows the selected
+block the panel loop. Provider demand for PresentMon follows the selected
 consumers; on the shipped stock defaults the published demand word is unchanged, and
 the widening appears only in configurations whose single PresentMon link is served by
 fall-through. Automatic target selection is hardware-untested on this lane: no G13,
@@ -269,8 +296,13 @@ not logged.
 Authorization uses local Discord Desktop plus outgoing HTTPS. It opens no
 browser or callback listener. The generic OAuth flow requires a client secret.
 Credentials are keyed by immutable Discord user ID and protected for the current
-Windows account. Safe mode starts no Discord discovery, IPC, credential, or
-HTTPS work.
+Windows account. Clear removes final and interrupted-save staging records. Safe
+mode starts no Discord discovery, IPC, credential, or HTTPS work. Disabling the
+pane requests worker teardown without waiting on a native HTTP call in the
+dashboard loop; a replacement worker waits for the old one to finish. If the
+component refuses session teardown, the host retains the module and its callback
+context and reports it offline until the next app launch. A same-channel roster
+refresh preserves speaking and linger state for members still in the channel.
 
 A component load raises the hard-error mode for the calling thread only: the guard
 calls `SetThreadErrorMode(SEM_FAILCRITICALERRORS, ...)` and restores the mode that
@@ -290,7 +322,9 @@ configured exclusions, and sends timed `WM_NULL` queries. It publishes a target
 only after the configured repeated timeouts and minimum duration. The detector
 cannot terminate a process.
 
-Button-down binds the exact displayed identity. Hold state cancels on release,
+Button-down binds only to the target last submitted successfully to the current
+physical transport. Device loss revokes pending action permission before native
+close, even without a button release to send. Hold state cancels on release,
 recovery, identity or selection change, device loss, source failure, settings
 change, disable, or safe mode. A bind also requires a fresh publication: the
 bound target's publish age must not exceed the probe interval in force at bind
@@ -316,13 +350,17 @@ listings, and device paths are excluded.
 ## Packaging boundary
 
 `scripts/Build.ps1` requires a clean exact Git HEAD and stages from
-`git archive HEAD`, not the worktree. It runs tests before producing portable
+`git archive` of the captured commit, not the worktree. It runs tests before producing portable
 and source ZIPs plus the Inno Setup EXE. ZIP members use explicit allowlists and
-sorted checksum/size manifests. The setup is built twice and must match.
+sorted checksum/size manifests. The source ZIP must match the paired build's raw
+source manifest. The setup is built twice and must match.
 
-The installer supports current-user and all-users scope. It owns a stable
-per-installing-user sign-in task and verifies its complete definition before
-change or removal. Update and repair preserve LocalAppData. Uninstall removes
+The installer supports current-user and all-users scope. The protected
+all-users installation can be upgraded in place by any administrator. An
+upgrade preserves the saved owner and sign-in task when the account is
+different or cannot be verified. Setup verifies the task's complete definition
+before change or removal. The owner record is replaced atomically; it keeps the task
+name until deletion succeeds. Update and repair preserve LocalAppData. Uninstall removes
 installed files and the owned task but preserves user settings, logs, and
 credentials.
 

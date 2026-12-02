@@ -29,11 +29,12 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRect, AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
     DispatchMessageW, GetCursorPos, GetMessageW, LoadCursorW, LoadIconW, PostMessageW,
-    PostQuitMessage, RegisterClassW, SetForegroundWindow, ShowWindow, TrackPopupMenu,
-    TranslateMessage, CW_USEDEFAULT, HICON, HMENU, IDC_ARROW, IDI_APPLICATION, MA_NOACTIVATE,
-    MENU_ITEM_FLAGS, MSG, SW_HIDE, SW_SHOWNOACTIVATE, TRACK_POPUP_MENU_FLAGS, WINDOW_EX_STYLE,
-    WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_CREATE, WM_DESTROY, WM_LBUTTONDOWN,
-    WM_MOUSEACTIVATE, WM_PAINT, WM_RBUTTONDOWN, WNDCLASSW, WS_EX_NOACTIVATE, WS_OVERLAPPEDWINDOW,
+    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, ShowWindow,
+    TrackPopupMenu, TranslateMessage, CW_USEDEFAULT, HICON, HMENU, IDC_ARROW, IDI_APPLICATION,
+    MA_NOACTIVATE, MENU_ITEM_FLAGS, MSG, SW_HIDE, SW_SHOWNOACTIVATE, TRACK_POPUP_MENU_FLAGS,
+    WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_CREATE, WM_DESTROY,
+    WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_PAINT, WM_RBUTTONDOWN, WNDCLASSW, WS_EX_NOACTIVATE,
+    WS_OVERLAPPEDWINDOW,
 };
 
 pub const FRAME_W: u32 = crate::model::WIDTH as u32;
@@ -42,6 +43,8 @@ const WM_APP_FRAME: u32 = WM_APP + 1;
 const WM_APP_TRAY: u32 = WM_APP + 2;
 const ID_MENU_SHOW: usize = 1001;
 const ID_MENU_EXIT: usize = 1002;
+static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+static TRAY_READY: AtomicBool = AtomicBool::new(false);
 
 /// WO-OPT03 seam: BGRA conversions performed by the paint-path converter.
 #[cfg(test)]
@@ -52,10 +55,7 @@ static NOTIFY_EDGES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicU
 /// WO-OPT03 repair seam (F-AUD-OPT03-4, wording per F-AUD-OPT032-1): `WM_APP_FRAME` posts
 /// TARGETED AT A KNOWN WINDOW, counted inside the `hwnd != 0` leg of `notify_frame`. An edge
 /// is not a paint: only this counter proves a post was addressed to a window whose handle is
-/// known. It does NOT prove OS-queue acceptance: the increment precedes the `PostMessageW`
-/// return, which is ignored, so a queue-quota rejection is not detected. The armed edge is
-/// the recovery path (a quota-failed post leaves `pending` armed; visibility 0->1 recovers
-/// it) - registered residual, not closed by this counter.
+/// known. It counts attempts, including queue rejections handled by invalidation.
 #[cfg(test)]
 static POSTS_DELIVERED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// WO-OPT03 repair seam: `WM_DESTROY` posts delivered (the loop-end signal), at
@@ -246,10 +246,8 @@ fn convert_frame(pixels: &mut Vec<u8>, frame: &[u8]) {
 
 /// The coalesced notify: one cross-thread `PostMessageW(WM_APP_FRAME)` per
 /// `pending` 0->1 edge, the shipped post mechanism now driven by the publisher
-/// and by the visibility legs (WO-OPT03). The return value is delivery: with no
-/// window yet the post cannot be made. An undeliverable post must not consume
-/// the coalesced edge, or the frame is stranded (F-AUD-OPT03-1): the caller
-/// leaves `pending` armed and the window-ready handoff delivers it.
+/// and by the visibility legs (WO-OPT03). A rejected post falls back to the
+/// window's update region, which is painted when the message queue drains.
 unsafe fn notify_frame() -> bool {
     #[cfg(test)]
     NOTIFY_EDGES.fetch_add(1, Ordering::Relaxed);
@@ -261,8 +259,11 @@ unsafe fn notify_frame() -> bool {
     }
     #[cfg(test)]
     POSTS_DELIVERED.fetch_add(1, Ordering::Relaxed);
-    let _ = PostMessageW(HWND(hwnd as _), WM_APP_FRAME, WPARAM(0), LPARAM(0));
-    true
+    if PostMessageW(HWND(hwnd as _), WM_APP_FRAME, WPARAM(0), LPARAM(0)).is_ok() {
+        true
+    } else {
+        InvalidateRect(HWND(hwnd as _), None, false).as_bool()
+    }
 }
 
 /// The window-ready handoff (WO-OPT03 repair, F-AUD-OPT03-1/-2): a publish edge
@@ -300,17 +301,30 @@ impl Ui {
     /// WO-OPT02A (finding O1): `event_tx` is the app's wake-wrapped sender, so a
     /// preview click and a tray Exit are immediate app-loop wakes (the Exit edge
     /// is what lets a parked loop take the graceful exit at once).
-    pub fn spawn(scale: u32, show_preview: bool, event_tx: WakeSender<UiEvent>) -> Ui {
+    pub fn spawn(
+        scale: u32,
+        show_preview: bool,
+        event_tx: WakeSender<UiEvent>,
+    ) -> Result<Ui, String> {
         UI.scale.store(scale.max(1), Ordering::Relaxed);
         UI.preview_visible.store(show_preview, Ordering::Relaxed);
         UI.manual_visibility.store(false, Ordering::Relaxed);
         let _ = UI.event_tx.set(event_tx);
+        let (ready, startup) = std::sync::mpsc::sync_channel(1);
         let thread = std::thread::Builder::new()
             .name("lcdsirplus-ui".into())
-            .spawn(ui_main)
-            .expect("spawn ui thread");
-        Ui {
-            thread: Some(thread),
+            .spawn(move || {
+                if let Err(error) = ui_main(&ready) {
+                    let _ = ready.send(Err(error));
+                }
+            })
+            .map_err(|error| format!("could not start preview thread: {error}"))?;
+        match startup.recv() {
+            Ok(Ok(())) => Ok(Ui {
+                thread: Some(thread),
+            }),
+            Err(_) => Err("preview thread exited before it was ready".into()),
+            Ok(Err(error)) => Err(error),
         }
     }
 
@@ -335,6 +349,9 @@ impl Ui {
 
     #[allow(dead_code)] // tray toggle drives visibility directly; API kept for config changes
     pub fn set_preview_visible(&self, visible: bool) {
+        if !visible && !TRAY_READY.load(Ordering::Relaxed) {
+            return;
+        }
         let before = UI.preview_visible.swap(visible, Ordering::Relaxed);
         if before == visible {
             return;
@@ -387,13 +404,14 @@ impl Ui {
     }
 }
 
-fn ui_main() {
+fn ui_main(ready: &std::sync::mpsc::SyncSender<Result<(), String>>) -> Result<(), String> {
     unsafe {
-        let Ok(hinstance) = GetModuleHandleW(None) else {
-            return;
-        };
+        let hinstance = GetModuleHandleW(None)
+            .map_err(|error| format!("could not identify preview window module: {error}"))?;
         let hinstance = HINSTANCE::from(hinstance);
         let icon = load_app_icon(hinstance);
+        let taskbar_created = RegisterWindowMessageW(windows::core::w!("TaskbarCreated"));
+        TASKBAR_CREATED.store(taskbar_created, Ordering::Relaxed);
         let class_name: Vec<u16> = "LCDSIRPLUS_PREVIEW\0".encode_utf16().collect();
         let wc = WNDCLASSW {
             lpfnWndProc: Some(wndproc),
@@ -403,7 +421,12 @@ fn ui_main() {
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             ..Default::default()
         };
-        let _ = RegisterClassW(&wc);
+        if RegisterClassW(&wc) == 0 {
+            return Err(format!(
+                "could not register preview window: {}",
+                windows::core::Error::from_win32()
+            ));
+        }
 
         let scale = UI.scale.load(Ordering::Relaxed) as i32;
         let mut rect = windows::Win32::Foundation::RECT::default();
@@ -412,7 +435,7 @@ fn ui_main() {
         let width = client_w + (rect.right - rect.left);
         let height = client_h + (rect.bottom - rect.top);
         let window_name: Vec<u16> = "LCDSirPlus Preview\0".encode_utf16().collect();
-        let Ok(hwnd) = CreateWindowExW(
+        let hwnd = CreateWindowExW(
             preview_ex_style(),
             PCWSTR::from_raw(class_name.as_ptr()),
             PCWSTR::from_raw(window_name.as_ptr()),
@@ -425,26 +448,43 @@ fn ui_main() {
             None,
             hinstance,
             None,
-        ) else {
-            return;
-        };
+        )
+        .map_err(|error| format!("could not create preview window: {error}"))?;
+        let tray_ready = add_tray_icon(hwnd, icon);
+        TRAY_READY.store(tray_ready, Ordering::Relaxed);
+        if !tray_ready {
+            crate::log_warn!("notification area unavailable at startup; showing the preview");
+            UI.preview_visible.store(true, Ordering::Relaxed);
+            UI.manual_visibility.store(true, Ordering::Relaxed);
+        }
         UI.hwnd.store(hwnd.0 as isize, Ordering::SeqCst);
         // The window-ready handoff (WO-OPT03 repair): an exit signal or a publish
         // edge that arrived while `hwnd` was still 0 is delivered here, before the
         // tray icon exists, so neither is stranded (F-AUD-OPT03-1/-2).
         window_ready_handoff(hwnd, notify_frame);
 
-        add_tray_icon(hwnd, icon);
-
         let visible = UI.preview_visible.load(Ordering::Relaxed);
         let _ = ShowWindow(hwnd, preview_show_command(visible));
+        let _ = ready.send(Ok(()));
 
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        loop {
+            let result = GetMessageW(&mut msg, None, 0, 0).0;
+            if result <= 0 {
+                if result < 0 {
+                    crate::log_error!("preview message loop failed");
+                    if let Some(tx) = UI.event_tx.get() {
+                        tx.send(UiEvent::Exit);
+                    }
+                }
+                break;
+            }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        UI.hwnd.store(0, Ordering::SeqCst);
         remove_tray_icon(hwnd);
+        Ok(())
     }
 }
 
@@ -455,15 +495,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     match msg {
         WM_CREATE => LRESULT(0),
         WM_APP_FRAME => {
-            // Paint path (WO-OPT03, repair F-AUD-OPT03-6): convert the newest
-            // frame into the reused BGRA buffer only while the preview is
-            // visible, straight out of the slot - `pixels` is locked first and
-            // the slot lock is taken inside it, so a paint allocates no payload.
             if UI.preview_visible.load(Ordering::Relaxed) {
-                let mut pixels = UI.pixels.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(frame) = UI.slot.take_pending() {
-                    convert_frame(&mut pixels, &frame);
-                }
                 let _ = InvalidateRect(hwnd, None, false);
             }
             LRESULT(0)
@@ -473,7 +505,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let mut ps = PAINTSTRUCT::default();
             let hdc = BeginPaint(hwnd, &mut ps);
             let scale = UI.scale.load(Ordering::Relaxed) as i32;
-            if let Ok(pixels) = UI.pixels.lock() {
+            if let Ok(mut pixels) = UI.pixels.lock() {
+                // Both normal and fallback invalidation paint the latest slot.
+                if UI.preview_visible.load(Ordering::Relaxed) {
+                    if let Some(frame) = UI.slot.take_pending() {
+                        convert_frame(&mut pixels, &frame);
+                    }
+                }
                 if pixels.len() == (FRAME_W * FRAME_H * 4) as usize {
                     paint_frame(hdc, &pixels, scale);
                 }
@@ -525,6 +563,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             PostQuitMessage(0);
             LRESULT(0)
         }
+        msg if msg != 0 && msg == TASKBAR_CREATED.load(Ordering::Relaxed) => {
+            if let Ok(module) = GetModuleHandleW(None) {
+                TRAY_READY.store(
+                    add_tray_icon(hwnd, load_app_icon(HINSTANCE::from(module))),
+                    Ordering::Relaxed,
+                );
+            }
+            LRESULT(0)
+        }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
 }
@@ -532,6 +579,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 unsafe fn toggle_preview(hwnd: HWND) {
     let before = UI.preview_visible.load(Ordering::Relaxed);
     let visible = !before;
+    if !visible && !TRAY_READY.load(Ordering::Relaxed) {
+        return;
+    }
     UI.manual_visibility.store(true, Ordering::Relaxed);
     UI.preview_visible.store(visible, Ordering::Relaxed);
     let _ = ShowWindow(hwnd, preview_show_command(visible));
@@ -575,8 +625,9 @@ unsafe fn show_tray_menu(hwnd: HWND) {
     let _ = DestroyMenu(HMENU(menu.0));
 }
 
-unsafe fn add_tray_icon(hwnd: HWND, icon: HICON) {
+unsafe fn add_tray_icon(hwnd: HWND, icon: HICON) -> bool {
     let mut nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
         hWnd: hwnd,
         uID: 1,
         uFlags: NOTIFY_ICON_DATA_FLAGS(0x01 | 0x02 | 0x04), // MESSAGE | ICON | TIP
@@ -589,11 +640,12 @@ unsafe fn add_tray_icon(hwnd: HWND, icon: HICON) {
             nid.szTip[i] = c;
         }
     }
-    let _ = Shell_NotifyIconW(NOTIFY_ICON_MESSAGE(0x00000000), &nid); // NIM_ADD
+    Shell_NotifyIconW(NOTIFY_ICON_MESSAGE(0x00000000), &nid).as_bool() // NIM_ADD
 }
 
 unsafe fn remove_tray_icon(hwnd: HWND) {
     let nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
         hWnd: hwnd,
         uID: 1,
         ..Default::default()
@@ -998,7 +1050,7 @@ mod tests {
         });
         let conversions = CONVERSIONS.load(Ordering::Relaxed);
         {
-            // The shipped `WM_APP_FRAME` leg, in its shipped lock order.
+            // The paint leg, in its shipped lock order.
             let mut pixels = UI.pixels.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(frame) = UI.slot.take_pending() {
                 convert_frame(&mut pixels, &frame);
@@ -1016,12 +1068,12 @@ mod tests {
         );
         // Positive control: delete the seam from the leg and these rows go red.
         let prod = production_source();
-        let leg_start = prod.find("WM_APP_FRAME => {").expect("the notify leg");
+        let leg_start = prod.find("WM_PAINT => {").expect("the paint leg");
         let leg = &prod[leg_start
             ..leg_start
                 + prod[leg_start..]
-                    .find("WM_PAINT =>")
-                    .expect("the paint leg")];
+                    .find("WM_LBUTTONDOWN | WM_RBUTTONDOWN =>")
+                    .expect("the next message handler")];
         assert_eq!(
             leg.matches("take_pending(").count(),
             1,
@@ -1132,14 +1184,14 @@ mod tests {
             2,
             "one converter definition and one call site"
         );
-        let notify_leg = production
-            .find("WM_APP_FRAME => {")
-            .expect("the notify leg exists");
-        let leg = &production[notify_leg
-            ..notify_leg
-                + production[notify_leg..]
-                    .find("WM_PAINT =>")
-                    .expect("the paint leg")];
+        let paint_leg = production
+            .find("WM_PAINT => {")
+            .expect("the paint leg exists");
+        let leg = &production[paint_leg
+            ..paint_leg
+                + production[paint_leg..]
+                    .find("WM_LBUTTONDOWN | WM_RBUTTONDOWN =>")
+                    .expect("the next message handler")];
         assert_eq!(
             leg.matches("convert_frame(").count(),
             1,
@@ -1161,6 +1213,12 @@ mod tests {
                 .count(),
             1,
             "the notify is the shipped cross-thread WM_APP_FRAME post"
+        );
+        assert!(
+            production.contains(
+                "} else {\n        InvalidateRect(HWND(hwnd as _), None, false).as_bool()"
+            ),
+            "a rejected post invalidates the paint region without needing a visibility change"
         );
         assert_eq!(
             production.matches("notify_frame()").count(),

@@ -6,12 +6,10 @@
 //! (`LCSD_E_INFLIGHT`) while a session or a token exchange is live, so the host can never free
 //! what the component still uses. Every entry point runs on the CALLER's thread; the component
 //! creates no thread, so the host's module unload after `stop`/`join`/`release` has no component
-//! code to outlive (audit condition iii). `busy` makes a call that arrives while a step is in
-//! flight refuse with `LCSD_E_INFLIGHT` rather than race.
+//! code to outlive (audit condition iii). A nonblocking lock protects each handle's state.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::abi::{
@@ -38,9 +36,10 @@ pub(crate) struct Engine {
     token_owner: TokenExchangeOwner,
 }
 
-struct Handle {
+type Handle = Mutex<HandleState>;
+
+struct HandleState {
     engine: Engine,
-    busy: AtomicBool,
     stopped: bool,
 }
 
@@ -109,7 +108,12 @@ impl Engine {
             ..Default::default()
         };
         let mut output = LcsdState::default();
-        project_state(&failed, self.published.revision + 1, &mut output);
+        project_state(
+            &failed,
+            self.published.revision + 1,
+            std::iter::empty(),
+            &mut output,
+        );
         self.published = output;
         if canceled(&self.api) {
             LCSD_E_CANCELED
@@ -128,7 +132,7 @@ impl Engine {
             return Err("discord_client_id is not configured".into());
         }
         let (file, _) = open_pipe(&self.api)?;
-        let mut rpc = new_rpc(file, self.api);
+        let mut rpc = new_rpc(file, self.api, settings.clone());
         let ready_id = runtime_handshake(&mut rpc, &settings.discord_client_id)?;
         let credential = match provide_record(&self.api, &ready_id, &settings.discord_client_id)? {
             Some(record) => record,
@@ -144,7 +148,7 @@ impl Engine {
             // OAuth rotation re-hands-hakes on a fresh pipe, bound to the same READY account.
             drop(rpc);
             let (file, _) = open_pipe(&self.api)?;
-            rpc = new_rpc(file, self.api);
+            rpc = new_rpc(file, self.api, settings.clone());
             let fresh_ready_id = runtime_handshake(&mut rpc, &settings.discord_client_id)?;
             require_same_ready_user(&ready_id, &fresh_ready_id, &credential)?;
         }
@@ -163,14 +167,7 @@ impl Engine {
         )?;
         rpc.command("SUBSCRIBE", "CURRENT_USER_UPDATE", None)?;
         rpc.current_user_subscribed = true;
-        if let Err(error) = rpc.refresh_channel() {
-            if rpc.account_changed {
-                return Err(error);
-            }
-            // The shipped path logs this WARN host-side; the component keeps the message as the
-            // last error and the host reads it through `last_error`.
-            set_last_error(&error);
-        }
+        rpc.refresh_channel()?;
         self.sync(&mut rpc);
         Ok(rpc)
     }
@@ -178,12 +175,13 @@ impl Engine {
     /// One shipped serve-loop iteration: read one frame, answer a PING, close on CLOSE, decode and
     /// apply one event, refresh the channel when the voice channel moved, publish.
     fn serve_step(rpc: &mut crate::rpc::Rpc, timeout_ms: u32) -> Result<bool, String> {
+        rpc.publish_if_linger_expired();
         let api = rpc.api;
         let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(1) as u64);
         if !rpc.file.data_available(&|| canceled(&api), deadline)? {
             return Ok(false);
         }
-        let (opcode, data) = rpc.read()?;
+        let (opcode, data) = rpc.read(Instant::now() + crate::rpc::PIPE_RESPONSE_TIMEOUT)?;
         match opcode {
             OP_PING => rpc.write(OP_PONG, &data)?,
             OP_CLOSE => return Err(close_error(&data)),
@@ -197,11 +195,7 @@ impl Engine {
                 }
                 let changed = rpc.handle_event(&payload.event, &payload.data)?;
                 if changed {
-                    if let Err(error) = rpc.refresh_channel() {
-                        if rpc.account_changed {
-                            return Err(error);
-                        }
-                    }
+                    rpc.refresh_channel()?;
                 }
                 rpc.publish();
             }
@@ -283,33 +277,22 @@ extern "system" fn start(
         }
     };
     remember_api(&api);
-    let handle = Box::new(Handle {
+    let handle = Box::new(Mutex::new(HandleState {
         engine: Engine::new(api, config),
-        busy: AtomicBool::new(false),
         stopped: false,
-    });
+    }));
     unsafe { *out_handle = Box::into_raw(handle) as *mut c_void };
     LCSD_OK
 }
 
 /// Borrows the handle for one entry, refusing when a step is already in flight on this handle.
-fn begin(handle: *mut c_void) -> Option<&'static mut Handle> {
-    if handle.is_null() {
-        return None;
-    }
-    let borrowed = unsafe { &mut *(handle as *mut Handle) };
-    if borrowed.busy.swap(true, Ordering::Acquire) {
-        return None;
-    }
-    Some(borrowed)
-}
-
-fn end(handle: &mut Handle) {
-    handle.busy.store(false, Ordering::Release);
+fn begin(handle: *mut c_void) -> Option<MutexGuard<'static, HandleState>> {
+    let shared = unsafe { handle.cast::<Handle>().as_ref() }?;
+    shared.try_lock().ok()
 }
 
 extern "system" fn set_config(handle: *mut c_void, settings: *const LcsdSettings, len: u32) -> i32 {
-    let Some(borrowed) = begin(handle) else {
+    let Some(mut borrowed) = begin(handle) else {
         set_last_error("discord component: set_config on a busy or null handle");
         return if handle.is_null() {
             LCSD_E_ARG
@@ -321,11 +304,10 @@ extern "system" fn set_config(handle: *mut c_void, settings: *const LcsdSettings
         || len as usize != std::mem::size_of::<LcsdSettings>()
         || unsafe { (*settings).size < std::mem::size_of::<LcsdSettings>() as u32 }
     {
-        end(borrowed);
         set_last_error("discord component: set_config settings block is undersized");
         return LCSD_E_SIZE;
     }
-    let code = match settings_to_config(unsafe { &*settings }) {
+    match settings_to_config(unsafe { &*settings }) {
         Some(config) => {
             borrowed.engine.settings = config;
             LCSD_OK
@@ -334,13 +316,11 @@ extern "system" fn set_config(handle: *mut c_void, settings: *const LcsdSettings
             set_last_error("discord component: set_config payload is out of range");
             LCSD_E_ARG
         }
-    };
-    end(borrowed);
-    code
+    }
 }
 
 extern "system" fn poll_io(handle: *mut c_void, timeout_ms: u32) -> i32 {
-    let Some(borrowed) = begin(handle) else {
+    let Some(mut borrowed) = begin(handle) else {
         set_last_error("discord component: poll_io on a busy or null handle");
         return if handle.is_null() {
             LCSD_E_ARG
@@ -349,7 +329,6 @@ extern "system" fn poll_io(handle: *mut c_void, timeout_ms: u32) -> i32 {
         };
     };
     if borrowed.stopped {
-        end(borrowed);
         return LCSD_E_STATE;
     }
     let timeout = if timeout_ms == 0 {
@@ -357,9 +336,7 @@ extern "system" fn poll_io(handle: *mut c_void, timeout_ms: u32) -> i32 {
     } else {
         timeout_ms
     };
-    let code = borrowed.engine.poll_io(timeout);
-    end(borrowed);
-    code
+    borrowed.engine.poll_io(timeout)
 }
 
 extern "system" fn state(handle: *mut c_void, out: *mut LcsdState, capacity: u32) -> i32 {
@@ -372,24 +349,21 @@ extern "system" fn state(handle: *mut c_void, out: *mut LcsdState, capacity: u32
         };
     };
     if out.is_null() {
-        end(borrowed);
         set_last_error("discord component: state buffer is missing");
         return LCSD_E_ARG;
     }
     if (capacity as usize) < std::mem::size_of::<LcsdState>()
         || unsafe { (*out).size < std::mem::size_of::<LcsdState>() as u32 }
     {
-        end(borrowed);
         set_last_error("discord component: state buffer is undersized");
         return LCSD_E_SIZE;
     }
     unsafe { *out = borrowed.engine.published };
-    end(borrowed);
     LCSD_OK
 }
 
 extern "system" fn stop(handle: *mut c_void) -> i32 {
-    let Some(borrowed) = begin(handle) else {
+    let Some(mut borrowed) = begin(handle) else {
         set_last_error("discord component: stop on a busy handle");
         return if handle.is_null() {
             LCSD_E_ARG
@@ -399,7 +373,6 @@ extern "system" fn stop(handle: *mut c_void) -> i32 {
     };
     borrowed.engine.stop();
     borrowed.stopped = true;
-    end(borrowed);
     LCSD_OK
 }
 
@@ -412,30 +385,29 @@ extern "system" fn join(handle: *mut c_void) -> i32 {
             LCSD_E_INFLIGHT
         };
     };
-    let code = if borrowed.engine.inflight() {
+    if borrowed.engine.inflight() {
         set_last_error("discord component: join refused while the session is live");
         LCSD_E_INFLIGHT
     } else {
         LCSD_OK
-    };
-    end(borrowed);
-    code
+    }
 }
 
 extern "system" fn release(handle: *mut c_void) -> i32 {
     if handle.is_null() {
         return LCSD_E_ARG;
     }
-    let owned = unsafe { Box::from_raw(handle as *mut Handle) };
-    if owned.busy.load(Ordering::Acquire) || owned.engine.inflight() {
-        // Refuse to destroy a live engine: hand the ownership back to the caller.
-        // Refuse to destroy a live engine: ownership stays with the caller (the host retains the
-        // module + the handle, and the pointer it holds stays valid).
-        std::mem::forget(owned);
+    let Some(borrowed) = begin(handle) else {
+        set_last_error("discord component: release refused while work is in flight");
+        return LCSD_E_INFLIGHT;
+    };
+    if borrowed.engine.inflight() {
         set_last_error("discord component: release refused while work is in flight");
         return LCSD_E_INFLIGHT;
     }
-    drop(owned);
+    drop(borrowed);
+    // The host excludes new calls before final release.
+    drop(unsafe { Box::from_raw(handle.cast::<Handle>()) });
     LCSD_OK
 }
 

@@ -229,6 +229,7 @@ struct Worker {
     safe_mode_active: bool,
     publish_dirty: bool,
     last_publish: Option<Instant>,
+    last_sweep: Option<Instant>,
 }
 
 fn current_config(config: &RwLock<Config>) -> Config {
@@ -309,8 +310,12 @@ fn park_deadline_min(
     next: Option<Instant>,
     last_success: Option<Instant>,
     bound: Duration,
+    last_sweep: Option<Instant>,
 ) -> Option<Instant> {
-    match last_success.and_then(|last| last.checked_add(bound)) {
+    match last_success
+        .and_then(|last| last.checked_add(bound))
+        .filter(|deadline| last_sweep.is_none_or(|sweep| sweep <= *deadline))
+    {
         Some(deadline) => Some(next.map_or(deadline, |current| current.min(deadline))),
         None => next,
     }
@@ -358,6 +363,8 @@ pub const ALL_CONSUMERS: u64 = (1 << GATED_PROVIDERS.len()) - 1;
 /// (hang, network probe, the app-loop trio) stay ungated by construction:
 /// they carry no bit, so no demand can stop them.
 pub const EXTENDED_CONSUMER_PROVIDERS: [&str; 4] = ["controller", "audio", "net", "presentmon"];
+pub const GPU_BOARD_POWER_CONSUMER: u64 =
+    1 << (GATED_PROVIDERS.len() + EXTENDED_CONSUMER_PROVIDERS.len());
 
 /// Demand bit for one metering provider; `0` for names outside
 /// `EXTENDED_CONSUMER_PROVIDERS`. Distinct from `consumer_bit`: the gated and
@@ -390,15 +397,6 @@ fn gpu_stale_after(cfg: &Config) -> Duration {
         .max(Duration::from_secs(3))
 }
 
-/// WO-U46I (#3b): the presentmon staleness bound, derived from the provider's own publication
-/// cadence exactly as `gpu_stale_after` and the network-probe arm derive theirs (no new config
-/// surface): `presentmon_interval * 3`, floored at 3 s.
-fn presentmon_stale_after(cfg: &Config) -> Duration {
-    cfg.presentmon_interval
-        .saturating_mul(3)
-        .max(Duration::from_secs(3))
-}
-
 /// WO-TEL-D3-B1 (L2, core tier): the explicit core-unavailable reading rows a gpu park publishes.
 /// The four keys are the core set — GPU utilization + VRAM utilization/used/total — i.e. the keys
 /// `providers/gpu.rs::project` publishes from a real sample (L194-220). Each row carries
@@ -407,25 +405,25 @@ fn presentmon_stale_after(cfg: &Config) -> Duration {
 /// requires `has_value`, so a parked core reading is STATED,
 /// never silent, and can never present a stale value as fresh. `freshness = Current` labels the
 /// availability statement (made now), not a measurement.
-fn core_gpu_unavailable_readings() -> Vec<Reading> {
-    let at = SystemTime::now();
-    [
+fn fill_missing_core_gpu_readings(readings: &mut Vec<Reading>, at: SystemTime) {
+    for (key, kind) in [
         (MetricKey::GPUUtilization, ValueKind::Percent),
         (MetricKey::VRAMUtilization, ValueKind::Percent),
         (MetricKey::VRAMUsed, ValueKind::Bytes),
         (MetricKey::VRAMTotal, ValueKind::Bytes),
-    ]
-    .into_iter()
-    .map(|(key, kind)| Reading {
-        key,
-        kind,
-        availability: Availability::Unavailable,
-        freshness: Freshness::Current,
-        hardware_id: "gpu:core".to_string(),
-        sampled_at: Some(at),
-        ..Reading::default()
-    })
-    .collect()
+    ] {
+        if !readings.iter().any(|reading| reading.key == key) {
+            readings.push(Reading {
+                key,
+                kind,
+                availability: Availability::Unavailable,
+                freshness: Freshness::Current,
+                hardware_id: "gpu:core".to_string(),
+                sampled_at: Some(at),
+                ..Reading::default()
+            });
+        }
+    }
 }
 
 /// Keep-alive bound of a gated provider: its own existing stale-after interval.
@@ -691,7 +689,7 @@ impl Worker {
             applied = true;
         }
         while let Ok(update) = self.presentmon_rx.try_recv() {
-            self.apply_presentmon_update(update, generation, now);
+            self.apply_presentmon_update(update, generation);
             applied = true;
         }
         while let Ok(update) = self.hang_rx.try_recv() {
@@ -702,6 +700,7 @@ impl Worker {
             self.apply_network_update(update, generation, &cfg, now);
             applied = true;
         }
+        self.last_sweep = Some(now);
         self.publish_dirty |= applied;
 
         if cfg.safe_mode {
@@ -747,7 +746,7 @@ impl Worker {
     /// shutdown edge lands at once.
     ///
     /// WO-OPT02B-PARKFIX (F-AUD-OPT02B-1, -2): the delivered bound is
-    /// `min(PUBLISH_WAKE_CAP-capped publish floor, arm gates, arm TTL deadlines)`,
+    /// `min(publication deadline, feed sweep deadline, arm gates, unserviced TTL deadlines)`,
     /// floored at 2 ms. The publish floor is capped because it is the app's
     /// consumption cadence and never a wake budget: uncapped, a legal 10 s
     /// `telemetry_interval` parked the coordinator for 10 s, so a fresh reading
@@ -775,11 +774,11 @@ impl Worker {
             }
         };
         if let Some(last) = self.last_publish {
-            // WO-OPT02B-PARKFIX (F-AUD-OPT02B-1): the term is the WAKE cap of the
-            // publish floor, not the floor itself - `publication_due` keeps the full
-            // `telemetry_interval`, so no publish cadence moved.
-            consider(Some(last), cfg.telemetry_interval.min(PUBLISH_WAKE_CAP));
+            consider(Some(last), cfg.telemetry_interval);
         }
+        // Service unnotified feeds on their own cadence, even when nothing was published.
+        consider(self.last_sweep.or(self.last_publish), PUBLISH_WAKE_CAP);
+        let consumers = if cfg.safe_mode { 0 } else { consumers };
         if enabled(cfg, "controller") && demanded(consumers, "controller") {
             consider(self.controller_attempt, cfg.controller_poll);
         }
@@ -811,16 +810,26 @@ impl Worker {
         // WO-OPT02B-PARKFIX (F-AUD-OPT02B-2): the same arms' staleness deadlines,
         // gated by the same demand predicate as their poll due (a row nobody
         // displays sets no wake), from the fields and bounds `apply_freshness`
-        // already reads: performance `:1432`, connections `:1436`, system battery
-        // `:1440`. No TTL value and no staleness rule changed.
+        // already reads. A sweep strictly after a TTL has already applied the stale
+        // state; a sweep at equality still owes the transition (`stale` uses `>`).
         if demanded(consumers, "performance") {
-            next = park_deadline_min(next, self.performance_success, EXTENDED_STALE);
+            next = park_deadline_min(
+                next,
+                self.performance_success,
+                EXTENDED_STALE,
+                self.last_sweep,
+            );
         }
         if demanded(consumers, "connections") {
-            next = park_deadline_min(next, self.connections_success, EXTENDED_STALE);
+            next = park_deadline_min(
+                next,
+                self.connections_success,
+                EXTENDED_STALE,
+                self.last_sweep,
+            );
         }
         if demanded(consumers, "system battery") {
-            next = park_deadline_min(next, self.battery_success, BATTERY_STALE);
+            next = park_deadline_min(next, self.battery_success, BATTERY_STALE, self.last_sweep);
         }
         next.map_or(LOOP_MIN_PARK, |deadline| {
             deadline.saturating_duration_since(now)
@@ -933,26 +942,17 @@ impl Worker {
         }
     }
 
-    fn apply_presentmon_update(
-        &mut self,
-        update: presentmon::Update,
-        generation: u64,
-        now: Instant,
-    ) {
+    fn apply_presentmon_update(&mut self, update: presentmon::Update, generation: u64) {
         if update.generation != generation {
             return;
         }
+        if update.available {
+            self.presentmon_success = update.game.last_frame;
+        } else if !update.game.active {
+            self.presentmon_success = None;
+        }
         self.update.game = update.game;
         self.set_provider("presentmon", update.available);
-        // WO-U46I (#3b): the success stamp advances ONLY on an accepted, current-generation
-        // publication that reports the provider AVAILABLE — the shipped rule of
-        // `apply_network_update` (`if update.available { self.network_success = Some(now) }`) and
-        // of `apply_gpu`'s Ok arm. A stale generation returned above; an `available: false`
-        // publication (park, no target, disabled, expired capture) is not a success, so it can
-        // never keep a silent worker's last FPS looking fresh.
-        if update.available {
-            self.presentmon_success = Some(now);
-        }
         if !update.available && !update.detail.is_empty() {
             if update.error {
                 crate::log_warn!("PresentMon unavailable: {}", update.detail);
@@ -1061,7 +1061,8 @@ impl Worker {
         if already_published {
             return;
         }
-        self.update.gpu_readings = core_gpu_unavailable_readings();
+        self.update.gpu_readings.clear();
+        fill_missing_core_gpu_readings(&mut self.update.gpu_readings, SystemTime::now());
         self.publish_dirty = true;
     }
 
@@ -1073,6 +1074,7 @@ impl Worker {
                     self.gpu_backend = sample.backend;
                 }
                 self.update.gpu_readings = sample.readings;
+                fill_missing_core_gpu_readings(&mut self.update.gpu_readings, sample.sampled_at);
                 self.native_gpu_temp = sample.temperature;
                 self.native_gpu_power = sample.power_w.map(|power| {
                     Reading::current_number(
@@ -1121,7 +1123,10 @@ impl Worker {
                         issues: sample.issues,
                     });
                 set_hwinfo_diagnostic(&mut self.hwinfo_diagnostic, diagnostic);
-                self.hwinfo_success = Some(now);
+                let source_age = SystemTime::now()
+                    .duration_since(sample.sampled_at)
+                    .unwrap_or_default();
+                self.hwinfo_success = now.checked_sub(source_age);
                 self.set_provider("hwinfo", true);
             }
             Err(error) => {
@@ -1257,6 +1262,14 @@ impl Worker {
         // failure streak grows the interval toward the provider's own
         // staleness bound, bounding that re-open to the keep-alive cadence.
         if !demanded(consumers, "performance") {
+            if self.performance_attempt.take().is_some() {
+                self.performance = performance::Provider::new();
+                self.performance_success = None;
+                self.performance_failures = 0;
+                self.performance_readings.clear();
+                self.remove_provider("performance");
+                self.publish_dirty = true;
+            }
             return;
         }
         let full = backoff_interval(EXTENDED_POLL, EXTENDED_STALE, self.performance_failures);
@@ -1405,7 +1418,7 @@ impl Worker {
         if enabled(cfg, "gpu") {
             let gpu_stale = stale(self.gpu_success, gpu_stale_after(cfg), now);
             for reading in &mut self.update.gpu_readings {
-                if gpu_stale {
+                if gpu_stale && reading.has_value {
                     reading.freshness = Freshness::Stale;
                 }
             }
@@ -1463,26 +1476,21 @@ impl Worker {
         self.update.cpu_temp = prefer_cpu_temperature(self.hwinfo_cpu_temp, self.lhm_cpu_temp);
         self.update.gpu_temp = prefer_native_temperature(self.native_gpu_temp, self.lhm_gpu_temp);
         if enabled(cfg, "presentmon") {
-            // WO-U46I (#3b): presentmon joins the freshness contract on its own success stamp,
-            // the shipped shape of the arms above. Past the provider's bound the DISPLAYED rows
-            // (FPS, 1%-low, 0.1%-low, frame time) read stale; past twice that bound they read
-            // unavailable, the 1x/2x doubling the provider's own `stale_projection` uses
-            // (`providers/presentmon.rs:2220-2247`), so a silent worker's last number can never
-            // keep presenting as live. A recovery publication replaces `update.game` wholesale,
-            // which clears the stale marks: fresh again.
-            let bound = presentmon_stale_after(cfg);
-            let is_stale = stale(self.presentmon_success, bound, now);
-            let expired = stale(self.presentmon_success, bound.saturating_mul(2), now);
+            let phase = self
+                .presentmon_success
+                .map_or(Some(presentmon::StalePhase::Expired), |last| {
+                    presentmon::stale_phase(now.saturating_duration_since(last))
+                });
             for metric in [
                 &mut self.update.game.fps,
                 &mut self.update.game.one_percent,
                 &mut self.update.game.point_one_low,
                 &mut self.update.game.frame_time_ms,
             ] {
-                if expired {
-                    *metric = Metric::invalid();
-                } else {
-                    metric.stale = metric.valid && (metric.stale || is_stale);
+                match phase {
+                    Some(presentmon::StalePhase::Expired) => *metric = Metric::invalid(),
+                    Some(presentmon::StalePhase::Stale) => metric.stale = metric.valid,
+                    None => {}
                 }
             }
         } else {
@@ -1652,7 +1660,8 @@ fn spawn_headset(
                     // WO-OPT02B: the running arm parks to this loop's own next
                     // deadline (the `due` gate's `last_attempt + interval`) and is
                     // interruptible by the shipped `unpark` edges.
-                    std::thread::park_timeout(sampling_loop_park(last_attempt, interval, now));
+                    let after = Instant::now();
+                    std::thread::park_timeout(sampling_loop_park(last_attempt, interval, after));
                 }
             }
         })
@@ -1740,7 +1749,8 @@ fn spawn_lhm(
                     // `due` gate's `last_attempt + interval` - so the backoff ladder
                     // paces the loop exactly as the shipped tick did, and the
                     // `unpark` edges interrupt it.
-                    std::thread::park_timeout(sampling_loop_park(last_attempt, interval, now));
+                    let after = Instant::now();
+                    std::thread::park_timeout(sampling_loop_park(last_attempt, interval, after));
                 } else {
                     last_attempt = None;
                     std::thread::park();
@@ -1792,7 +1802,8 @@ fn spawn_hwinfo(
                     }
                     // WO-OPT02B: park to the loop's own next deadline; the shipped
                     // `unpark` edges interrupt it.
-                    std::thread::park_timeout(sampling_loop_park(last_attempt, interval, now));
+                    let after = Instant::now();
+                    std::thread::park_timeout(sampling_loop_park(last_attempt, interval, after));
                 } else {
                     last_attempt = None;
                     std::thread::park();
@@ -2047,6 +2058,9 @@ fn spawn_gpu(
                         sampling_interval(&cfg, consumers.load(Ordering::Relaxed), "gpu", full);
                     if due(last_attempt, interval, now) {
                         last_attempt = Some(now);
+                        provider.set_board_power_demand(
+                            consumers.load(Ordering::Relaxed) & GPU_BOARD_POWER_CONSUMER != 0,
+                        );
                         let result = sample(&mut provider, &cfg.gpu_provider);
                         match &result {
                             Ok(_) => failures = 0,
@@ -2059,7 +2073,8 @@ fn spawn_gpu(
                     // WO-OPT02B: park to the loop's own next deadline (the `due`
                     // gate's `last_attempt + interval`, backoff included); the
                     // shipped `unpark` edges interrupt it.
-                    std::thread::park_timeout(sampling_loop_park(last_attempt, interval, now));
+                    let after = Instant::now();
+                    std::thread::park_timeout(sampling_loop_park(last_attempt, interval, after));
                 } else {
                     last_attempt = None;
                     provider = gpu::Provider::new("off");
@@ -2193,6 +2208,7 @@ pub fn spawn(cfg: &Config, initial_consumers: u64) -> Telemetry {
         safe_mode_active: cfg.safe_mode,
         publish_dirty: true,
         last_publish: None,
+        last_sweep: None,
     };
     let coordinator_shutdown = Arc::clone(&shutdown);
     let coordinator = std::thread::Builder::new()
@@ -2240,7 +2256,11 @@ fn coordinator_run(worker: &mut Worker, shutdown: &AtomicBool) -> bool {
         if !worker.tick() {
             return false;
         }
-        let cfg = current_config(&worker.config);
+        let (_, cfg) = cached_request(
+            &worker.config,
+            &worker.config_generation,
+            &mut worker.request_cache,
+        );
         let consumers = worker.consumers.load(Ordering::Relaxed);
         std::thread::park_timeout(worker.park_bound(&cfg, consumers, Instant::now()));
     }
@@ -2438,6 +2458,7 @@ mod tests {
             safe_mode_active: false,
             publish_dirty: true,
             last_publish: None,
+            last_sweep: None,
         }
     }
 
@@ -2536,7 +2557,6 @@ mod tests {
                 ..Default::default()
             },
             2,
-            Instant::now(),
         );
         worker.apply_hang_update(
             hang::Update {
@@ -3150,6 +3170,33 @@ mod tests {
     }
 
     #[test]
+    fn rereading_hwinfo_does_not_extend_the_source_lifetime() {
+        let cfg = Config {
+            hwinfo_cpu_temp_sensor: "CPU".into(),
+            hwinfo_cpu_temp_reading: "Temperature".into(),
+            hwinfo_stale_after: Duration::from_secs(5),
+            ..Config::default()
+        };
+        let mut worker = test_worker(cfg.clone());
+        let received = Instant::now();
+        let at = SystemTime::now() - Duration::from_secs(4);
+        let sample = hwinfo::Sample {
+            cpu_temp_c: Some(67.0),
+            total_power_w: Some(300.0),
+            cpu_package_power_w: None,
+            gpu_board_power_w: None,
+            issues: Vec::new(),
+            sampled_at: at,
+        };
+        worker.apply_hwinfo(hwinfo::Selectors::default(), Ok(sample), received);
+        worker.lhm_cpu_temp = Metric::valid(62.0, SystemTime::now());
+        worker.apply_freshness(&cfg, received + Duration::from_secs(2));
+        assert!(worker.hwinfo_cpu_temp.stale);
+        assert_eq!(worker.hwinfo_readings[0].freshness, Freshness::Stale);
+        assert_eq!(worker.update.cpu_temp.value, 62.0);
+    }
+
+    #[test]
     fn hwinfo_freshness_duration_uses_monotonic_success_time() {
         let at = SystemTime::UNIX_EPOCH + Duration::from_secs(10);
         let started = Instant::now();
@@ -3238,7 +3285,10 @@ mod tests {
 
     #[test]
     fn consumer_rejoin_restores_full_cadence_on_the_next_scheduled_tick() {
-        let cfg = Config::default();
+        let cfg = Config {
+            headset_poll: Duration::from_secs(15),
+            ..Config::default()
+        };
         let full = cfg.headset_poll;
         let rejoin = Duration::from_secs(30);
         let samples = scheduled_samples(
@@ -3254,7 +3304,7 @@ mod tests {
         // every later gap is exactly the configured cadence.
         assert_eq!(samples.len(), 8, "0, 30, 45, 60, 75, 90, 105, 120 seconds");
         assert_eq!(samples[1], samples[0] + rejoin, "rejoin samples next tick");
-        for pair in samples[2..].windows(2) {
+        for pair in samples[1..].windows(2) {
             assert_eq!(pair[1] - pair[0], full, "full cadence resumes after rejoin");
         }
     }
@@ -3321,6 +3371,50 @@ mod tests {
             elapsed += TICK;
         }
         record
+    }
+
+    #[test]
+    fn partial_gpu_samples_publish_each_core_metric() {
+        let mut worker = test_worker(Config::default());
+        let at = SystemTime::UNIX_EPOCH;
+        for (temperature, power_w) in [
+            (Metric::valid(56.0, at), None),
+            (Metric::default(), Some(20.0)),
+        ] {
+            worker.apply_gpu(
+                Ok(gpu::Sample {
+                    backend: "test".into(),
+                    readings: Vec::new(),
+                    temperature,
+                    power_w,
+                    sampled_at: at,
+                }),
+                Instant::now(),
+            );
+            let rows = &worker.update.gpu_readings;
+            assert_eq!(rows.len(), 4);
+            assert!(rows
+                .iter()
+                .all(|row| row.availability == Availability::Unavailable
+                    && !row.has_value
+                    && row.sampled_at == Some(at)));
+        }
+        let mut rows = vec![Reading::current_number(
+            MetricKey::GPUUtilization,
+            ValueKind::Percent,
+            12.0,
+            "gpu:test",
+            at,
+        )];
+        fill_missing_core_gpu_readings(&mut rows, at);
+        assert_eq!(rows.len(), 4);
+        assert!(rows[0].has_value);
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row.key == MetricKey::GPUUtilization)
+                .count(),
+            1
+        );
     }
 
     #[test]
@@ -5010,6 +5104,34 @@ mod tests {
         );
     }
 
+    #[test]
+    fn parking_performance_discards_the_previous_sampling_window() {
+        let cfg = Config::default();
+        let mut worker = test_worker(cfg.clone());
+        let previous = Instant::now();
+        worker.performance_attempt = Some(previous);
+        worker.performance_success = Some(previous);
+        worker.performance_failures = 1;
+        worker.performance_readings.push(Reading::current_number(
+            MetricKey::DiskReadBytesPerSec,
+            ValueKind::ByteRate,
+            12.0,
+            "test",
+            SystemTime::UNIX_EPOCH,
+        ));
+        worker.set_provider("performance", true);
+        worker.poll_performance(&cfg, 0, previous + Duration::from_secs(10));
+        assert!(worker.performance_attempt.is_none());
+        assert!(worker.performance_success.is_none());
+        assert_eq!(worker.performance_failures, 0);
+        assert!(worker.performance_readings.is_empty());
+        assert!(worker
+            .update
+            .providers
+            .iter()
+            .all(|(name, _)| name != "performance"));
+    }
+
     /// P1+P2 (coordinator, gated set): connections, system battery,
     /// performance — with demand 0 the polls record no attempt (no
     /// `GetTcpTable2`, no `GetSystemPowerStatus`, no PDH open/collect) and
@@ -5331,6 +5453,7 @@ mod tests {
             safe_mode_active: cfg.safe_mode,
             publish_dirty: true,
             last_publish: None,
+            last_sweep: None,
         };
         assert!(
             worker.tick(),
@@ -5525,10 +5648,22 @@ mod tests {
             1,
             "U-12: sample failures grow the streak; success arms reset it"
         );
+        let (demand_gate, sampling_arms) = perf
+            .split_once("match self.performance.sample() {")
+            .expect("performance polling samples only after demand and cadence");
         assert_eq!(
-            perf.matches("self.performance_failures = 0;").count(),
+            sampling_arms
+                .matches("self.performance_failures = 0;")
+                .count(),
             2,
             "U-12: both success arms (`Some` and baseline `None`) reset the streak"
+        );
+        assert_eq!(
+            demand_gate
+                .matches("self.performance_failures = 0;")
+                .count(),
+            1,
+            "parking drops the previous sample and its failure streak"
         );
     }
 
@@ -5584,9 +5719,8 @@ mod tests {
         worker.net_attempt = Some(base);
         worker.controller_attempt = Some(base);
         worker.update.audio = Some(audio::AudioState {
-            volume_percent: 75.0,
-            mic_known: true,
-            mic_muted: false,
+            volume_percent: Some(75.0),
+            mic_muted: Some(false),
         });
         worker.update.audio_sampled_at = Some(at);
         worker.update.net = Some(netif::NetThroughput {
@@ -5918,10 +6052,7 @@ mod tests {
     #[test]
     fn presentmon_metrics_fresh_stale_unavailable_on_worker_silence() {
         let cfg = Config::default();
-        let bound = cfg
-            .presentmon_interval
-            .saturating_mul(3)
-            .max(Duration::from_secs(3));
+        let bound = Duration::from_secs(5);
         let mut worker = test_worker(cfg.clone());
         let game = |worker: &Worker| {
             [
@@ -5931,11 +6062,12 @@ mod tests {
                 worker.update.game.frame_time_ms,
             ]
         };
-        let update = |generation: u64, available: bool| presentmon::Update {
+        let update = |generation: u64, available: bool, last_frame: Instant| presentmon::Update {
             generation,
             available,
             game: GameStats {
                 active: true,
+                last_frame: Some(last_frame),
                 process_name: "game.exe".into(),
                 fps: Metric::valid(60.0, SystemTime::UNIX_EPOCH),
                 one_percent: Metric::valid(55.0, SystemTime::UNIX_EPOCH),
@@ -5946,14 +6078,14 @@ mod tests {
             ..Default::default()
         };
         let base = Instant::now();
-        worker.apply_presentmon_update(update(1, true), 1, base);
+        worker.apply_presentmon_update(update(1, true, base), 1);
         worker.apply_freshness(&cfg, base);
         let stamped = worker
             .presentmon_success
             .expect("(i) an accepted current-generation publication stamps the success");
         assert_eq!(
             stamped, base,
-            "(i) the stamp is the publication's own `now`"
+            "(i) the stamp comes from the worker's last frame"
         );
         assert!(
             game(&worker)
@@ -5963,12 +6095,16 @@ mod tests {
         );
         // (ii) a stale-generation publication is rejected, so it cannot advance the stamp: after
         // the provider's own silence bound the rows must read STALE, not fresh.
-        worker.apply_presentmon_update(update(2, true), 1, base + Duration::from_secs(1));
+        worker.apply_presentmon_update(update(2, true, base + Duration::from_secs(1)), 1);
         assert_eq!(
             worker.presentmon_success,
             Some(stamped),
             "(ii) a stale-generation publication never advances the stamp"
         );
+        worker.apply_freshness(&cfg, base + bound);
+        assert!(game(&worker)
+            .iter()
+            .all(|metric| metric.valid && !metric.stale));
         let silent = base + bound + Duration::from_secs(1);
         worker.apply_freshness(&cfg, silent);
         assert!(
@@ -5977,7 +6113,7 @@ mod tests {
         );
         // (iii) an `available: false` publication (park / no target / expired capture) that
         // carries fresh-looking values is NOT a success: it must not advance the stamp.
-        worker.apply_presentmon_update(update(1, false), 1, silent);
+        worker.apply_presentmon_update(update(1, false, silent), 1);
         assert_eq!(
             worker.presentmon_success,
             Some(stamped),
@@ -5998,7 +6134,7 @@ mod tests {
         );
         // (v) recovery: an accepted current-generation publication makes them fresh again.
         let recovered = expired + Duration::from_secs(1);
-        worker.apply_presentmon_update(update(1, true), 1, recovered);
+        worker.apply_presentmon_update(update(1, true, recovered), 1);
         assert_eq!(
             worker.presentmon_success,
             Some(recovered),
@@ -6261,7 +6397,7 @@ mod tests {
     #[test]
     fn telemetry_loops_park_to_their_own_deadlines_source_pin() {
         const PARK: &str =
-            "std::thread::park_timeout(sampling_loop_park(last_attempt, interval, now));";
+            "std::thread::park_timeout(sampling_loop_park(last_attempt, interval, after));";
         for fn_head in [
             "fn spawn_headset(",
             "fn spawn_lhm(",
@@ -6446,6 +6582,46 @@ mod tests {
     /// range 100..10000 ms) the frozen tree parks the whole interval. The cap is
     /// a WAKE bound only - the publish gate, the intervals, the TTLs and the
     /// publish-once contract stay exactly as shipped.
+    #[test]
+    fn coordinator_rearms_feed_check_after_a_quiet_tick() {
+        let cfg = Config {
+            safe_mode: true,
+            telemetry_interval: Duration::from_secs(10),
+            ..Config::default()
+        };
+        let mut worker = test_worker(cfg.clone());
+        let base = Instant::now();
+        worker.consumers.store(0, Ordering::Relaxed);
+        worker.safe_mode_active = true;
+        worker.publish_dirty = false;
+        worker.last_publish = Some(base - Duration::from_secs(1));
+
+        assert!(worker.tick());
+        assert_eq!(worker.last_publish, Some(base - Duration::from_secs(1)));
+        let quiet = worker.park_bound(&cfg, 0, base);
+        assert!(quiet > LOOP_MIN_PARK);
+        assert_eq!(worker.park_bound(&cfg, ALL_CONSUMERS, base), quiet);
+    }
+
+    #[test]
+    fn coordinator_stale_battery_no_longer_drives_the_park_after_a_tick() {
+        let cfg = Config::default();
+        let mut worker = test_worker(cfg.clone());
+        let base = Instant::now();
+        let battery = consumer_bit("system battery");
+        worker.consumers.store(battery, Ordering::Relaxed);
+        worker.publish_dirty = false;
+        worker.last_publish = Some(base);
+        worker.battery_attempt = Some(base);
+        worker.battery_success = Some(base - BATTERY_STALE * 2);
+        worker.update.system_battery.sampled_at = Some(SystemTime::UNIX_EPOCH);
+        worker.update.system_battery.freshness = Freshness::Current;
+
+        assert!(worker.tick());
+        assert_eq!(worker.update.system_battery.freshness, Freshness::Stale);
+        assert!(worker.park_bound(&cfg, battery, base) > LOOP_MIN_PARK);
+    }
+
     #[test]
     fn park_bound_caps_the_publish_wake_at_the_legal_ceiling() {
         let cfg = Config {
@@ -6698,6 +6874,7 @@ mod tests {
             safe_mode_active: false,
             publish_dirty: true,
             last_publish: None,
+            last_sweep: None,
         };
         let feeds = Feeds {
             worker,
@@ -6745,6 +6922,7 @@ mod tests {
                 game: GameStats {
                     active: true,
                     process_name: "synthetic.exe".into(),
+                    last_frame: Some(Instant::now()),
                     fps: Metric::valid(61.0, SystemTime::UNIX_EPOCH),
                     ..Default::default()
                 },

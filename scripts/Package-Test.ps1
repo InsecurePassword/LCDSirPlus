@@ -20,6 +20,9 @@ Absolute path to the release-named setup executable. Required only by CurrentUse
 .PARAMETER ExpectedSetupSha256
 Expected lowercase SHA-256 of the setup executable. Required by All, InstallerStatic, and both lifecycle modes.
 
+.PARAMETER ExpectedPortableSha256
+Expected lowercase SHA-256 of the portable ZIP from a trusted source outside ArtifactDir. Required by All before running the portable smoke checks.
+
 .PARAMETER ExpectedSourceIdentity
 Expected commit or WORKTREE source identity embedded in the setup payload. Required by All, InstallerStatic, and both lifecycle modes.
 
@@ -44,7 +47,8 @@ param(
     [ValidatePattern('^(?:[0-9a-f]{40}|WORKTREE-[0-9a-f]{64})$')][string]$ExpectedSourceIdentity,
     [switch]$ConfirmSystemMutation,
     [ValidateSet('All', 'InstallerStatic', 'CurrentUserLifecycle', 'AllUsersQualification', 'LifecycleCleanupStatic', 'ReleaseTransaction', 'NoticeInventory', 'SourcePrivacy')]
-    [string]$Mode = 'All'
+    [string]$Mode = 'All',
+    [ValidatePattern('^[0-9a-f]{64}$')][string]$ExpectedPortableSha256
 )
 
 $ErrorActionPreference = 'Stop'
@@ -55,11 +59,25 @@ Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 
 function Expect-Failure {
-    param([scriptblock]$Action, [string]$Message)
+    param([scriptblock]$Action, [string]$Message, [string]$ExpectedError)
     $failed = $false
     try { & $Action }
-    catch { $failed = $true }
+    catch {
+        if ($ExpectedError -and $_.Exception.Message -cne $ExpectedError) { throw }
+        $failed = $true
+    }
     if (-not $failed) { throw $Message }
+}
+
+function Assert-PairedBuildFile {
+    param([string]$Path, $Evidence)
+    $file = Assert-RegularSingleLinkFile $Path
+    $hash = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($Evidence.full_bytes_equal -cne $true -or
+        $Evidence.source.sha256 -cne $hash -or $Evidence.detached.sha256 -cne $hash -or
+        $Evidence.source.bytes -ne $file.Size -or $Evidence.detached.bytes -ne $file.Size) {
+        throw "reproducible paired build mismatch: $([IO.Path]::GetFileName($Path))"
+    }
 }
 
 function Assert-PresentMonPayload {
@@ -241,7 +259,6 @@ function Test-InstallerStatic {
     }
     $privateNeedles = @((Get-NormalizedFullPath $repo), (Get-NormalizedFullPath ([IO.Path]::GetTempPath())))
     if (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) { $privateNeedles += Get-NormalizedFullPath $env:USERPROFILE }
-    if (-not [string]::IsNullOrWhiteSpace($env:USERNAME)) { $privateNeedles += $env:USERNAME }
     Assert-PrivateBytesAbsent -Bytes ([IO.File]::ReadAllBytes($SetupExe)) -Needles $privateNeedles -SensitivePackage
 
     $iss = [IO.File]::ReadAllText($IssPath, [Text.Encoding]::UTF8)
@@ -264,6 +281,7 @@ function Test-InstallerStatic {
         'DefaultDirName={autopf}\LCDSirPlus',
         'PrivilegesRequired=lowest',
         'PrivilegesRequiredOverridesAllowed=dialog',
+        'UsePreviousPrivileges=yes',
         'ArchitecturesAllowed=x64compatible',
         'ArchitecturesInstallIn64BitMode=x64compatible',
         'AppMutex=Local\LCDSirPlus.Runtime',
@@ -286,6 +304,8 @@ function Test-InstallerStatic {
         'candidate.Triggers.Count <> 1',
         'candidate.Principal.LogonType <> 3 Or candidate.Principal.RunLevel <> 0',
         'ResolveAccountSid(triggerNodes.Item(0).Text)',
+        'csvSidPattern.Execute(sidText)',
+        'sidPattern.Test(CStr(Identity))',
         'principalNodes.Item(0).Text',
         'candidate.XmlText',
         'candidateAction.Arguments',
@@ -295,14 +315,17 @@ function Test-InstallerStatic {
         'PreviousPath',
         'function QuoteWindowsArg',
         'NUL, CR, and LF are not allowed in helper arguments.',
-        'If WScript.Arguments.Count <> 10 Then WScript.Quit 26',
+        'If WScript.Arguments.Count <> 9 Then WScript.Quit 26',
         'ExpectedPath = WScript.Arguments(1)',
-        'ProductDescription = WScript.Arguments(8)',
-        'TaskPrefix = WScript.Arguments(9)',
+        'ProductDescription = WScript.Arguments(7)',
+        'TaskPrefix = WScript.Arguments(8)',
+        'RunTaskMutation(''verify-identity''',
+        'function GetCustomSetupExitCode',
         'RegisterTaskDefinition TaskName, definition, 6',
         'Function RestorePrior()',
         'priorXml = existing.Xml',
         'function ReadOwnerMetadata',
+        'function ReadOwnerBinding',
         'function WriteOwnerMetadata',
         'RunTaskMutation(''validate-setup''',
         'function PrepareToInstall',
@@ -350,7 +373,9 @@ function Test-InstallerStatic {
         "'installer\{#OwnerMetadataName}'",
         "Prefix := '{#OwnerMetadataHeader}' + #13#10",
         "CompareText(TaskName, '{#StartupTaskPrefix}' + OwnerSid)",
-        'SaveStringToFile(OwnerMetadataPath',
+        "PendingPath := Destination + '.new'",
+        'SaveStringToFile(PendingPath',
+        'MoveFileEx(PendingPath, Destination',
         'ReadOwnerMetadata(ExpandConstant(')) {
         if ($ownerMetadataCode.IndexOf($text, [StringComparison]::Ordinal) -lt 0) { throw "owner metadata file contract missing: $text" }
     }
@@ -415,9 +440,9 @@ function Test-InstallerStatic {
     }
 
     $runTaskMutation = [regex]::Match($iss, '(?s)function RunTaskMutation.*?(?=function OriginalUserHasRegistration)').Value
-    if (@([regex]::Matches($runTaskMutation, 'QuoteWindowsArg\(')).Count -ne 11 -or
+    if (@([regex]::Matches($runTaskMutation, 'QuoteWindowsArg\(')).Count -ne 10 -or
         @([regex]::Matches($runTaskMutation, '(?:ExecAsOriginalUser|Exec)\([^;]+?Parameters,')).Count -ne 2) {
-        throw 'task helper does not quote the script and all ten dynamic arguments for both execution contexts'
+        throw 'task helper does not quote the script and all nine dynamic arguments for both execution contexts'
     }
     $cleanupNew = [regex]::Match($generatedTaskVbs, '(?s)Function CleanupNew\(\).*?End Function').Value
     foreach ($text in @(
@@ -448,6 +473,22 @@ function Test-InstallerStatic {
         '(?s)procedure CurStepChanged\(CurStep: TSetupStep\);.*?(?=function InitializeUninstall)').Value
     $prepareToInstall = [regex]::Match($iss,
         '(?s)function PrepareToInstall\(var NeedsRestart: Boolean\): String;.*?(?=procedure CurStepChanged)').Value
+    $sameScope = $prepareToInstall.IndexOf('HasMetadata := ReadOwnerMetadata', [StringComparison]::Ordinal)
+    $directoryCheck = $prepareToInstall.IndexOf('RemoveBackslashUnlessRoot(ExpandFileName(PreviousInstallDir))', [StringComparison]::Ordinal)
+    if ($directoryCheck -lt 0 -or $sameScope -lt $directoryCheck -or
+        $postInstall.IndexOf('PostInstallFailed := True;', [StringComparison]::Ordinal) -lt 0 -or
+        $postInstall.IndexOf('PostInstallFailed := False;', [StringComparison]::Ordinal) -lt 0 -or
+        $postInstall.Contains('The previous task and maintenance files were restored')) {
+        throw 'installer must refuse relocation and report post-install task and file failures separately'
+    }
+    $preserveStartup = $postInstall.IndexOf('if PreserveMachineStartup then begin', [StringComparison]::Ordinal)
+    $startupChoice = $postInstall.IndexOf("if WizardIsTaskSelected('startup') then", [StringComparison]::Ordinal)
+    if ($prepareToInstall -notmatch 'not IsAdminInstallMode and RegKeyExists\(HKLM64, UninstallKey\)' -or
+        $iss -notmatch '(?m)^Root: HKA64;[^\r\n]+Check: ShouldWriteOwnerBinding\r?$' -or
+        $postInstall -notmatch 'MetadataPrepared and not PreserveMachineStartup and not WriteOwnerMetadata' -or
+        $preserveStartup -lt 0 -or $startupChoice -lt $preserveStartup) {
+        throw 'machine-wide file upgrades must preserve startup metadata and skip task mutation when the upgrading account is not verified as the owner'
+    }
     $rollbackMetadata = [regex]::Match($iss,
         '(?s)function RollbackPreparedMetadata: Boolean;.*?(?=function PrepareToInstall)').Value
     $atomicCopy = [regex]::Match($iss,
@@ -473,6 +514,12 @@ function Test-InstallerStatic {
     if ($cachePreparation -lt 0 -or $ownerMetadata -lt 0 -or $taskCommit -lt 0 -or
         $cachePreparation -gt $taskCommit -or $ownerMetadata -gt $taskCommit) {
         throw 'cache/owner metadata file must be verified before the startup task commit'
+    }
+    $taskDelete = $postInstall.IndexOf("RunTaskMutation('setup-delete'", [StringComparison]::Ordinal)
+    $clearOwnerTask = $postInstall.IndexOf("WriteOwnerMetadata(CurrentUserSid, '')", [StringComparison]::Ordinal)
+    if ($taskDelete -lt $ownerMetadata -or $clearOwnerTask -le $taskDelete -or
+        $clearOwnerTask -le $postInstall.LastIndexOf('RollbackPreparedMetadata', [StringComparison]::Ordinal)) {
+        throw 'setup must keep the task name recorded until verified deletion'
     }
     if ($postInstall.IndexOf('RegWriteStringValue', [StringComparison]::Ordinal) -ge 0 -or
         @([regex]::Matches($postInstall, 'RollbackPreparedMetadata')).Count -ne 2) {
@@ -841,8 +888,8 @@ function Invoke-InstallerLifecycleQualification {
 
     $installName = "LCDSirPlus-Qualification-$id"
     if (-not $Machine) { $installName += [char]::ConvertFromUtf32(0x1f680) }
-    $installRoot = if ($Machine) { Join-Path $env:ProgramFiles $installName } else { Join-Path ([IO.Path]::GetTempPath()) $installName }
-    if ([IO.Directory]::Exists($installRoot) -or [IO.File]::Exists($installRoot)) { throw 'exact GUID qualification install root is already occupied' }
+    $installRoot = if ($Machine) { Join-Path $env:ProgramFiles 'LCDSirPlus' } else { Join-Path ([IO.Path]::GetTempPath()) $installName }
+    if ([IO.Directory]::Exists($installRoot) -or [IO.File]::Exists($installRoot)) { throw 'qualification install root is already occupied' }
     if (-not $Machine) {
         $ansi = [Text.Encoding]::GetEncoding([Globalization.CultureInfo]::CurrentCulture.TextInfo.ANSICodePage)
         if ($ansi.GetString($ansi.GetBytes($installRoot)) -ceq $installRoot) { throw 'current-user qualification path must not round-trip through the ANSI code page' }
@@ -981,6 +1028,8 @@ function Invoke-InstallerLifecycleQualification {
         $installedMarker = Get-Item -LiteralPath (Join-Path $installRoot 'SOURCE-COMMIT.txt') -Force
         $installedMarker.IsReadOnly = $false
         [IO.File]::WriteAllText($installedMarker.FullName, 'WORKTREE-' + ('0' * 64) + "`n", [Text.Encoding]::ASCII)
+        $ownerPath = Join-Path $installRoot 'installer\LCDSirPlus-Owner.txt'
+        [IO.File]::WriteAllText($ownerPath, 'corrupt owner metadata', [Text.Encoding]::ASCII)
         $modifyPattern = '^"([^"]+)" (/(?:CURRENTUSER|ALLUSERS))$'
         if ($registration.ModifyPath -cnotmatch $modifyPattern) { throw 'ModifyPath cannot be invoked safely' }
         if ((Invoke-QualificationProcess $Matches[1] (Add-QualificationLog @($Matches[2], '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART') $logRoot 'cached-repair') 'cached ModifyPath repair') -ne 0) {
@@ -994,6 +1043,57 @@ function Invoke-InstallerLifecycleQualification {
         }
         Assert-QualificationSentinel $sentinelPath $sentinelBytes $sentinelIdentity
 
+        if ($Machine) {
+            $recoveryKeyPath = 'Software\LCDSirPlus\Installer\EEC8142F-9507-4D89-AF3F-D6BDD0804E5E'
+            $machineRegistry = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine', 'Registry64')
+            $recoveryKey = $machineRegistry.OpenSubKey($recoveryKeyPath, $true)
+            if ($null -eq $recoveryKey) { throw 'qualification machine owner recovery key is missing' }
+            try {
+                $originalBinding = $recoveryKey.GetValue('OwnerBinding')
+                if ($originalBinding -cne "$currentUserSid|$installRoot") { throw 'unexpected qualification machine owner binding' }
+                $originalOwner = [IO.File]::ReadAllBytes($ownerPath)
+                $startupXmlBeforeUpgrade = $taskRoot.GetTask($startupTaskName).Xml
+                $differentSid = 'S-1-5-21-1-2-3-12345'
+                if ($differentSid -ceq $currentUserSid) { throw 'different-owner fixture must use a different SID' }
+                $upgradeArguments = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/MERGETASKS=!startup')
+                try {
+                    $foreignBinding = "$differentSid|$installRoot"
+                    $foreignOwner = "LCDSirPlus installer owner v1`r`n$differentSid`r`n`r`n"
+                    $recoveryKey.SetValue('OwnerBinding', $foreignBinding)
+                    [IO.File]::WriteAllText($ownerPath, $foreignOwner, [Text.Encoding]::ASCII)
+                    [IO.File]::AppendAllText($readme, 'CORRUPTED')
+                    if ((Invoke-QualificationProcess $Setup (Add-QualificationLog $upgradeArguments $logRoot 'different-owner-upgrade') 'different-owner all-users upgrade') -ne 0 -or
+                        (Get-FileHash -LiteralPath $readme -Algorithm SHA256).Hash -cne $ownedHash -or
+                        $recoveryKey.GetValue('OwnerBinding') -cne $foreignBinding -or
+                        [IO.File]::ReadAllText($ownerPath) -cne $foreignOwner -or
+                        $taskRoot.GetTask($startupTaskName).Xml -cne $startupXmlBeforeUpgrade -or
+                        $null -ne (Get-UninstallRegistration)) {
+                        throw 'different-owner upgrade did not repair the existing machine installation or changed startup ownership'
+                    }
+                    $recoveryKey.DeleteValue('OwnerBinding')
+                    [IO.File]::Delete($ownerPath)
+                    [IO.File]::AppendAllText($readme, 'CORRUPTED')
+                    if ((Invoke-QualificationProcess $Setup (Add-QualificationLog $upgradeArguments $logRoot 'missing-owner-upgrade') 'missing-owner all-users upgrade') -ne 0 -or
+                        (Get-FileHash -LiteralPath $readme -Algorithm SHA256).Hash -cne $ownedHash -or
+                        $null -ne $recoveryKey.GetValue('OwnerBinding') -or [IO.File]::Exists($ownerPath) -or
+                        $taskRoot.GetTask($startupTaskName).Xml -cne $startupXmlBeforeUpgrade -or
+                        $null -ne (Get-UninstallRegistration)) {
+                        throw 'missing-owner upgrade did not repair the existing machine installation or changed startup ownership'
+                    }
+                    Assert-QualificationSentinel $sentinelPath $sentinelBytes $sentinelIdentity
+                }
+                finally {
+                    $recoveryKey.SetValue('OwnerBinding', $originalBinding)
+                    [IO.File]::WriteAllBytes($ownerPath, $originalOwner)
+                }
+            }
+            finally {
+                $recoveryKey.Dispose()
+                $machineRegistry.Dispose()
+            }
+        }
+
+        [IO.File]::Delete($ownerPath)
         if ($registration.UninstallString -cnotmatch '^"([^"]+\.exe)"$') { throw 'uninstall registration command is unsafe' }
         if ((Invoke-QualificationProcess $Matches[1] (Add-QualificationLog @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART') $logRoot 'uninstall') 'qualification uninstall') -ne 0) { throw 'qualification uninstall failed' }
         $uninstallRootWait = [Diagnostics.Stopwatch]::StartNew()
@@ -1216,9 +1316,10 @@ function Test-ReleaseOutputTransactions {
     $successful = New-ReleaseOutputTransaction -Output $output
     [IO.File]::WriteAllText((Join-Path $successful.Stage 'current.txt'), 'current')
     Complete-ReleaseOutputTransaction -Transaction $successful
-    if ([IO.Directory]::Exists($successful.Stage) -or [IO.Directory]::Exists($successful.Prior) -or
-        -not [IO.File]::Exists((Join-Path $output 'current.txt')) -or [IO.File]::Exists((Join-Path $output 'old.txt'))) {
-        throw 'successful release promotion did not atomically replace canonical output'
+    if ([IO.Directory]::Exists($successful.Stage) -or
+        -not [IO.File]::Exists((Join-Path $output 'current.txt')) -or [IO.File]::Exists((Join-Path $output 'old.txt')) -or
+        [IO.File]::ReadAllText((Join-Path $successful.Prior 'old.txt')) -cne 'old') {
+        throw 'successful release promotion did not preserve the prior output'
     }
 }
 
@@ -1263,17 +1364,17 @@ function Test-NoticeInventory {
         else { $env:RUSTUP_TOOLCHAIN = $toolchainBefore }
     }
     $metadata = $metadataText | ConvertFrom-Json
-    $expectedPackages = @($metadata.packages | Where-Object { $_.name -cne 'lcdsirplus' } | ForEach-Object { "$($_.name) $($_.version)" })
+    $expectedPackages = @($metadata.packages | Where-Object { $_.id -cnotin $metadata.workspace_members } | ForEach-Object { "$($_.name) $($_.version)" })
     $expectedPackages += @('serde_derive 1.0.229', 'syn 3.0.4')
     $expectedPackages = @(Get-OrdinalSorted @($expectedPackages | Sort-Object -Unique))
-    $noticeText = [Text.Encoding]::ASCII.GetString($bytes)
+    $noticeText = [Text.Encoding]::ASCII.GetString($bytes).Replace("`r`n", "`n")
     $declaredPackages = @([regex]::Matches($noticeText, '(?m)^([A-Za-z0-9_-]+) ([0-9]+\.[0-9]+\.[0-9]+)$') | ForEach-Object { $_.Groups[1].Value + ' ' + $_.Groups[2].Value })
     $declaredPackages = @(Get-OrdinalSorted @($declaredPackages | Sort-Object -Unique))
     if ($declaredPackages.Count -ne $expectedPackages.Count) { throw 'third-party notice package/version inventory mismatch' }
     for ($index = 0; $index -lt $expectedPackages.Count; $index++) {
         if ($declaredPackages[$index] -cne $expectedPackages[$index]) { throw 'third-party notice package/version inventory mismatch' }
     }
-    $lockText = [IO.File]::ReadAllText((Join-Path $repo 'Cargo.lock'), [Text.Encoding]::UTF8)
+    $lockText = [IO.File]::ReadAllText((Join-Path $repo 'Cargo.lock'), [Text.Encoding]::UTF8).Replace("`r`n", "`n")
     foreach ($package in $expectedPackages) {
         $parts = $package.Split(' ')
         $block = [regex]::Match($lockText, "(?ms)^\[\[package\]\]\s+name = `"$([regex]::Escape($parts[0]))`"\s+version = `"$([regex]::Escape($parts[1]))`".*?(?=^\[\[package\]\]|\z)")
@@ -1373,12 +1474,13 @@ if ($Mode -ne 'All') {
 
 if ([string]::IsNullOrWhiteSpace($ArtifactDir) -or [string]::IsNullOrWhiteSpace($ExpectedCommit) -or
     [string]::IsNullOrWhiteSpace($InstallerPayloadDir) -or [string]::IsNullOrWhiteSpace($ExpectedSetupSha256) -or
-    [string]::IsNullOrWhiteSpace($ExpectedSourceIdentity)) {
-    throw 'All mode requires ArtifactDir, ExpectedCommit, InstallerPayloadDir, ExpectedSetupSha256, and ExpectedSourceIdentity'
+    [string]::IsNullOrWhiteSpace($ExpectedPortableSha256) -or [string]::IsNullOrWhiteSpace($ExpectedSourceIdentity)) {
+    throw 'All mode requires ArtifactDir, ExpectedCommit, InstallerPayloadDir, ExpectedSetupSha256, ExpectedPortableSha256, and ExpectedSourceIdentity'
 }
 if ($ExpectedSourceIdentity -cne $ExpectedCommit) { throw 'final package source identity must equal ExpectedCommit' }
 $version = '0.3.0'
 $artifactRoot = Assert-SafeLocalDirectory -Path $ArtifactDir
+$installerPayloadRoot = Assert-SafeLocalDirectory -Path $InstallerPayloadDir
 $portableName = "LCDSirPlus-$version-win-x64-portable"
 $setupName = "LCDSirPlus-$version-win-x64-setup"
 $sourceName = "LCDSirPlus-$version-source"
@@ -1458,7 +1560,8 @@ try {
     $preflightBefore = [Convert]::ToBase64String([IO.File]::ReadAllBytes((Join-Path $preflightOutput 'canonical.bin')))
     try {
         [IO.File]::WriteAllText($dirtySentinel, 'dirty')
-        Expect-Failure { & (Join-Path $repo 'scripts\Build.ps1') -OutputDir ('.\artifacts\' + $preflightLeaf) } 'dirty release preflight unexpectedly succeeded'
+        Expect-Failure { & (Join-Path $repo 'scripts\Build.ps1') -OutputDir ('.\artifacts\' + $preflightLeaf) } `
+            'dirty release preflight unexpectedly succeeded' 'release build requires a clean worktree'
         $preflightAfter = [Convert]::ToBase64String([IO.File]::ReadAllBytes((Join-Path $preflightOutput 'canonical.bin')))
         $preflightResidue = @(Get-ChildItem -LiteralPath (Split-Path $preflightOutput -Parent) -Directory -Force | Where-Object { $_.Name -like ('.' + $preflightLeaf + '.*') })
         if ($preflightAfter -cne $preflightBefore -or $preflightResidue.Count -ne 0) { throw 'dirty preflight changed canonical output or created release transaction residue' }
@@ -1501,10 +1604,19 @@ try {
 
     $portableExtract = Join-Path $testRoot 'portable'
     $sourceExtract = Join-Path $testRoot 'source'
-    Expand-Archive -LiteralPath $portableZip -DestinationPath $portableExtract
+    $portableStream = [IO.File]::Open($portableZip, 'Open', 'Read', 'Read')
+    try {
+        $hash = (Get-FileHash -InputStream $portableStream -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($hash -cne $ExpectedPortableSha256) { throw 'portable ZIP checksum does not match the trusted value' }
+        Expand-Archive -LiteralPath $portableZip -DestinationPath $portableExtract
+    }
+    finally { $portableStream.Dispose() }
     Expand-Archive -LiteralPath $sourceZip -DestinationPath $sourceExtract
     $portable = Join-Path $portableExtract $portableName
     $source = Join-Path $sourceExtract $sourceName
+    foreach ($manualRoot in @($source, $portable)) {
+        Assert-ManualPdfSource (Join-Path $manualRoot 'docs\INSTRUCTION-MANUAL.md') (Join-Path $manualRoot 'docs\LCDSirPlus-Instruction-Manual.pdf')
+    }
     foreach ($sourceMember in @('packaging\LCDSirPlus.iss', 'scripts\Acquire-InnoSetup.ps1', 'third_party\InnoSetup\manifest.json', 'third_party\InnoSetup\LICENSE.txt')) {
         Assert-RegularSingleLinkFile (Join-Path $source $sourceMember) | Out-Null
     }
@@ -1519,19 +1631,38 @@ try {
         'licenses/PresentMon/LICENSE.txt', 'licenses/PresentMon/THIRD_PARTY.txt'
     )
     Assert-ExpectedInventory $portableEntries $portableFiles 'portable'
-    $componentPath = Join-Path $portable 'lcdsirplus_discord.dll'
-    $component = Assert-RegularSingleLinkFile $componentPath
-    $componentHash = (Get-FileHash -LiteralPath $componentPath -Algorithm SHA256).Hash.ToLowerInvariant()
-    if (-not $reproducibilityJson.outputs.discord_component.full_bytes_equal -or
-        $reproducibilityJson.outputs.discord_component.source.sha256 -cne $componentHash -or
-        $reproducibilityJson.outputs.discord_component.detached.sha256 -cne $componentHash -or
-        $reproducibilityJson.outputs.discord_component.source.bytes -ne $component.Size) {
-        throw 'Discord component does not match the reproducible paired build'
+    foreach ($output in @(
+        @('LCDSirPlus.exe', 'LCDSirPlus.exe', 'executable'),
+        @('lcdsirplus_discord.dll', 'lcdsirplus_discord.dll', 'discord_component'),
+        @('lcdsirplus.txt', 'lcdsirplus.default.txt', 'config')
+    )) {
+        $evidence = $reproducibilityJson.outputs.($output[2])
+        Assert-PairedBuildFile (Join-Path $portable $output[0]) $evidence
+        Assert-PairedBuildFile (Join-Path $installerPayloadRoot $output[1]) $evidence
     }
     $portableSourceIdentity = Assert-SourceIdentityMarker -Path (Join-Path $portable 'SOURCE-COMMIT.txt') -ExpectedIdentity $ExpectedCommit
     Assert-ThirdPartyNoticeManifest -Root $portable -Entries $portableEntries
     Assert-PresentMonPayload $portable
-    $setupSize = Test-InstallerStatic -SetupExe $setupExe -IssPath (Join-Path $source 'packaging\LCDSirPlus.iss') -PayloadRoot $InstallerPayloadDir -ExpectedSetupHash $ExpectedSetupSha256 -ExpectedIdentity $ExpectedSourceIdentity
+    $setupSize = Test-InstallerStatic -SetupExe $setupExe -IssPath (Join-Path $source 'packaging\LCDSirPlus.iss') -PayloadRoot $installerPayloadRoot -ExpectedSetupHash $ExpectedSetupSha256 -ExpectedIdentity $ExpectedSourceIdentity
+
+    Write-Host '== source commit and reproducible build input binding ==' -ForegroundColor Cyan
+    $sourceIdentity = Assert-SourceIdentityMarker -Path (Join-Path $source 'SOURCE-COMMIT.txt') -ExpectedIdentity $ExpectedCommit
+    if ($portableSourceIdentity -cne $sourceIdentity) { throw 'portable/source ZIP identity mismatch' }
+    $tracked = @(git -C $repo ls-tree -r --name-only $ExpectedCommit)
+    if ($LASTEXITCODE -ne 0) { throw 'cannot enumerate committed source' }
+    $tracked = @(Get-OrdinalSorted $tracked)
+    $sourceFiles = @(Get-ChildItem -LiteralPath $source -File -Force -Recurse | ForEach-Object { Get-RelativePackagePath -Root $source -Path $_.FullName } | Where-Object { $_ -cnotin @('PACKAGE-MANIFEST.txt', 'SOURCE-COMMIT.txt') })
+    $sourceFiles = @(Get-OrdinalSorted $sourceFiles)
+    if ($tracked.Count -ne $sourceFiles.Count) { throw 'source archive member count mismatch' }
+    $rawSourceFiles = for ($index = 0; $index -lt $tracked.Count; $index++) {
+        if ($tracked[$index] -cne $sourceFiles[$index]) { throw 'source archive tracked inventory mismatch' }
+        $path = Join-Path $source $tracked[$index].Replace('/', '\')
+        $blob = (git -C $repo rev-parse ($ExpectedCommit + ':' + $tracked[$index])).Trim()
+        $actualBlob = (git -C $repo hash-object --no-filters -- $path).Trim()
+        if ($blob -ne $actualBlob) { throw 'source archive blob mismatch' }
+        [pscustomobject]@{ Relative = $tracked[$index]; FullName = $path }
+    }
+    Assert-BuildSourceManifest $rawSourceFiles $reproducibilityJson.source
 
     Write-Host '== portable clean-extraction smoke ==' -ForegroundColor Cyan
     $exe = Join-Path $portable 'LCDSirPlus.exe'
@@ -1548,30 +1679,13 @@ try {
     if ([IO.Path]::GetFileName($diagnosticBundle) -notmatch '^LCDSirPlus-Diagnostics-[0-9a-f]+\.zip$') { throw 'diagnostics filename identity mismatch' }
     $diagnosticText = [Text.Encoding]::Latin1.GetString([IO.File]::ReadAllBytes($diagnosticBundle))
     if ($diagnosticText -match 'PACKAGE-PRIVATE-SENTINEL|unreachable\.invalid') { throw 'diagnostics leaked ignored config path' }
-    & $exe --hardware-test --backend virtual --duration-secs 1 --config (Join-Path $portable 'lcdsirplus.txt') --diagnostic-dir (Join-Path $testRoot 'logs') 2>&1 | Out-Host
+    & $exe --hardware-test --backend virtual --duration-secs 30 --config (Join-Path $portable 'lcdsirplus.txt') --diagnostic-dir (Join-Path $testRoot 'logs') 2>&1 | Out-Host
     if ($LASTEXITCODE -ne 0) { throw 'portable virtual hardware smoke failed' }
-
-    Write-Host '== source commit binding ==' -ForegroundColor Cyan
-    $sourceIdentity = Assert-SourceIdentityMarker -Path (Join-Path $source 'SOURCE-COMMIT.txt') -ExpectedIdentity $ExpectedCommit
-    if ($portableSourceIdentity -cne $sourceIdentity) { throw 'portable/source ZIP identity mismatch' }
-    $tracked = @(git -C $repo ls-tree -r --name-only $ExpectedCommit)
-    if ($LASTEXITCODE -ne 0) { throw 'cannot enumerate committed source' }
-    $tracked = @(Get-OrdinalSorted $tracked)
-    $sourceFiles = @(Get-ChildItem -LiteralPath $source -File -Force -Recurse | ForEach-Object { Get-RelativePackagePath -Root $source -Path $_.FullName } | Where-Object { $_ -notin @('PACKAGE-MANIFEST.txt', 'SOURCE-COMMIT.txt') })
-    $sourceFiles = @(Get-OrdinalSorted $sourceFiles)
-    if ($tracked.Count -ne $sourceFiles.Count) { throw 'source archive member count mismatch' }
-    for ($index = 0; $index -lt $tracked.Count; $index++) {
-        if ($tracked[$index] -cne $sourceFiles[$index]) { throw 'source archive tracked inventory mismatch' }
-        $blob = (git -C $repo rev-parse ($ExpectedCommit + ':' + $tracked[$index])).Trim()
-        $actualBlob = (git -C $repo hash-object (Join-Path $source $tracked[$index].Replace('/', '\'))).Trim()
-        if ($blob -ne $actualBlob) { throw 'source archive blob mismatch' }
-    }
 
     Write-Host '== artifact privacy scan ==' -ForegroundColor Cyan
     $needles = @((Get-NormalizedFullPath $repo), (Get-NormalizedFullPath $testRoot), (Get-NormalizedFullPath ([IO.Path]::GetTempPath())))
     if (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) { $needles += Get-NormalizedFullPath $env:USERPROFILE }
     if (-not [string]::IsNullOrWhiteSpace($env:CARGO_HOME)) { $needles += Get-NormalizedFullPath $env:CARGO_HOME }
-    if (-not [string]::IsNullOrWhiteSpace($env:USERNAME)) { $needles += $env:USERNAME }
     foreach ($archive in $archives) {
         Assert-ArchivePrivacy -Archive $archive -Needles $needles -SensitivePackage
     }

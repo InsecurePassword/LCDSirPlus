@@ -4,13 +4,15 @@
 //! and file/line diagnostics as the original Go implementation.
 
 use std::collections::HashMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::config::{
     parse_processor_list, validate, validate_config_string, Config, FileSignature,
-    MAX_CONFIG_AGGREGATE_BYTES, MAX_CONFIG_FILES, MAX_CONFIG_INCLUDE_DIRECTIVES, MAX_CONFIG_LINES,
-    MAX_CONFIG_LIST_ITEMS, MAX_CONFIG_STRING_BYTES, MAX_CONFIG_TOKEN_BYTES, MAX_INCLUDES,
+    DEFAULT_HEADSET_POLL, DEFAULT_HEADSET_STALE_AFTER, MAX_CONFIG_AGGREGATE_BYTES,
+    MAX_CONFIG_FILES, MAX_CONFIG_INCLUDE_DIRECTIVES, MAX_CONFIG_LINES, MAX_CONFIG_LIST_ITEMS,
+    MAX_CONFIG_STRING_BYTES, MAX_CONFIG_TOKEN_BYTES, MAX_INCLUDES,
 };
 
 #[cfg(test)]
@@ -37,6 +39,17 @@ impl std::fmt::Display for ParseError {
 }
 
 impl std::error::Error for ParseError {}
+
+impl ParseError {
+    pub fn watch_dependency(&self) -> bool {
+        // These guards reject the include graph before looking at the named
+        // child. Only changes to the consumed graph can repair the rejection.
+        !self.message.starts_with("include depth exceeds ")
+            && !self
+                .message
+                .starts_with("config file count exceeds limit of ")
+    }
+}
 
 #[derive(Debug)]
 pub struct LoadedConfig {
@@ -173,12 +186,16 @@ impl ParseContext {
                 message: format!("config file count exceeds limit of {}", MAX_CONFIG_FILES),
             });
         }
-        let raw = std::fs::read(path).map_err(|e| ParseError {
+        let remaining = MAX_CONFIG_AGGREGATE_BYTES - self.total_bytes;
+        let raw = read_config_prefix(path, remaining).map_err(|e| ParseError {
             file: path.display().to_string(),
             line: 0,
             message: format!("cannot read configuration: {}", e),
         })?;
-        if self.total_bytes + raw.len() > MAX_CONFIG_AGGREGATE_BYTES {
+        if raw.len() > remaining {
+            if let Some(signature) = FileSignature::over_limit(path, remaining) {
+                self.signatures.push((path.to_path_buf(), signature));
+            }
             return Err(ParseError {
                 file: path.display().to_string(),
                 line: 0,
@@ -189,11 +206,6 @@ impl ParseContext {
             });
         }
         self.total_bytes += raw.len();
-        let text = std::str::from_utf8(&raw).map_err(|_| ParseError {
-            file: path.display().to_string(),
-            line: 0,
-            message: "configuration must be valid UTF-8".into(),
-        })?;
         self.files.push(path.to_path_buf());
         // WO-OPT01 (C1): the signature is produced from `raw`, the very bytes this
         // parse is about to hand to the line parser, so "read bytes" and
@@ -202,6 +214,11 @@ impl ParseContext {
         if let Some(signature) = FileSignature::of_bytes(path, &raw) {
             self.signatures.push((path.to_path_buf(), signature));
         }
+        let text = std::str::from_utf8(&raw).map_err(|_| ParseError {
+            file: path.display().to_string(),
+            line: 0,
+            message: "configuration must be valid UTF-8".into(),
+        })?;
         self.stack.push(key.clone());
         let source = path.display().to_string();
         self.parse_lines(&source, text, depth, false)?;
@@ -409,7 +426,15 @@ impl ParseContext {
                 if v.is_empty() {
                     return Err(format!("{} requires at least one module", key));
                 }
-                cfg.slots[i as usize] = v.iter().map(|s| s.to_uppercase()).collect();
+                let mut modules: Vec<_> = v
+                    .iter()
+                    .map(|module| module.to_uppercase())
+                    .filter(|module| !matches!(module.as_str(), "ALERTS" | "BOTTLENECK"))
+                    .collect();
+                if modules.is_empty() {
+                    modules.push("CLOCK".into());
+                }
+                cfg.slots[i as usize] = modules;
             }
             "ccd_source" => cfg.ccd_source = lower_one(v)?,
             "ccd_cache_processors" => {
@@ -480,11 +505,38 @@ impl ParseContext {
             "presentmon_exclude" => cfg.presentmon_exclude = v.to_vec(),
             "stutter_threshold_ms" => cfg.stutter_threshold_ms = floatv(v)?,
             "headset_enabled" => cfg.headset_enabled = boolv(v)?,
-            "headset_poll_ms" => cfg.headset_poll = ms_auto(v, Duration::from_secs(15))?,
+            "headset_poll_ms" => cfg.headset_poll = ms_auto(v, DEFAULT_HEADSET_POLL)?,
             "headset_query_timeout_ms" => {
                 cfg.headset_query_timeout = ms_auto(v, Duration::from_millis(1200))?;
             }
-            "headset_stale_ms" => cfg.headset_stale_after = ms_auto(v, Duration::from_secs(45))?,
+            "headset_stale_ms" => {
+                cfg.headset_stale_after = ms_auto(v, DEFAULT_HEADSET_STALE_AFTER)?
+            }
+            // Older profiles can retain the removed alert/bottleneck controls.
+            "warning"
+            | "temperature_warning_enabled"
+            | "memory_warning_enabled"
+            | "headset_estimate_hours" => {
+                boolv(v)?;
+            }
+            "headset_warn_percent" | "headset_critical_percent" => {
+                intv(v)?;
+            }
+            "critical_alert_linger_ms" | "bottleneck_sustain_ms" => {
+                msv(v)?;
+            }
+            "cpu_temp_warning"
+            | "cpu_temp_critical"
+            | "gpu_temp_warning"
+            | "gpu_temp_critical"
+            | "memory_warning"
+            | "vmem_warning"
+            | "bottleneck_cpu_percent"
+            | "bottleneck_gpu_percent"
+            | "bottleneck_memory_percent"
+            | "bottleneck_disk_mbps" => {
+                floatv(v)?;
+            }
             "controller_enabled" => cfg.controller_enabled = boolv(v)?,
             "controller_index" => cfg.controller_index = checked_i32(key, intv(v)?)?,
             "controller_poll_ms" => cfg.controller_poll = ms_auto(v, Duration::from_secs(10))?,
@@ -553,6 +605,15 @@ fn checked_i32(key: &str, value: i64) -> Result<i32, String> {
     i32::try_from(value).map_err(|_| format!("{key} must fit in a 32-bit integer"))
 }
 
+/// Read one extra byte to distinguish a file at the limit from an oversized file.
+pub(crate) fn read_config_prefix(path: &Path, limit: usize) -> std::io::Result<Vec<u8>> {
+    let mut raw = Vec::new();
+    std::fs::File::open(path)?
+        .take(limit as u64 + 1)
+        .read_to_end(&mut raw)?;
+    Ok(raw)
+}
+
 fn resolve_include_path(source: &Path, include: &str) -> Result<PathBuf, String> {
     validate_config_string("include path", include)?;
     if include.contains('$') || include.contains('%') {
@@ -565,7 +626,7 @@ fn resolve_include_path(source: &Path, include: &str) -> Result<PathBuf, String>
         }
     }
     let candidate = Path::new(include);
-    if candidate.is_absolute() || has_drive_prefix(include) {
+    if candidate.has_root() || has_drive_prefix(include) {
         return Err("include path must be relative".into());
     }
     let dir = source.parent().unwrap_or(Path::new("."));
@@ -873,6 +934,16 @@ mod tests {
             parse_standalone(b"telemetry_interval_ms auto\nrender_interval_ms 250\n").unwrap();
         assert_eq!(cfg.telemetry_interval, Duration::from_millis(300));
         assert_eq!(cfg.render_interval, Duration::from_millis(250));
+        assert_eq!(cfg.headset_poll, Duration::from_secs(300));
+        assert_eq!(cfg.headset_stale_after, Duration::from_secs(1200));
+
+        let cfg = parse_standalone(b"headset_poll_ms auto\nheadset_stale_ms auto\n").unwrap();
+        assert_eq!(cfg.headset_poll, Duration::from_secs(300));
+        assert_eq!(cfg.headset_stale_after, Duration::from_secs(1200));
+
+        let cfg = parse_standalone(b"headset_poll_ms 15000\nheadset_stale_ms 45000\n").unwrap();
+        assert_eq!(cfg.headset_poll, Duration::from_secs(15));
+        assert_eq!(cfg.headset_stale_after, Duration::from_secs(45));
     }
 
     #[test]
@@ -907,50 +978,34 @@ mod tests {
         }
     }
 
-    /// WO-REMOVE-ALERTS (S3): the 17 retired settings are ordinary unknown keys — no
-    /// ignored-key list, no compatibility shim, no obsolete-key warning path.
     #[test]
-    fn retired_alert_and_bottleneck_keys_are_rejected_as_unknown() {
-        for key in [
-            "bottleneck_cpu_percent",
-            "bottleneck_gpu_percent",
-            "bottleneck_memory_percent",
-            "bottleneck_disk_mbps",
-            "bottleneck_sustain_ms",
-            "warning",
-            "temperature_warning_enabled",
-            "memory_warning_enabled",
-            "cpu_temp_warning",
-            "cpu_temp_critical",
-            "gpu_temp_warning",
-            "gpu_temp_critical",
-            "memory_warning",
-            "vmem_warning",
-            "critical_alert_linger_ms",
-            "headset_warn_percent",
-            "headset_critical_percent",
-            "headset_estimate_hours",
-        ] {
-            let error = parse_standalone(format!("{key} 1\n").as_bytes()).unwrap_err();
-            assert!(error.message.contains("unknown key"), "{key}: {error}");
-            assert_eq!(error.line, 1, "{key}");
-        }
+    fn older_alert_settings_do_not_block_startup_or_change_active_settings() {
+        let cfg = parse_standalone(
+            b"headset_poll_ms auto\nheadset_stale_ms auto\n\
+              headset_warn_percent 25\nheadset_critical_percent 0\nheadset_estimate_hours 1\n\
+              warning 1\ntemperature_warning_enabled 1\nmemory_warning_enabled 1\n\
+              cpu_temp_warning 85\ncpu_temp_critical 95\n\
+              gpu_temp_warning 80\ngpu_temp_critical 90\nmemory_warning 90\nvmem_warning 90\n\
+              critical_alert_linger_ms 1000\nbottleneck_sustain_ms 6000\n\
+              bottleneck_cpu_percent 85\nbottleneck_gpu_percent 95\n\
+              bottleneck_memory_percent 90\nbottleneck_disk_mbps 60\n\
+              render_interval_ms 250\nslot_0 HEADSET_BATTERY bottleneck CPU_TEMP\n\
+              slot_1 ALERTS BOTTLENECK\nslot_2 PROC_HANG FPS_1LOW\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.headset_poll, Duration::from_secs(300));
+        assert_eq!(cfg.headset_stale_after, Duration::from_secs(1200));
+        assert_eq!(cfg.render_interval, Duration::from_millis(250));
+        assert_eq!(cfg.slots[0], ["HEADSET_BATTERY", "CPU_TEMP"]);
+        assert_eq!(cfg.slots[1], ["CLOCK"]);
+        assert_eq!(cfg.slots[2], ["PROC_HANG", "FPS_1LOW"]);
+        let error = parse_standalone(b"headset_warning_percent 25\n").unwrap_err();
+        assert!(error.message.contains("unknown key"));
     }
 
-    /// WO-REMOVE-ALERTS (S3): `ALERTS`/`BOTTLENECK` are not selectable modules any more, in any
-    /// spelling, while the replacement and surviving options parse.
     #[test]
-    fn retired_module_tokens_are_rejected_in_slot_lists() {
-        for token in [
-            "ALERTS",
-            "alerts",
-            "BOTTLENECK",
-            "bottleneck",
-            "CPU_CACHE_TEMP",
-            "cpu_cache_temp",
-            "CPU_FREQ_TEMP",
-            "cpu_freq_temp",
-        ] {
+    fn other_retired_and_unknown_module_tokens_are_rejected_in_slot_lists() {
+        for token in ["CPU_CACHE_TEMP", "cpu_freq_temp", "BOGUS_OPTION"] {
             let error =
                 parse_standalone(format!("slot_3 {token} THERMALS\n").as_bytes()).unwrap_err();
             assert!(
@@ -1109,6 +1164,12 @@ mod tests {
         std::fs::write(&main, "include C:\\Windows\\evil.txt\n").unwrap();
         let err = load(&main).unwrap_err();
         assert!(err.message.contains("relative"));
+        for include in [r"\override.txt", "/override.txt"] {
+            assert_eq!(
+                resolve_include_path(&main, include).unwrap_err(),
+                "include path must be relative"
+            );
+        }
         std::fs::remove_dir_all(&dir).ok();
     }
 

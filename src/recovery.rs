@@ -473,8 +473,12 @@ impl Recovery {
         self.recovery_failure = Some(self.last_cause.unwrap_or(LossCause::ProbeFail));
     }
 
-    pub fn suspend(&mut self) {
+    pub fn cancel_pending_restart(&self) {
         self.permit.cancel();
+    }
+
+    pub fn suspend(&mut self) {
+        self.cancel_pending_restart();
         self.previously_connected = false;
         self.lost_since = None;
         self.liveness_since = None;

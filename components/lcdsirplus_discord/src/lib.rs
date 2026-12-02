@@ -17,6 +17,7 @@ pub mod abi;
 #[cfg(test)]
 mod boundary;
 mod engine;
+#[path = "../../../src/json.rs"]
 mod json;
 mod rpc;
 mod types;

@@ -119,6 +119,8 @@ Use a standard Windows 11 x64 account.
 Each hardware-test step normally lasts two seconds. A 60-second test therefore
 runs all ten steps and leaves the remainder on step 10's live dashboard. The
 two-hour check is a separate normal-dashboard soak, not a longer hardware test.
+A shorter run stops scheduling work at its deadline and reports an unfinished
+stage. A native operation already in progress can still finish afterward.
 
 ## Check PresentMon
 
@@ -219,10 +221,24 @@ only disposable targets, but still require no valuable or unsaved work.
 ## Check installer and removal
 
 - Confirm current-user and all-users destinations and registration.
+- From a normal Windows desktop, check all-users setup after both consent
+  elevation and approval with a different administrator account. Confirm that
+  the original desktop user, rather than the approving account, owns the
+  startup task. Repeat with startup unchecked.
+- Confirm all-users setup refuses an alternate or unprotected destination
+  without changing files or tasks.
 - Confirm default Start Menu/sign-in choices and optional desktop shortcut.
 - Confirm opposite-scope, legacy install, and foreign startup-task collisions
   are refused without changing existing data.
 - Confirm same-scope update and cached Modify repair restore installed files.
+- Upgrade an existing all-users installation launched by a different user,
+  from an elevated launch and from a normal desktop followed by UAC approval.
+  Confirm the registered folder, saved owner records, startup task XML and
+  user configuration are unchanged. Repeat with both owner records absent:
+  the program files should update without claiming a startup-task owner.
+- Confirm same-scope repair refuses a different directory. In a disposable
+  failure fixture, confirm a post-install maintenance or task failure returns
+  exit code 10 and does not claim failed task restoration was successful.
 - Confirm cancellation leaves the startup task and files intact.
 - Confirm uninstall removes installed files, shortcuts, and the owned task.
 - Confirm `%LOCALAPPDATA%\LCDSirPlus` settings, logs, and credentials are

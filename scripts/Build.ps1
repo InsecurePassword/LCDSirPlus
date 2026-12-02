@@ -27,7 +27,7 @@ $artifactsRoot = [IO.Path]::GetFullPath((Join-Path $repo 'artifacts'))
 Assert-SafeLocalDirectory -Path $artifactsRoot -AllowMissing | Out-Null
 [IO.Directory]::CreateDirectory($artifactsRoot) | Out-Null
 $artifactsRoot = Assert-SafeLocalDirectory -Path $artifactsRoot
-$output = [IO.Path]::GetFullPath((Join-Path $repo $OutputDir))
+$output = Get-NormalizedFullPath (Join-Path $repo $OutputDir)
 if ($output.Equals($artifactsRoot, [StringComparison]::OrdinalIgnoreCase) -or
     -not ($output + '\').StartsWith($artifactsRoot.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) {
     throw 'release output must remain beneath artifacts/'
@@ -130,6 +130,15 @@ foreach ($remap in $remapRoots) {
 }
 $remapFlags += @('-C', 'link-arg=/Brepro')
 
+function Get-CleanReleaseCommit {
+    $status = @(git status --porcelain=v1 --untracked-files=all --ignore-submodules=none)
+    if ($LASTEXITCODE -ne 0) { throw 'cannot inspect release worktree' }
+    if ($status.Count -ne 0) { throw 'release build requires a clean worktree' }
+    $commit = git rev-parse --verify HEAD
+    if ($LASTEXITCODE -ne 0 -or $commit -cnotmatch '^[0-9a-f]{40}$') { throw 'cannot resolve release commit' }
+    return $commit
+}
+
 $release = $null
 $candidate = $null
 $work = $null
@@ -139,9 +148,7 @@ try {
         throw 'rust-toolchain.toml does not pin the exact Rust version, minimal profile, components, and Windows MSVC target'
     }
     $env:RUSTUP_TOOLCHAIN = Select-PinnedRustToolchain
-    if (@(git status --porcelain).Count -ne 0) { throw 'release build requires a clean worktree' }
-    $head = (git rev-parse HEAD).Trim()
-    if ($LASTEXITCODE -ne 0 -or $head -notmatch '^[0-9a-f]{40}$') { throw 'cannot resolve release commit' }
+    $head = Get-CleanReleaseCommit
     $noticeText = [IO.File]::ReadAllText((Join-Path $repo 'THIRD_PARTY_LICENSES.txt'), [Text.Encoding]::UTF8)
     if ($noticeText.IndexOf("rustc $expectedRustcVersion", [StringComparison]::Ordinal) -lt 0 -or
         $noticeText.IndexOf($expectedRustcCommit, [StringComparison]::Ordinal) -lt 0) {
@@ -154,11 +161,10 @@ try {
     Write-Host '== quality gate ==' -ForegroundColor Cyan
     & (Join-Path $PSScriptRoot 'Test.ps1')
     if (-not $?) { throw 'quality gate failed' }
-    if (@(git status --porcelain).Count -ne 0 -or (git rev-parse HEAD).Trim() -ne $head) { throw 'source changed during quality gate' }
+    if ((Get-CleanReleaseCommit) -cne $head) { throw 'source changed during quality gate' }
 
     $release = New-ReleaseOutputTransaction -Output $output
     $candidate = $release.Stage
-    if ($null -ne $release.Prior) { Write-Host "Prior release retained at $($release.Prior)" -ForegroundColor Yellow }
 
     $work = Join-Path $artifactsRoot ('.package-stage-' + [Guid]::NewGuid().ToString('N'))
     [IO.Directory]::CreateDirectory($work) | Out-Null
@@ -176,10 +182,11 @@ try {
     try {
         Write-Host '== assemble explicit package trees ==' -ForegroundColor Cyan
         $trackedZip = Join-Path $work 'tracked.zip'
-        git archive --format=zip --output=$trackedZip HEAD
+        git archive --format=zip --output=$trackedZip $head
         if ($LASTEXITCODE -ne 0) { throw 'git archive failed' }
         [IO.Directory]::CreateDirectory($sourceRoot) | Out-Null
         Expand-Archive -LiteralPath $trackedZip -DestinationPath $sourceRoot
+        Assert-ManualPdfSource (Join-Path $sourceRoot 'docs\INSTRUCTION-MANUAL.md') (Join-Path $sourceRoot 'docs\LCDSirPlus-Instruction-Manual.pdf')
         Remove-Item -LiteralPath $trackedZip -Force
         foreach ($license in @('LICENSE.txt', 'THIRD_PARTY.txt')) {
             Copy-Item -LiteralPath (Join-Path $repo ('third_party\PresentMon\' + $license)) -Destination (Join-Path $sourceRoot ('third_party\PresentMon\' + $license)) -Force
@@ -233,6 +240,7 @@ try {
         $sourceZip = Join-Path $candidate ($sourceName + '.zip')
         Write-DeterministicZip -Root $portableRoot -Archive $portableZip -Prefix $portableName
         Write-DeterministicZip -Root $sourceRoot -Archive $sourceZip -Prefix $sourceName
+        $portableHash = (Get-FileHash -LiteralPath $portableZip -Algorithm SHA256).Hash.ToLowerInvariant()
 
         Write-Host '== compile deterministic Inno setup twice ==' -ForegroundColor Cyan
         $innoRoot = Join-Path $work ('inno-compiler-' + [Guid]::NewGuid().ToString('N'))
@@ -270,7 +278,8 @@ try {
 
         Write-Host '== clean extraction and static setup tests ==' -ForegroundColor Cyan
         & (Join-Path $PSScriptRoot 'Package-Test.ps1') -ArtifactDir $candidate -ExpectedCommit $head `
-            -ExpectedSetupSha256 $setupHash.ToLowerInvariant() -ExpectedSourceIdentity $head -InstallerPayloadDir $innoPayload
+            -ExpectedSetupSha256 $setupHash.ToLowerInvariant() -ExpectedPortableSha256 $portableHash `
+            -ExpectedSourceIdentity $head -InstallerPayloadDir $innoPayload
         if ($LASTEXITCODE -ne 0) { throw 'package tests failed' }
     }
     finally {
@@ -280,9 +289,10 @@ try {
         }
     }
 
-    if (@(git status --porcelain).Count -ne 0 -or (git rev-parse HEAD).Trim() -ne $head) { throw 'source changed during package build' }
+    if ((Get-CleanReleaseCommit) -cne $head) { throw 'source changed during package build' }
     Complete-ReleaseOutputTransaction -Transaction $release
     Write-Host "Release artifacts: $output" -ForegroundColor Green
+    if ($null -ne $release.Prior) { Write-Host "Previous output preserved at $($release.Prior)" }
 }
 catch {
     if ($null -ne $release -and $null -ne $release.Prior) {

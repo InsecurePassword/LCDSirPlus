@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, RwLock};
+use std::sync::{mpsc, Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use windows::core::{HRESULT, PCWSTR, PWSTR};
@@ -307,6 +307,7 @@ pub enum HoldCommand {
 #[derive(Default)]
 pub struct HoldState {
     presses: [Option<Press>; 4],
+    pending_releases: [bool; 4],
     owner: Option<usize>,
     owner_resolved: bool,
     pub hung_index: usize,
@@ -323,6 +324,22 @@ pub struct HoldState {
 }
 
 impl HoldState {
+    pub fn bound_press_started(&self, target: &HungTarget) -> Option<Instant> {
+        self.presses.iter().flatten().find_map(|press| {
+            let (_, bound, _) = press.bound.as_ref()?;
+            (bound == target && !press.canceled).then_some(press.started)
+        })
+    }
+
+    pub fn clear_physical_presses(&mut self) {
+        self.presses = [None, None, None, None];
+        self.pending_releases = [false; 4];
+    }
+
+    pub fn set_pending_releases(&mut self, pending: [bool; 4]) {
+        self.pending_releases = pending;
+    }
+
     pub fn set_owner(&mut self, owner: Option<usize>) -> Option<Audit> {
         self.owner_resolved = true;
         self.owner = owner;
@@ -563,7 +580,7 @@ impl HoldState {
             return HoldCommand::Audit(Audit::raised(target.clone(), "canceled-continuity"));
         }
         let duration = now.saturating_duration_since(press.started);
-        if duration < cfg.hang_hold {
+        if duration < cfg.hang_hold || self.pending_releases[button] {
             return HoldCommand::None;
         }
         press.resolved = true;
@@ -1604,9 +1621,11 @@ impl Drop for OwnedProcess {
     }
 }
 
-struct NativeActionApi;
+struct NativeActionApi<'a> {
+    canceled: Option<&'a Mutex<bool>>,
+}
 
-impl ActionApi for NativeActionApi {
+impl ActionApi for NativeActionApi<'_> {
     type Process = OwnedProcess;
 
     fn window(&mut self, hwnd: usize) -> Result<HungTarget, ActionOutcome> {
@@ -1644,6 +1663,14 @@ impl ActionApi for NativeActionApi {
     }
 
     fn terminate(&mut self, process: &Self::Process) -> Result<(), ActionOutcome> {
+        let canceled = self
+            .canceled
+            .map(Mutex::lock)
+            .transpose()
+            .map_err(|_| ActionOutcome::Refused)?;
+        if canceled.as_deref() == Some(&true) {
+            return Err(ActionOutcome::Refused);
+        }
         unsafe { TerminateProcess(process.0, 0x4c43_4453) }
             .map_err(|_| ActionOutcome::TerminateFailure)
     }
@@ -1703,8 +1730,12 @@ unsafe fn action_window(hwnd: HWND) -> Result<HungTarget, ActionOutcome> {
     })
 }
 
-pub fn terminate_bound_target(target: &HungTarget, cfg: &Config) -> ActionReport {
-    terminate_action_with(&mut NativeActionApi, target, cfg)
+pub fn terminate_bound_target(
+    target: &HungTarget,
+    cfg: &Config,
+    canceled: Option<&Mutex<bool>>,
+) -> ActionReport {
+    terminate_action_with(&mut NativeActionApi { canceled }, target, cfg)
 }
 
 /// TC-3 (P2 §2 TC-3): the full completion report for one guarded action.
@@ -2299,7 +2330,7 @@ fn action_smoke(negative: bool) -> Result<u32, String> {
     let HoldCommand::Terminate(bound) = command else {
         return Err("qualified hold did not request termination".into());
     };
-    let report = terminate_bound_target(&bound, &cfg);
+    let report = terminate_bound_target(&bound, &cfg, None);
     if report.outcome != ActionOutcome::Success {
         return Err(format!(
             "owned child termination outcome={}",
@@ -3230,6 +3261,31 @@ mod tests {
                 true
             ),
             HoldCommand::Audit(_)
+        ));
+    }
+
+    #[test]
+    fn release_candidate_blocks_action_and_replacement_accepts_new_buttons() {
+        let cfg = Config {
+            hang_enabled: true,
+            ..Config::default()
+        };
+        let items = [published(target(1, 10, 20, r"C:\Games\a.exe"), 1)];
+        let started = Instant::now();
+        let deadline = started + cfg.hang_hold;
+        let mut hold = HoldState::default();
+        hold.event(button(2, true, started, "hid"), &cfg, &items, true);
+        hold.set_pending_releases([false, false, true, false]);
+        assert!(matches!(
+            hold.tick(deadline, &cfg, &items, true),
+            HoldCommand::None
+        ));
+        assert!(hold.cancel_reload().is_some());
+        hold.clear_physical_presses();
+        hold.event(button(0, true, deadline, "sdk"), &cfg, &items, true);
+        assert!(matches!(
+            hold.event(button(0, false, deadline, "sdk"), &cfg, &items, true),
+            HoldCommand::Cycle { index: 0, .. }
         ));
     }
 

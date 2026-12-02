@@ -1,7 +1,7 @@
 //! Application orchestration: config lifecycle, providers, render loop,
 //! backend wiring, UI events, and hot reload.
 
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::backends::{Backend, BackendKind, BackendState, LossCause, Message, WakeSender};
@@ -60,12 +60,16 @@ pub fn log_dir() -> std::path::PathBuf {
         .unwrap_or_else(|_| std::path::PathBuf::from("."))
 }
 
-fn init_logging(cfg: &Config, diagnostic_dir: Option<&std::path::Path>) -> Result<(), String> {
+fn init_logging(
+    cfg: &Config,
+    diagnostic_dir: Option<&std::path::Path>,
+    file_name: &str,
+) -> Result<(), String> {
     let dir = diagnostic_dir
         .map(|p| p.to_path_buf())
         .unwrap_or_else(log_dir);
     std::fs::create_dir_all(&dir).map_err(|_| "log directory could not be created".to_string())?;
-    let path = dir.join("lcdsirplus.log");
+    let path = dir.join(file_name);
     crate::logging::init(
         Level::parse(&cfg.log_level).unwrap_or(Level::Info),
         Some((path, cfg.log_max_bytes, cfg.log_backups)),
@@ -121,7 +125,7 @@ pub fn run(opts: RunOptions) -> Result<i32, (i32, String)> {
     if opts.safe_mode {
         cfg.safe_mode = true;
     }
-    if let Err(error) = init_logging(&cfg, opts.diagnostic_dir.as_deref()) {
+    if let Err(error) = init_logging(&cfg, opts.diagnostic_dir.as_deref(), "lcdsirplus.log") {
         return Err((1, format!("logging initialization failed: {error}")));
     }
     crate::log_info!("LCDSirPlus {} starting", env!("CARGO_PKG_VERSION"));
@@ -172,7 +176,8 @@ pub fn run(opts: RunOptions) -> Result<i32, (i32, String)> {
         cfg.preview_scale.max(1) as u32,
         show_preview,
         WakeSender::new(ui_tx, wake_tx.clone()),
-    );
+    )
+    .map_err(|error| (1, error))?;
 
     // Providers.
     let mut cpu_provider = cpu::CpuLoadProvider::new();
@@ -194,6 +199,7 @@ pub fn run(opts: RunOptions) -> Result<i32, (i32, String)> {
     let mut discord = DiscordState::default();
     let mut renderer = Renderer::new();
     let mut hang_hold = hang::HoldState::default();
+    let mut hang_action = HangAction::default();
     // EC-4: the startup bind marks the owner resolved; later binds happen only
     // when the slot configuration changes.
     let mut hang_owner = HangOwner::default();
@@ -217,6 +223,7 @@ pub fn run(opts: RunOptions) -> Result<i32, (i32, String)> {
     let mut last_reload_rejection: Option<String> = None;
     let mut running = true;
     let mut backend_state = BackendState::Discovering;
+    let mut backend_respawn = None;
     // RC-5: the label last published to the panel/log surface, so a change is
     // named exactly once on the log.
     let mut published_status = DeviceStatus::Healthy;
@@ -254,15 +261,22 @@ pub fn run(opts: RunOptions) -> Result<i32, (i32, String)> {
         // cadence contributor (production 100 ms, legal worst 5000 ms), not the
         // old 10 ms.
         let _ = wake_rx.try_recv();
+        hang_action.drain(&mut hang_hold);
 
         while let Ok(update) = telemetry_runtime.updates.try_recv() {
             if update.generation == telemetry_runtime.generation() {
                 telemetry = update;
             }
         }
-        while let Ok(update) = discord_runtime.updates.try_recv() {
-            discord = update;
-        }
+        let mut drain_discord = |accept_connected| {
+            while let Ok(update) = discord_runtime.updates.try_recv() {
+                if !update.connected || accept_connected {
+                    discord = update;
+                }
+            }
+        };
+        drain_discord(discord_demanded && !discord_runtime.retiring());
+        discord_runtime.reap_disabled(|| drain_discord(false));
 
         // Reload before input so a same-loop hold cannot use stale action policy.
         if now.duration_since(watcher.last_check) >= cfg.config_refresh {
@@ -278,6 +292,7 @@ pub fn run(opts: RunOptions) -> Result<i32, (i32, String)> {
                 let mut consumed_graph: Vec<(std::path::PathBuf, FileSignature)> = Vec::new();
                 match crate::parser::load_with_consumed(&config_path, &mut consumed_graph) {
                     Ok(loaded) => {
+                        hang_action.cancel();
                         if let Some(audit) = hang_hold.cancel_reload() {
                             log_hang_audit(&audit);
                         }
@@ -287,6 +302,9 @@ pub fn run(opts: RunOptions) -> Result<i32, (i32, String)> {
                         cfg = loaded.config;
                         if opts.safe_mode {
                             cfg.safe_mode = true;
+                        }
+                        if cfg.safe_mode || backend_changed {
+                            recovery.suspend();
                         }
                         if topology_changed {
                             topology = resolve_ccd_topology(&cfg);
@@ -301,31 +319,17 @@ pub fn run(opts: RunOptions) -> Result<i32, (i32, String)> {
                         ));
                         discord_runtime
                             .update_config(&discord_runtime_config(&cfg, discord_demanded));
+                        if !discord_demanded || discord_runtime.retiring() {
+                            discord = DiscordState::default();
+                            snapshot.discord = DiscordState::default();
+                        }
                         hang_owner.invalidate();
                         if let Some(audit) = hang_owner.bind(&slots, &mut hang_hold) {
                             log_hang_audit(&audit);
                         }
                         watcher.install(&files, &observed, &loaded.signatures);
                         if backend_changed {
-                            recovery.suspend();
-                            match backend.reconfigure(
-                                crate::backends::resolve_kind(&cfg.logitech_backend),
-                                &cfg,
-                                wake_tx.clone(),
-                            ) {
-                                Ok(()) => backend_state = BackendState::Discovering,
-                                Err(error) => {
-                                    // WO-U46G item 5: the reload publishes the
-                                    // established Disconnected state/row (the
-                                    // worker's own construction point for a
-                                    // transport loss) and names the cause on the
-                                    // log. No device was claimed and no worker
-                                    // exists, so nothing restarts here: the
-                                    // reconnect ladder owns re-attempts.
-                                    crate::log_error!("backend reload failed: {error}");
-                                    backend_state = crate::backends::disconnect_state(&error);
-                                }
-                            }
+                            backend_respawn = Some((now, cfg.logitech_reconnect));
                         }
                         sync_startup_if_needed(
                             &cfg,
@@ -360,7 +364,7 @@ pub fn run(opts: RunOptions) -> Result<i32, (i32, String)> {
                         // file the parse actually read. Nothing from the rejected
                         // bytes is adopted: the applied baseline stays the last
                         // valid graph, so a repair is still detected.
-                        watcher.record_rejection(&observed, &e.file, &consumed_graph);
+                        watcher.record_rejection(&observed, &e, &consumed_graph);
                         if reload_rejection_is_new(&mut last_reload_rejection, &identity) {
                             crate::log_error!(
                                 "configuration reload rejected: {} (last valid config stays active)",
@@ -368,6 +372,36 @@ pub fn run(opts: RunOptions) -> Result<i32, (i32, String)> {
                             );
                         }
                     }
+                }
+            }
+        }
+
+        if let Some((retry_at, interval)) = backend_respawn {
+            if now >= retry_at {
+                hang_hold.clear_physical_presses();
+                match backend.reconfigure(
+                    crate::backends::resolve_kind(&cfg.logitech_backend),
+                    &cfg,
+                    wake_tx.clone(),
+                ) {
+                    Ok(()) => {
+                        // The old worker's reconnect acknowledgment was discarded with its queue.
+                        recovery.reconnect_started();
+                        backend_state = BackendState::Discovering;
+                        backend_respawn = None;
+                    }
+                    Err(error) => {
+                        crate::log_error!("backend reload failed: {error}");
+                        backend_state = crate::backends::disconnect_state(&error);
+                        let delay = interval.min(cfg.logitech_reconnect_max);
+                        backend_respawn = Some((
+                            Instant::now() + delay,
+                            (delay * 2).min(cfg.logitech_reconnect_max),
+                        ));
+                    }
+                }
+                if !opts.preview_always {
+                    apply_preview_policy(&ui, &cfg, &backend_state);
                 }
             }
         }
@@ -458,7 +492,17 @@ pub fn run(opts: RunOptions) -> Result<i32, (i32, String)> {
                 &view,
             );
             ui.show_frame(&frame);
-            backend.submit(&frame);
+            let shown_hang = hang_owner
+                .cached
+                .flatten()
+                .filter(|&slot| view.slot_modules[slot] == "PROC_HANG")
+                .zip(
+                    snapshot
+                        .hung
+                        .get(view.hung_index % snapshot.hung.len().max(1)),
+                )
+                .map(|(slot, target)| (slot, target.clone()));
+            backend.submit(&frame, shown_hang);
         }
 
         // Backend messages (non-blocking drain).
@@ -468,6 +512,10 @@ pub fn run(opts: RunOptions) -> Result<i32, (i32, String)> {
                     // RC-2: the drain is the controller's only view of worker
                     // liveness, so every published state is stamped here.
                     recovery.note_liveness(now, &state);
+                    if !matches!(state, BackendState::Connected { .. }) {
+                        hang_action.cancel();
+                        hang_hold.clear_physical_presses();
+                    }
                     match state {
                         BackendState::Connected { kind } => {
                             crate::log_info!("backend connected: {}", kind.name());
@@ -513,8 +561,34 @@ pub fn run(opts: RunOptions) -> Result<i32, (i32, String)> {
                         BackendState::ShutDown => backend_state = BackendState::ShutDown,
                     }
                 }
-                Message::Buttons(events) => {
+                Message::Buttons {
+                    events,
+                    pending_releases,
+                } => {
+                    hang_hold.set_pending_releases(pending_releases);
                     for event in events {
+                        if event.canceled {
+                            hang_action.cancel();
+                        }
+                        if event.down
+                            && cfg.hang_enabled
+                            && !cfg.safe_mode
+                            && hang_provider_available
+                            && hang_owner.cached.flatten() == Some(event.index)
+                        {
+                            if let Some(target) = published_hung
+                                .get(hang_hold.hung_index % published_hung.len().max(1))
+                                .filter(|target| {
+                                    !backend.showed_hang_target(event.index, target, event.at)
+                                })
+                            {
+                                log_hang_audit(&hang::Audit::raised(
+                                    target.clone(),
+                                    "refused-unshown-target",
+                                ));
+                                continue;
+                            }
+                        }
                         let command =
                             hang_hold.event(event, &cfg, published_hung, hang_provider_available);
                         apply_hold_command(
@@ -523,6 +597,8 @@ pub fn run(opts: RunOptions) -> Result<i32, (i32, String)> {
                             &mut slots,
                             &cfg,
                             &mut hang_owner,
+                            &mut hang_action,
+                            |_, _, _| unreachable!("only the hold tick can authorize an action"),
                         );
                         if let Some(audit) = hang_owner.bind(&slots, &mut hang_hold) {
                             log_hang_audit(&audit);
@@ -542,6 +618,7 @@ pub fn run(opts: RunOptions) -> Result<i32, (i32, String)> {
                     // the retired acknowledgement detour owned no input any more.
                     let delta: i64 = if backward { -1 } else { 1 };
                     slots.cycle(slot, delta);
+                    hang_action.cancel();
                     hang_owner.invalidate();
                     if let Some(audit) = hang_owner.bind(&slots, &mut hang_hold) {
                         log_hang_audit(&audit);
@@ -549,6 +626,8 @@ pub fn run(opts: RunOptions) -> Result<i32, (i32, String)> {
                     crate::log_debug!("preview slot {} cycled", slot);
                 }
                 UiEvent::Exit => {
+                    recovery.cancel_pending_restart();
+                    hang_action.cancel();
                     crate::log_info!("exit requested from tray");
                     running = false;
                 }
@@ -564,6 +643,9 @@ pub fn run(opts: RunOptions) -> Result<i32, (i32, String)> {
         {
             running = false;
         }
+        if !running {
+            break;
+        }
 
         if let Some(audit) = hang_owner.bind(&slots, &mut hang_hold) {
             log_hang_audit(&audit);
@@ -572,7 +654,41 @@ pub fn run(opts: RunOptions) -> Result<i32, (i32, String)> {
             log_hang_audit(&audit);
         }
         let command = hang_hold.tick(now, &cfg, published_hung, hang_provider_available);
-        apply_hold_command(command, &mut hang_hold, &mut slots, &cfg, &mut hang_owner);
+        let authorization = match &command {
+            hang::HoldCommand::Terminate(target) if hang_action.pending.is_none() => {
+                hang_owner.cached.flatten().and_then(|slot| {
+                    let at = hang_hold.bound_press_started(target)?;
+                    backend.authorize_hang_action(slot, target, at)
+                })
+            }
+            _ => None,
+        };
+        apply_hold_command(
+            command,
+            &mut hang_hold,
+            &mut slots,
+            &cfg,
+            &mut hang_owner,
+            &mut hang_action,
+            |action, target, cfg| {
+                if let Some(canceled) = authorization {
+                    action.start(
+                        target,
+                        cfg,
+                        &wake_tx,
+                        canceled,
+                        hang::terminate_bound_target,
+                    );
+                } else {
+                    let reason = if action.pending.is_some() {
+                        "refused-action-in-flight"
+                    } else {
+                        "refused-unshown-target"
+                    };
+                    log_hang_audit(&hang::Audit::raised(target.clone(), reason));
+                }
+            },
+        );
 
         // SOAK-OBS2: one ASCII resource line every 60 s of loop time; the gate
         // mirrors the L202 `config_refresh` compare and never allocates per frame.
@@ -606,11 +722,16 @@ pub fn run(opts: RunOptions) -> Result<i32, (i32, String)> {
         // `app_loop_deadline`, so the deadline function stays pure and its ZERO
         // return (the `cadence_due` == `cadence_remaining().is_zero()` seam) is
         // unchanged: the spin ceiling is 1 / 2 ms = 500 iterations a second.
-        let deadline = deadline.max(APP_LOOP_MIN_PARK);
+        let deadline = backend_respawn
+            .map_or(deadline, |(retry_at, _)| {
+                deadline.min(retry_at.saturating_duration_since(park_now))
+            })
+            .max(APP_LOOP_MIN_PARK);
         let _ = wake_rx.recv_timeout(deadline);
     }
 
     crate::log_info!("shutting down");
+    hang_action.cancel();
     drop(recovery);
     backend.shutdown();
     ui.shutdown();
@@ -875,6 +996,9 @@ fn provider_consumer_bits(modules: &[String; 4], cfg: &Config, _preview_active: 
         for provider in module_provider_consumers(module) {
             bits |= crate::telemetry::consumer_bit(provider);
         }
+        if module.eq_ignore_ascii_case("CPU_GPU_POWER") {
+            bits |= crate::telemetry::GPU_BOARD_POWER_CONSUMER;
+        }
     }
     bits
 }
@@ -919,7 +1043,7 @@ fn effective_slot_modules(slots: &Manager, snapshot: &Snapshot, cfg: &Config) ->
             return selected;
         }
 
-        let mut excluded = vec!["PROC_HANG".to_string(), selected];
+        let mut excluded = vec!["PROC_HANG".to_string(), "DISCORD".to_string(), selected];
         loop {
             let excluded_refs: Vec<_> = excluded.iter().map(String::as_str).collect();
             let Some(candidate) = slots.next_except(slot, &excluded_refs) else {
@@ -1224,7 +1348,12 @@ pub fn run_hardware_test(
         return 2;
     };
     let cfg = loaded.config;
-    if let Err(error) = init_logging(&cfg, diagnostic_dir.as_deref()) {
+    let log_name = if backend == BackendKind::Virtual && diagnostic_dir.is_none() {
+        "lcdsirplus.virtual.log"
+    } else {
+        "lcdsirplus.log"
+    };
+    if let Err(error) = init_logging(&cfg, diagnostic_dir.as_deref(), log_name) {
         eprintln!("logging initialization failed: {error}");
         return 1;
     }
@@ -1419,6 +1548,7 @@ fn build_snapshot(
     let now = SystemTime::now();
     let clock = clock::read(&cfg.date_format);
     let per_lp = cpu_provider.update();
+    let total_load = (!per_lp.is_empty()).then(|| per_lp.iter().sum::<f64>() / per_lp.len() as f64);
 
     let (cpu_dual, cache_load, freq_load) = if topology.dual {
         (
@@ -1426,10 +1556,11 @@ fn build_snapshot(
             cpu::aggregate(&per_lp, topology.cache_mask),
             cpu::aggregate(&per_lp, topology.freq_mask),
         )
-    } else {
+    } else if topology.cache_mask != 0 {
         (false, cpu::aggregate(&per_lp, topology.cache_mask), 0.0)
+    } else {
+        (false, total_load.unwrap_or_default(), 0.0)
     };
-    let total_load = (!per_lp.is_empty()).then(|| per_lp.iter().sum::<f64>() / per_lp.len() as f64);
     let peak_load = per_lp.iter().copied().reduce(f64::max);
     let mem = memory::sample();
 
@@ -1567,12 +1698,14 @@ fn apply_telemetry(snapshot: &mut Snapshot, telemetry: &crate::telemetry::Update
     snapshot.microphone_known = false;
     snapshot.microphone_muted = false;
     if let Some(audio) = &telemetry.audio {
-        snapshot.audio_volume = Metric::valid(
-            audio.volume_percent,
-            telemetry.audio_sampled_at.unwrap_or(now),
-        );
-        snapshot.microphone_known = audio.mic_known;
-        snapshot.microphone_muted = audio.mic_muted;
+        if let Some(volume) = audio.volume_percent {
+            snapshot.audio_volume =
+                Metric::valid(volume, telemetry.audio_sampled_at.unwrap_or(now));
+        }
+        if let Some(muted) = audio.mic_muted {
+            snapshot.microphone_known = true;
+            snapshot.microphone_muted = muted;
+        }
     }
 }
 
@@ -1627,18 +1760,112 @@ fn log_hang_audit(audit: &hang::Audit) {
     crate::log_warn!("{}", audit.line());
 }
 
+#[derive(Default)]
+struct HangAction {
+    pending: Option<PendingHangAction>,
+}
+
+struct PendingHangAction {
+    canceled: Arc<Mutex<bool>>,
+    result: mpsc::Receiver<(crate::model::HungTarget, hang::ActionReport)>,
+}
+
+impl HangAction {
+    fn start(
+        &mut self,
+        target: &crate::model::HungTarget,
+        cfg: &Config,
+        wake: &mpsc::SyncSender<()>,
+        canceled: Arc<Mutex<bool>>,
+        terminate: impl FnOnce(&crate::model::HungTarget, &Config, Option<&Mutex<bool>>) -> hang::ActionReport
+            + Send
+            + 'static,
+    ) {
+        if self.pending.is_some() {
+            log_hang_audit(&hang::Audit::raised(
+                target.clone(),
+                "refused-action-in-flight",
+            ));
+            return;
+        }
+        let worker_target = target.clone();
+        let cfg = cfg.clone();
+        let worker_cancel = Arc::clone(&canceled);
+        let wake = wake.clone();
+        let (tx, result) = mpsc::channel();
+        match std::thread::Builder::new()
+            .name("hung-window-action".into())
+            .spawn(move || {
+                let report = terminate(&worker_target, &cfg, Some(&worker_cancel));
+                let _ = tx.send((worker_target, report));
+                let _ = wake.try_send(());
+            }) {
+            Ok(_) => self.pending = Some(PendingHangAction { canceled, result }),
+            Err(error) => {
+                log_hang_audit(&hang::Audit::raised(
+                    target.clone(),
+                    "refused-action-worker-start",
+                ));
+                crate::log_error!("hung-window action could not start: {error}");
+            }
+        }
+    }
+
+    fn cancel(&self) {
+        if let Some(pending) = &self.pending {
+            *pending.canceled.lock().unwrap() = true;
+        }
+    }
+
+    fn drain(&mut self, hold: &mut hang::HoldState) {
+        if let Some(pending) = &self.pending {
+            match pending.result.try_recv() {
+                Ok((target, report)) => {
+                    report_hang_action(hold, target, report);
+                    self.pending = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.pending = None;
+                    crate::log_error!("hung-window action ended without a result");
+                }
+            }
+        }
+    }
+}
+
+fn report_hang_action(
+    hold: &mut hang::HoldState,
+    target: crate::model::HungTarget,
+    report: hang::ActionReport,
+) {
+    hold.report_action(&target, report.outcome);
+    log_hang_audit(&hang::Audit {
+        target,
+        outcome: report.outcome.label(),
+        exit: report.exit,
+    });
+}
+
 fn apply_hold_command(
     command: hang::HoldCommand,
     hold: &mut hang::HoldState,
     slots: &mut Manager,
     cfg: &Config,
     owner: &mut HangOwner,
+    action: &mut HangAction,
+    start: impl FnOnce(&mut HangAction, &crate::model::HungTarget, &Config),
 ) {
-    if apply_hold_command_with(command, hold, slots, cfg, hang::terminate_bound_target) {
+    if dispatch_hold_command(command, hold, slots, cfg, |target, cfg| {
+        start(action, target, cfg);
+        None
+    }) {
+        action.cancel();
         owner.invalidate();
     }
 }
 
+#[cfg(test)]
 fn apply_hold_command_with<F>(
     command: hang::HoldCommand,
     hold: &mut hang::HoldState,
@@ -1649,6 +1876,18 @@ fn apply_hold_command_with<F>(
 where
     F: FnOnce(&crate::model::HungTarget, &Config) -> hang::ActionReport,
 {
+    dispatch_hold_command(command, hold, slots, cfg, |target, cfg| {
+        Some(terminate(target, cfg))
+    })
+}
+
+fn dispatch_hold_command(
+    command: hang::HoldCommand,
+    hold: &mut hang::HoldState,
+    slots: &mut Manager,
+    cfg: &Config,
+    terminate: impl FnOnce(&crate::model::HungTarget, &Config) -> Option<hang::ActionReport>,
+) -> bool {
     match command {
         hang::HoldCommand::None => {}
         hang::HoldCommand::Cycle { index, backward } => {
@@ -1665,16 +1904,9 @@ where
                 return false;
             }
             log_hang_audit(&hang::Audit::raised(target.clone(), "attempted"));
-            let report = terminate(&target, cfg);
-            log_hang_audit(&hang::Audit {
-                target: target.clone(),
-                outcome: report.outcome.label(),
-                exit: report.exit,
-            });
-            // TC-3 (P2 §2 TC-3): a `wait-timeout` is terminal for the published
-            // identity this press acted on; the provider owns the rule, the app only
-            // reports what its own action returned.
-            hold.report_action(&target, report.outcome);
+            if let Some(report) = terminate(&target, cfg) {
+                report_hang_action(hold, target, report);
+            }
         }
     }
     false
@@ -1855,6 +2087,7 @@ const WATCHER_FULL_RECHECK_CHECKS: u32 = 16;
 /// configuration stays active, and nothing unparsed is ever recorded as applied.
 struct ConfigWatcher {
     files: Vec<(std::path::PathBuf, Option<FileSignature>)>,
+    applied_count: usize,
     pending: Vec<std::path::PathBuf>,
     consumed: Vec<(std::path::PathBuf, FileSignature)>,
     rejected: Option<String>,
@@ -1880,6 +2113,7 @@ impl ConfigWatcher {
                     )
                 })
                 .collect(),
+            applied_count: paths.len(),
             pending: Vec::new(),
             consumed: parsed.to_vec(),
             rejected: None,
@@ -1955,7 +2189,8 @@ impl ConfigWatcher {
             return false;
         }
         self.consumed.iter().any(|(path, signature)| {
-            file_signature(path).is_none_or(|observed| observed.digest != signature.digest)
+            sweep_signature(path, Some(signature), true)
+                .is_none_or(|observed| observed.digest != signature.digest)
         })
     }
 
@@ -1986,6 +2221,7 @@ impl ConfigWatcher {
             files.push((path.clone(), signature));
         }
         self.files = files;
+        self.applied_count = paths.len();
         self.pending = pending;
         self.checks = 0;
         // WO-OPT01R (F-AUD-OPT01-1): the applied graph is the consumed graph.
@@ -2000,10 +2236,6 @@ impl ConfigWatcher {
     /// content identity, so an unchanged repeat stays quiet, and watch the file
     /// the parse named (`ParseError::file`) as a dependency that is currently
     /// unseen, so a file that is absent now is detected the moment it appears.
-    /// WO-OPT01R5 (F-AUD-OPT01R-1): the named path is recorded with the signature
-    /// the filesystem actually holds - its digest when the file EXISTS (the case T9
-    /// measures), `None` only when it cannot be read - so the watched baseline and
-    /// the content identity state the same thing and cannot oscillate.
     /// WO-OPT01R: `consumed` is the full graph that attempt read - root plus every
     /// include, named or not - recorded as the signatures the parser produced from
     /// its own bytes, so the bounded full recheck can re-verify all of it. Nothing
@@ -2012,31 +2244,23 @@ impl ConfigWatcher {
     fn record_rejection(
         &mut self,
         observed: &[(std::path::PathBuf, Option<FileSignature>)],
-        failed: &str,
+        error: &crate::parser::ParseError,
         consumed: &[(std::path::PathBuf, FileSignature)],
     ) {
         self.consumed = consumed.to_vec();
-        let path = std::path::PathBuf::from(failed);
-        // Bounded: the parser refuses a graph larger than MAX_CONFIG_FILES, so
-        // watching more failed paths than that could never lead to a load.
-        let added = self.files.len() < crate::config::MAX_CONFIG_FILES
-            && !self.files.iter().any(|(seen, _)| *seen == path);
-        // WO-OPT01R5 (F-AUD-OPT01R-1, T9): the named path may EXIST on disk - the
-        // file the parse opened and failed on. Recording it as `absent` in the
-        // watched baseline while a full sweep reports its DIGEST makes the pair
-        // oscillate, and the watcher fires twice per recheck cycle. Record what is
-        // really there: the sweep's own observation when it covers the path, else
-        // one content read here, at rejection time (at most once per rejection,
-        // never per sweep). An unreadable path still gets `None`, so the
-        // absent-dependency cadence measured by T8 is unchanged, and the accepted
-        // path performs no read at all.
+        let path = std::path::PathBuf::from(&error.file);
+        // A rejected graph can replace a dependency even when the applied graph is full.
+        self.files.truncate(self.applied_count);
+        let added = error.watch_dependency() && !self.files.iter().any(|(seen, _)| *seen == path);
+        // An editor could already have repaired the dependency. Use only the
+        // version the parser read, so the next sweep can detect that repair.
         let mut version = observed.to_vec();
+        version.truncate(self.applied_count);
         if added {
-            let signature = observed
+            let signature = consumed
                 .iter()
                 .find(|(seen, _)| *seen == path)
-                .and_then(|(_, seen)| seen.clone())
-                .or_else(|| sweep_signature(&path, None, true));
+                .map(|(_, seen)| seen.clone());
             self.files.push((path.clone(), signature.clone()));
             version.push((path, signature));
         }
@@ -2106,6 +2330,16 @@ fn sweep_signature(
             BASELINE_READS.set(BASELINE_READS.get() + 1);
         }
     }
+    // A rejected oversized prefix remains rejected until that file fits
+    // the parser's remaining budget, or another watched input changes.
+    if let Some(limit) = stored
+        .and_then(|signature| signature.digest.strip_prefix("oversized:"))
+        .and_then(|value| value.parse::<usize>().ok())
+    {
+        if std::fs::metadata(path).is_ok_and(|metadata| metadata.len() > limit as u64) {
+            return FileSignature::over_limit(path, limit);
+        }
+    }
     file_signature(path)
 }
 
@@ -2138,12 +2372,50 @@ pub fn test_baseline_read_calls() -> usize {
 fn file_signature(path: &std::path::Path) -> Option<FileSignature> {
     #[cfg(test)]
     SWEEP_READS.set(SWEEP_READS.get() + 1);
-    FileSignature::of_bytes(path, &std::fs::read(path).ok()?)
+    let limit = crate::config::MAX_CONFIG_AGGREGATE_BYTES;
+    let bytes = crate::parser::read_config_prefix(path, limit).ok()?;
+    if bytes.len() > limit {
+        return FileSignature::over_limit(path, limit);
+    }
+    FileSignature::of_bytes(path, &bytes)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_hang_action_can_be_canceled_without_waiting_for_its_result() {
+        let mut action = HangAction::default();
+        let mut hold = hang::HoldState::default();
+        let (wake, wake_rx) = mpsc::sync_channel(1);
+        let (entered, entered_rx) = mpsc::channel();
+        let (resume, resume_rx) = mpsc::channel();
+        let timeout = Duration::from_secs(2);
+        action.start(
+            &crate::model::HungTarget::default(),
+            &Config::default(),
+            &wake,
+            Arc::new(Mutex::new(false)),
+            move |_, _, canceled| {
+                entered.send(()).unwrap();
+                resume_rx.recv_timeout(timeout).unwrap();
+                assert!(*canceled.unwrap().lock().unwrap());
+                hang::ActionReport {
+                    outcome: hang::ActionOutcome::Refused,
+                    exit: hang::ExitInfo::None,
+                }
+            },
+        );
+        entered_rx.recv_timeout(timeout).unwrap();
+        action.drain(&mut hold);
+        assert!(action.pending.is_some());
+        action.cancel();
+        resume.send(()).unwrap();
+        wake_rx.recv_timeout(timeout).unwrap();
+        action.drain(&mut hold);
+        assert!(action.pending.is_none());
+    }
 
     /// WO-REMOVE-ALERTS (S5, "no ordinary alerts"): extreme CPU/GPU temperature, RAM, VRAM and
     /// headset-battery samples still publish the correct ordinary readings, and the retired
@@ -2240,6 +2512,24 @@ mod tests {
     /// the `BOTTLENECK` consumer arm and the `ALERTS` all-gated arm are gone, so a panel that
     /// shows no optional reading leaves every optional provider quiescent, and a retired module
     /// name consumes nothing.
+    #[test]
+    fn displayed_cpu_gpu_power_requests_board_power_without_changing_core_demand() {
+        let cfg = Config::default();
+        let hidden = ["THERMALS", "POWER_LIMIT", "GPU_TEMP", "PROVIDER_STATUS"].map(str::to_owned);
+        let mut visible = hidden.clone();
+        visible[1] = "CPU_GPU_POWER".into();
+        let core = crate::telemetry::consumer_bit("gpu");
+        let power = crate::telemetry::GPU_BOARD_POWER_CONSUMER;
+        assert_eq!(
+            provider_consumer_bits(&hidden, &cfg, false) & (core | power),
+            core
+        );
+        assert_eq!(
+            provider_consumer_bits(&visible, &cfg, false) & (core | power),
+            core | power
+        );
+    }
+
     #[test]
     fn provider_consumer_bits_carries_no_alert_or_bottleneck_demand() {
         let idle = slots_showing(["CLOCK", "CLEAR", "CLOCK", "CLOCK"]);
@@ -2405,6 +2695,31 @@ mod tests {
         assert!(!snapshot.gpu_temp.valid);
         assert!(!snapshot.network_in.valid);
         assert!(!snapshot.audio_volume.valid);
+    }
+
+    #[test]
+    fn audio_projection_keeps_each_endpoint_independent() {
+        let now = SystemTime::now();
+        let mut snapshot = Snapshot::default();
+        let mut update = crate::telemetry::Update {
+            audio: Some(crate::providers::audio::AudioState {
+                volume_percent: None,
+                mic_muted: Some(true),
+            }),
+            audio_sampled_at: Some(now),
+            ..Default::default()
+        };
+        apply_telemetry(&mut snapshot, &update, now);
+        assert!(!snapshot.audio_volume.valid);
+        assert!(snapshot.microphone_known && snapshot.microphone_muted);
+        update.audio = Some(crate::providers::audio::AudioState {
+            volume_percent: Some(0.0),
+            mic_muted: None,
+        });
+        apply_telemetry(&mut snapshot, &update, now);
+        assert!(snapshot.audio_volume.valid);
+        assert_eq!(snapshot.audio_volume.value, 0.0);
+        assert!(!snapshot.microphone_known && !snapshot.microphone_muted);
     }
 
     #[test]
@@ -3083,7 +3398,7 @@ mod tests {
             error.to_string().contains("cannot read configuration"),
             "the rejection names the unreadable dependency: {error}"
         );
-        watcher.record_rejection(&observed, &error.file, &consumed);
+        watcher.record_rejection(&observed, &error, &consumed);
         assert_eq!(
             watcher
                 .files
@@ -3134,6 +3449,37 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    #[test]
+    fn a_full_watch_list_retries_when_a_replacement_include_appears() {
+        let dir = watcher_fixture_dir("full-replacement");
+        let primary = dir.join("main.txt");
+        let mut config = String::new();
+        for index in 1..crate::config::MAX_CONFIG_FILES {
+            config.push_str(&format!("include part-{index}.txt\n"));
+            std::fs::write(dir.join(format!("part-{index}.txt")), "").unwrap();
+        }
+        std::fs::write(&primary, &config).unwrap();
+        let loaded = crate::parser::load(&primary).unwrap();
+        assert_eq!(loaded.files.len(), crate::config::MAX_CONFIG_FILES);
+        let mut watcher = ConfigWatcher::new(&loaded.files, &loaded.signatures);
+
+        let changed = config.replace("include part-1.txt\n", "include replacement.txt\n");
+        std::fs::write(&primary, changed).unwrap();
+        let observed = watcher.detect().unwrap();
+        let mut consumed = Vec::new();
+        let Err(error) = crate::parser::load_with_consumed(&primary, &mut consumed) else {
+            panic!("the replacement is missing");
+        };
+        watcher.record_rejection(&observed, &error, &consumed);
+        assert!(watcher.detect().is_none());
+        std::fs::write(dir.join("replacement.txt"), "preview_scale 5\n").unwrap();
+        let detected = (0..WATCHER_FULL_RECHECK_CHECKS).any(|_| watcher.detect().is_some());
+        let loaded = crate::parser::load(&primary).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(loaded.config.preview_scale, 5);
+        assert!(detected, "the repaired replacement must trigger reload");
+    }
+
     /// WO-OPT01 (O7, T3): the quiescence regression. >= 20 sweeps on an unchanged
     /// rejected config: the parser is invoked ONCE and the INFO row and the
     /// rejection row are each emitted ONCE, because the observed content is the
@@ -3165,7 +3511,7 @@ mod tests {
             match crate::parser::load_with_consumed(&primary, &mut consumed) {
                 Ok(_) => unreachable!("the config stays invalid for the window (sweep {sweep})"),
                 Err(error) => {
-                    watcher.record_rejection(&observed, &error.file, &consumed);
+                    watcher.record_rejection(&observed, &error, &consumed);
                     let identity = error.to_string();
                     if reload_rejection_is_new(&mut last, &identity) {
                         rejection_rows += 1;
@@ -3237,7 +3583,7 @@ mod tests {
         let mut consumed = Vec::new();
         let error = crate::parser::load_with_consumed(&primary, &mut consumed)
             .expect_err("the config is rejected");
-        watcher.record_rejection(&observed, &error.file, &consumed);
+        watcher.record_rejection(&observed, &error, &consumed);
         let before = crate::parser::test_load_calls();
 
         // Repair: same length as the stored baseline, mtime restored to it.
@@ -3303,7 +3649,7 @@ mod tests {
             let mut consumed = Vec::new();
             let error = crate::parser::load_with_consumed(&primary, &mut consumed)
                 .expect_err("the reload is rejected");
-            watcher.record_rejection(&observed, &error.file, &consumed);
+            watcher.record_rejection(&observed, &error, &consumed);
             let identity = error.to_string();
             if reload_rejection_is_new(last, &identity) {
                 *rejection_rows += 1;
@@ -3595,7 +3941,7 @@ mod tests {
                     3,
                     "the attempt consumed root + mid + leaf, and reports all of them"
                 );
-                watcher.record_rejection(&observed, &error.file, &consumed);
+                watcher.record_rejection(&observed, &error, &consumed);
                 if reload_rejection_is_new(&mut last, &error.to_string()) {
                     rejection_rows += 1;
                 }
@@ -3646,7 +3992,7 @@ mod tests {
                     error.to_string().contains("cannot read configuration"),
                     "{error}"
                 );
-                watcher.record_rejection(&observed, &error.file, &consumed);
+                watcher.record_rejection(&observed, &error, &consumed);
             }
         }
         assert_eq!(detected_b, 1, "legB: the leaf deletion is detected once");
@@ -3770,7 +4116,7 @@ mod tests {
                             w.install(&loaded.files, &observed, &loaded.signatures);
                         }
                         Err(error) => {
-                            w.record_rejection(&observed, &error.file, &consumed);
+                            w.record_rejection(&observed, &error, &consumed);
                             if reload_rejection_is_new(last, &error.to_string()) {
                                 *rows += 1;
                             }
@@ -3909,6 +4255,38 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    #[test]
+    fn oversized_config_is_rejected_and_the_watcher_detects_a_repair() {
+        let dir = watcher_fixture_dir("oversized-config");
+        let primary = dir.join("main.txt");
+        std::fs::write(&primary, "preview_scale 2\n").unwrap();
+        let loaded = crate::parser::load(&primary).unwrap();
+        let mut watcher = ConfigWatcher::new(&loaded.files, &loaded.signatures);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&primary)
+            .unwrap()
+            .set_len(crate::config::MAX_CONFIG_AGGREGATE_BYTES as u64 + 1)
+            .unwrap();
+        let observed = watcher.detect().unwrap();
+        assert_eq!(
+            observed[0].1.as_ref().unwrap().digest,
+            format!("oversized:{}", crate::config::MAX_CONFIG_AGGREGATE_BYTES)
+        );
+        let mut consumed = Vec::new();
+        let error = crate::parser::load_with_consumed(&primary, &mut consumed).unwrap_err();
+        assert!(error.message.contains("aggregate limit"));
+        watcher.record_rejection(&observed, &error, &consumed);
+        assert!(watcher.detect().is_none());
+        std::fs::write(&primary, "preview_scale 10\n").unwrap();
+        assert!(watcher.detect().is_some());
+        assert_eq!(
+            crate::parser::load(&primary).unwrap().config.preview_scale,
+            10
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// WO-OPT01R5 (T9, the blocking F-AUD-OPT01R-1 regression): a standing
     /// rejection whose NAMED path EXISTS on disk - a file the parse opened and
     /// failed on, not an absent dependency - must keep the documented recheck
@@ -3968,7 +4346,7 @@ mod tests {
             3,
             "the attempt consumed root + mid + leaf and reports all of them"
         );
-        watcher.record_rejection(&observed, &error.file, &consumed);
+        watcher.record_rejection(&observed, &error, &consumed);
         if reload_rejection_is_new(&mut last, &error.to_string()) {
             rejection_rows += 1;
         }
@@ -3986,7 +4364,7 @@ mod tests {
                 let mut consumed = Vec::new();
                 let error = crate::parser::load_with_consumed(&primary, &mut consumed)
                     .expect_err(&format!("the config stays invalid (legA sweep {sweep})"));
-                watcher.record_rejection(&observed, &error.file, &consumed);
+                watcher.record_rejection(&observed, &error, &consumed);
                 if reload_rejection_is_new(&mut last, &error.to_string()) {
                     rejection_rows += 1;
                 }
@@ -4057,7 +4435,7 @@ mod tests {
                 let mut consumed = Vec::new();
                 let error = crate::parser::load_with_consumed(&primary, &mut consumed)
                     .expect_err(&format!("the config stays invalid (legB sweep {sweep})"));
-                watcher.record_rejection(&observed, &error.file, &consumed);
+                watcher.record_rejection(&observed, &error, &consumed);
                 if reload_rejection_is_new(&mut last, &error.to_string()) {
                     rejection_rows += 1;
                 }
@@ -4096,6 +4474,51 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    #[test]
+    fn newly_included_invalid_utf8_repaired_during_reload_is_not_recorded_as_rejected() {
+        let dir = watcher_fixture_dir("repaired-utf8");
+        let main = dir.join("main.txt");
+        let included = dir.join("include.txt");
+        std::fs::write(&main, "preview_scale 2\n").unwrap();
+        let loaded = crate::parser::load(&main).unwrap();
+        let mut watcher = ConfigWatcher::new(&loaded.files, &loaded.signatures);
+        std::fs::write(&main, "include include.txt\n").unwrap();
+        std::fs::write(&included, [0xff]).unwrap();
+        let observed = watcher.detect().unwrap();
+        let mut consumed = Vec::new();
+        let error = crate::parser::load_with_consumed(&main, &mut consumed).unwrap_err();
+        std::fs::write(&included, "preview_scale 6\n").unwrap();
+        watcher.record_rejection(&observed, &error, &consumed);
+        assert!(watcher.detect().is_some());
+        assert_eq!(crate::parser::load(&main).unwrap().config.preview_scale, 6);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn oversized_include_is_quiet_until_repaired() {
+        let dir = watcher_fixture_dir("oversized-include");
+        let main = dir.join("main.txt");
+        let included = dir.join("include.txt");
+        std::fs::write(&main, "preview_scale 2\n").unwrap();
+        let loaded = crate::parser::load(&main).unwrap();
+        let mut watcher = ConfigWatcher::new(&loaded.files, &loaded.signatures);
+        std::fs::write(&main, "include include.txt\n").unwrap();
+        std::fs::File::create(&included)
+            .unwrap()
+            .set_len(crate::config::MAX_CONFIG_AGGREGATE_BYTES as u64)
+            .unwrap();
+        let observed = watcher.detect().unwrap();
+        let mut consumed = Vec::new();
+        let error = crate::parser::load_with_consumed(&main, &mut consumed).unwrap_err();
+        watcher.record_rejection(&observed, &error, &consumed);
+        for _ in 0..(2 * WATCHER_FULL_RECHECK_CHECKS) {
+            assert!(watcher.detect().is_none());
+        }
+        std::fs::write(&included, "preview_scale 5\n").unwrap();
+        assert!(watcher.detect().is_some());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// WO-OPT01R (T8, the audited F-AUD-OPT01-2 nit): a rejected window must not
     /// pay a read+hash per sweep for an entry with no baseline. The count comes
     /// from the `#[cfg(test)]` read census (`test_file_signature_calls`, the
@@ -4122,7 +4545,7 @@ mod tests {
             error.to_string().contains("cannot read configuration"),
             "{error}"
         );
-        watcher.record_rejection(&observed, &error.file, &consumed);
+        watcher.record_rejection(&observed, &error, &consumed);
         assert!(
             watcher.files.iter().any(|(p, _)| p.ends_with("gone.txt")),
             "the named dependency is watched"
@@ -4659,8 +5082,8 @@ mod tests {
     /// WO-OPT02A (A4), the `app.rs:5680` / `:6014-6052` pin form: sliced at
     /// `mod tests {` so the pin's own literals cannot self-count. Pins the
     /// wake map in source: the app loop has ONE deadline park and no fixed
-    /// 10 ms sleep, the token is cleared before the four drains, no new channel
-    /// was added, every backend publish site goes through the publisher, the
+    /// 10 ms sleep, the token is cleared before the drains, there is one shared
+    /// wake channel, every backend publish site goes through the publisher, the
     /// 100 ms shutdown clamp is gone from the backend's sleep helpers, and the
     /// `CommandQueue` keeps its worker wake.
     #[test]
@@ -4707,6 +5130,7 @@ mod tests {
             .find("let _ = wake_rx.try_recv();")
             .expect("the token clear");
         for drain in [
+            "hang_action.drain(&mut hang_hold)",
             "telemetry_runtime.updates.try_recv()",
             "discord_runtime.updates.try_recv()",
             "backend.msg_rx.try_recv()",
@@ -4759,7 +5183,7 @@ mod tests {
         );
         assert_eq!(
             back_prod.matches("msg_tx.send(").count(),
-            23,
+            22,
             "every backend publish site is a publisher send (the enumerated count)"
         );
         assert_eq!(
@@ -6092,7 +6516,6 @@ mod tests {
             cpu_temp: telemetry.cpu_temp,
             readings: ReadingsSnapshot {
                 metrics: telemetry.extended_readings.clone(),
-                ..Default::default()
             },
             providers: [("hwinfo".into(), true)].into_iter().collect(),
             ..Default::default()
@@ -7141,6 +7564,7 @@ mod tests {
         let mut slots = Manager::new(&cfg, [0; 4]);
         let mut hold = hang::HoldState::default();
         let mut owner = HangOwner::default();
+        let mut action = HangAction::default();
         owner.bind(&slots, &mut hold);
         for _ in 0..1000 {
             apply_hold_command(
@@ -7149,6 +7573,8 @@ mod tests {
                 &mut slots,
                 &cfg,
                 &mut owner,
+                &mut action,
+                |_, _, _| unreachable!(),
             );
             owner.bind(&slots, &mut hold);
         }
@@ -7162,6 +7588,8 @@ mod tests {
             &mut slots,
             &cfg,
             &mut owner,
+            &mut action,
+            |_, _, _| unreachable!(),
         );
         owner.bind(&slots, &mut hold);
         assert_eq!(owner.resolutions, 2);
@@ -7207,6 +7635,16 @@ mod tests {
             ..cfg.clone()
         };
         assert!(!discord_runtime_config(&disabled, true).discord_enabled);
+
+        let mut cfg = cfg;
+        cfg.slots[1] = vec!["FPS_CURRENT".into(), "DISCORD".into(), "CLOCK".into()];
+        let mut slots = Manager::new(&cfg, [0; 4]);
+        let effective = effective_slot_modules(&slots, &Snapshot::default(), &cfg);
+        assert_eq!(effective[1], "CLOCK");
+        assert!(!discord_display_demand(&effective));
+        slots.cycle(1, 1);
+        let effective = effective_slot_modules(&slots, &Snapshot::default(), &cfg);
+        assert!(discord_display_demand(&effective));
     }
 
     #[test]

@@ -60,13 +60,19 @@ impl ButtonTracker {
             self.changed = [Some(now); 4];
             return Vec::new();
         }
-        let mut events = Vec::new();
         for (i, &value) in values.iter().enumerate() {
             if value != self.raw[i] {
-                self.raw[i] = values[i];
+                self.raw[i] = value;
                 self.changed[i] = Some(now);
-                continue;
             }
+        }
+        self.settle(now, debounce, source)
+    }
+
+    /// Advance an already observed state after a healthy poll, including HID timeouts.
+    pub fn settle(&mut self, now: Instant, debounce: Duration, source: &'static str) -> Vec<Event> {
+        let mut events = Vec::new();
+        for i in 0..self.raw.len() {
             if self.stable[i] != self.raw[i]
                 && now.duration_since(self.changed[i].unwrap_or(now)) >= debounce
             {
@@ -99,6 +105,14 @@ impl ButtonTracker {
         events
     }
 
+    pub fn pending_releases(&self) -> [bool; 4] {
+        std::array::from_fn(|index| self.emitted[index] && !self.raw[index])
+    }
+
+    pub fn released(&self, index: usize) -> bool {
+        !self.raw[index] && !self.stable[index]
+    }
+
     pub fn disconnect(&mut self, now: Instant, source: &'static str) -> Vec<Event> {
         let mut events = Vec::new();
         for (i, down) in self.emitted.iter().enumerate() {
@@ -126,6 +140,31 @@ mod tests {
     fn t(secs: u64, millis: u64) -> Instant {
         // Instant::now() is monotonic; tests use relative arithmetic only.
         Instant::now() - Duration::new(1000 - secs, (millis * 1_000_000) as u32)
+    }
+
+    #[test]
+    fn a_single_report_per_edge_settles_on_healthy_timeouts() {
+        let debounce = Duration::from_millis(40);
+        let mut tracker = ButtonTracker::default();
+        let start = Instant::now();
+        tracker.settle(start, debounce, "hid");
+        tracker.observe(start, [false; 4], debounce, "hid");
+        let press_at = start + Duration::from_secs(1);
+        assert!(tracker
+            .observe(press_at, [true, false, false, false], debounce, "hid")
+            .is_empty());
+        let pressed = tracker.settle(press_at + debounce, debounce, "hid");
+        assert_eq!(pressed.len(), 1);
+        assert!(pressed[0].down);
+        let release_at = press_at + Duration::from_secs(1);
+        assert!(tracker
+            .observe(release_at, [false; 4], debounce, "hid")
+            .is_empty());
+        assert_eq!(tracker.pending_releases(), [true, false, false, false]);
+        let released = tracker.settle(release_at + debounce, debounce, "hid");
+        assert_eq!(released.len(), 1);
+        assert!(!released[0].down);
+        assert_eq!(tracker.pending_releases(), [false; 4]);
     }
 
     #[test]

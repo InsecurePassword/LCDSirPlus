@@ -31,6 +31,11 @@ $targetRoot = if ([string]::IsNullOrWhiteSpace($env:CARGO_TARGET_DIR)) {
 }
 Set-Location -LiteralPath $repo
 
+& {
+    . (Join-Path $PSScriptRoot 'Package.Common.ps1')
+    Assert-ManualPdfSource (Join-Path $repo 'docs\INSTRUCTION-MANUAL.md') (Join-Path $repo 'docs\LCDSirPlus-Instruction-Manual.pdf')
+}
+
 function Invoke-LcdCli {
     param([string]$Executable, [string[]]$Arguments)
     $output = (& $Executable @Arguments 2>&1 | Out-String)
@@ -188,9 +193,9 @@ $parserSource = [IO.File]::ReadAllText((Join-Path $repo 'src\parser.rs'))
 $applyBlock = [regex]::Match($parserSource, 'fn apply\(.*?match key \{(.*?)other =>', [Text.RegularExpressions.RegexOptions]::Singleline)
 if (-not $applyBlock.Success) { throw 'configuration parser key registry not found' }
 $acceptedConfigKeys = @('include') + @([regex]::Matches($applyBlock.Groups[1].Value, '"([a-z][a-z0-9_]*)"\s*(?:\||=>)') | ForEach-Object { $_.Groups[1].Value })
-$acceptedConfigKeyCount = 105
+$acceptedConfigKeyCount = 123
 $templateConfigKeyCount = 79
-$ignoredConfigKeyCount = 4
+$ignoredConfigKeyCount = 22
 if ($acceptedConfigKeys.Count -ne $acceptedConfigKeyCount -or
     @($acceptedConfigKeys | Group-Object | Where-Object Count -ne 1).Count -ne 0) {
     throw "configuration parser inventory mismatch: expected=$acceptedConfigKeyCount actual=$($acceptedConfigKeys.Count)"
@@ -205,7 +210,13 @@ if ($acceptedConfigKeys.Count -ne $documentedConfigKeys.Count -or $missingConfig
 foreach ($key in $acceptedConfigKeys) {
     if (@($documentedConfigKeys | Where-Object { $_ -ceq $key }).Count -ne 1) { throw "configuration reference entry mismatch: $key" }
 }
-$compatibilityConfigKeys = @('date_format', 'time_format', 'discord_redirect_uri', 'hang_button')
+$compatibilityConfigKeys = @(
+    'date_format', 'time_format', 'discord_redirect_uri', 'hang_button',
+    'warning', 'temperature_warning_enabled', 'memory_warning_enabled', 'headset_estimate_hours',
+    'headset_warn_percent', 'headset_critical_percent', 'critical_alert_linger_ms', 'bottleneck_sustain_ms',
+    'cpu_temp_warning', 'cpu_temp_critical', 'gpu_temp_warning', 'gpu_temp_critical', 'memory_warning', 'vmem_warning',
+    'bottleneck_cpu_percent', 'bottleneck_gpu_percent', 'bottleneck_memory_percent', 'bottleneck_disk_mbps'
+)
 $parserOnlyConfigKeys = @('network_graph_ceiling_mbps')
 if ($compatibilityConfigKeys.Count -ne $ignoredConfigKeyCount -or
     @($parserOnlyConfigKeys | Where-Object { $_ -cin $compatibilityConfigKeys }).Count -ne 0) {
@@ -296,6 +307,13 @@ foreach ($shortcut in @(
         $packageInventory.IndexOf("'$shortcut'", [StringComparison]::Ordinal) -lt 0) {
         throw "installed document shortcut is not synchronized: $shortcut"
     }
+}
+
+if (-not $ReleaseOnly) {
+    $builtConfig = Join-Path $targetRoot 'release\lcdsirplus.txt'
+    $hadBuiltConfig = [IO.File]::Exists($builtConfig)
+    $expectedBuiltConfig = if ($hadBuiltConfig) { $builtConfig } else { $config }
+    $expectedBuiltConfigBytes = [Convert]::ToBase64String([IO.File]::ReadAllBytes($expectedBuiltConfig))
 }
 
 Write-Host '== cargo fmt check ==' -ForegroundColor Cyan
@@ -418,13 +436,14 @@ Write-Host '== smoke: Windows GUI subsystem ==' -ForegroundColor Cyan
 if ((Get-PeSubsystem $exe) -ne 2) { throw 'release executable is not IMAGE_SUBSYSTEM_WINDOWS_GUI' }
 
 Write-Host '== smoke: --validate-config ==' -ForegroundColor Cyan
-$builtConfig = Join-Path $targetRoot 'release\lcdsirplus.txt'
 if (-not [IO.File]::Exists($builtConfig) -or
-    [Convert]::ToBase64String([IO.File]::ReadAllBytes($builtConfig)) -cne [Convert]::ToBase64String([IO.File]::ReadAllBytes($config)) -or
+    [Convert]::ToBase64String([IO.File]::ReadAllBytes($builtConfig)) -cne $expectedBuiltConfigBytes -or
     [IO.File]::Exists((Join-Path $targetRoot 'release\lcdsirplus.local.txt'))) {
     throw 'release build configuration copy is invalid'
 }
-$validation = Invoke-LcdCli $exe @('--validate-config')
+$validationArgs = @('--validate-config')
+if ($hadBuiltConfig) { $validationArgs += @('--config', $config) }
+$validation = Invoke-LcdCli $exe $validationArgs
 if ($validation.ExitCode -ne 0 -or $validation.Output -notmatch '^OK:') { throw "built configuration is invalid`n$($validation.Output)" }
 
 $invalidConfig = Join-Path ([IO.Path]::GetTempPath()) ('LCDSirPlus-invalid-' + [Guid]::NewGuid().ToString('N') + '.txt')
@@ -443,12 +462,18 @@ if ($orphanDuration.ExitCode -ne 2 -or $orphanDuration.Output -notmatch '--durat
 Write-Host '== smoke: --hardware-discover (read-only) ==' -ForegroundColor Cyan
 $discover = Invoke-LcdCli $exe @('--hardware-discover')
 $discover.Output | Write-Host
+if ($discover.ExitCode -notin @(0, 3)) { throw "Hardware discovery failed with exit code $($discover.ExitCode)" }
 Write-Host '   (exit code 3 = no G13 present; acceptable on machines without the device)'
 
 Write-Host '== smoke: --hardware-test --backend virtual ==' -ForegroundColor Cyan
-$hardware = Invoke-LcdCli $exe @('--hardware-test', '--backend', 'virtual', '--duration-secs', '1', '--config', $config)
-$hardware.Output | Write-Host
-if ($hardware.ExitCode -ne 0) { throw 'virtual hardware test failed' }
+$virtualLogs = Join-Path ([IO.Path]::GetTempPath()) ('LCDSirPlus-virtual-' + [Guid]::NewGuid().ToString('N'))
+[IO.Directory]::CreateDirectory($virtualLogs) | Out-Null
+try {
+    $hardware = Invoke-LcdCli $exe @('--hardware-test', '--backend', 'virtual', '--duration-secs', '30', '--config', $config, '--diagnostic-dir', $virtualLogs)
+    $hardware.Output | Write-Host
+    if ($hardware.ExitCode -ne 0) { throw 'virtual hardware test failed' }
+}
+finally { [IO.Directory]::Delete($virtualLogs, $true) }
 
 Write-Host '== smoke: console-free no-argument lifecycle ==' -ForegroundColor Cyan
 $instance = Invoke-LcdCli $exe @('--instance-smoke-child')
@@ -457,7 +482,7 @@ $lifecycleRoot = Join-Path ([IO.Path]::GetTempPath()) ('LCDSirPlus-lifecycle-' +
 [IO.Directory]::CreateDirectory($lifecycleRoot) | Out-Null
 $lifecycleExe = Join-Path $lifecycleRoot 'LCDSirPlus.exe'
 Copy-Item -LiteralPath $exe -Destination $lifecycleExe
-$testConfig = [IO.File]::ReadAllText($builtConfig)
+$testConfig = [IO.File]::ReadAllText($config)
 # Smoke config keeps the preview hidden so automation shows no desktop window.
 $testConfig = [Text.RegularExpressions.Regex]::Replace($testConfig, '(?m)^preview_mode\s+\S+', 'preview_mode            never')
 $testConfig = [Text.RegularExpressions.Regex]::Replace($testConfig, '(?m)^start_minimized\s+\S+', 'start_minimized         1')
@@ -466,7 +491,12 @@ $testConfig = [Text.RegularExpressions.Regex]::Replace($testConfig, '(?m)^safe_m
 $process = $null
 $window = [IntPtr]::Zero
 try {
-    $process = Start-Process -FilePath $lifecycleExe -WorkingDirectory $lifecycleRoot -WindowStyle Hidden -PassThru
+    $previousLocalAppData = $env:LOCALAPPDATA
+    try {
+        $env:LOCALAPPDATA = Join-Path $lifecycleRoot 'profile'
+        $process = Start-Process -FilePath $lifecycleExe -WorkingDirectory $lifecycleRoot -WindowStyle Hidden -PassThru
+    }
+    finally { $env:LOCALAPPDATA = $previousLocalAppData }
     $window = Wait-NativeWindow $process 'LCDSIRPLUS_PREVIEW'
     if ($window -eq [IntPtr]::Zero) { throw 'no-argument launch did not remain alive with its tray window' }
     if ([LCDSirPlus.NativeWindow]::ConsoleProcesses() -contains [uint32]$process.Id) { throw 'no-argument launch attached to the parent console' }

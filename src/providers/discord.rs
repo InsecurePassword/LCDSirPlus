@@ -92,6 +92,7 @@ pub const LCSD_STATE_CAPACITY: usize = 24;
 pub const LCSD_ERROR_CAPACITY: usize = 96;
 pub const LCSD_STATUS_CAPACITY: usize = 128;
 pub const LCSD_MAX_SPEAKERS: usize = 8;
+pub const LCSD_MAX_VOICE_MEMBERS: usize = 1024;
 
 /// The settings the host hands the component: exactly the fields `session_config_changed`
 /// compares, plus the overlay options the shipped renderer reads. Fixed layout, size-checked.
@@ -264,6 +265,7 @@ pub struct LcsdState {
     pub error_len: u32,
     pub error: [u8; LCSD_ERROR_CAPACITY],
     pub updated_unix_ms: u64,
+    /// Total visible speakers; the fixed array contains at most LCSD_MAX_SPEAKERS.
     pub speaker_count: u32,
     pub speakers: [LcsdSpeaker; LCSD_MAX_SPEAKERS],
 }
@@ -319,6 +321,7 @@ pub struct LcsdV1 {
     ) -> i32,
     pub stop: extern "system" fn(handle: *mut std::ffi::c_void) -> i32,
     pub join: extern "system" fn(handle: *mut std::ffi::c_void) -> i32,
+    /// Refuses in-flight work. The caller must prevent new calls during final release.
     pub release: extern "system" fn(handle: *mut std::ffi::c_void) -> i32,
     pub authorize: extern "system" fn(
         settings: *const LcsdSettings,
@@ -705,9 +708,11 @@ impl Drop for Module {
 /// every pointer handed to the component outlives all of its calls.
 pub struct WorkerContext {
     shutdown: Arc<AtomicBool>,
+    disabled: Arc<AtomicBool>,
     config: Arc<RwLock<Config>>,
     session_config: RwLock<Config>,
     credentials: Arc<AtomicUsize>,
+    credential_transaction: Mutex<Option<(CredentialBoundary, File)>>,
 }
 
 extern "system" fn host_canceled(context: *mut c_void) -> i32 {
@@ -715,7 +720,7 @@ extern "system" fn host_canceled(context: *mut c_void) -> i32 {
         return 1;
     }
     let context = unsafe { &*(context as *const WorkerContext) };
-    if context.shutdown.load(Ordering::Relaxed) {
+    if context.shutdown.load(Ordering::Relaxed) || context.disabled.load(Ordering::Acquire) {
         return 1;
     }
     // The shipped mid-session cancellation, kept exactly: worker shutdown OR a config-content
@@ -805,6 +810,19 @@ extern "system" fn host_provide_token(
         Ok(path) => path,
         Err(_) => return LCSD_E_ARG,
     };
+    let Some(root) = path.parent() else {
+        return LCSD_E_ARG;
+    };
+    let boundary = match CredentialBoundary::open(root, false) {
+        Ok(boundary) => boundary,
+        Err(_) if !root.exists() => return LCSD_E_NOT_FOUND,
+        Err(_) => return LCSD_E_CREDENTIAL,
+    };
+    let lock = match boundary.lock_transaction() {
+        Ok(lock) => lock,
+        Err(_) => return LCSD_E_CREDENTIAL,
+    };
+    *context.credential_transaction.lock().unwrap() = Some((boundary, lock));
     match load_credential_blob(&path) {
         Ok(Some(blob)) => {
             if blob.len() as u32 > out_cap {
@@ -840,6 +858,9 @@ extern "system" fn host_store_credential(
     }
     let context = unsafe { &*(context as *const WorkerContext) };
     context.credentials.fetch_add(1, Ordering::Relaxed);
+    if context.credential_transaction.lock().unwrap().is_none() {
+        return LCSD_E_CREDENTIAL;
+    }
     let user = match unsafe { read_c_string(user_id) } {
         Some(user) => user,
         None => return LCSD_E_ARG,
@@ -946,6 +967,9 @@ fn state_from_pod(pod: &LcsdState) -> DiscordState {
                 stopped_at: time(speaker.stopped_unix_ms),
             })
             .collect(),
+        omitted_speakers: (pod.speaker_count as usize)
+            .min(LCSD_MAX_VOICE_MEMBERS)
+            .saturating_sub(LCSD_MAX_SPEAKERS),
         error: text(pod.error_len, &pod.error),
         updated: time(pod.updated_unix_ms),
     }
@@ -1013,58 +1037,15 @@ fn unload_module(
     module: &mut Option<Module>,
     handle: &mut *mut c_void,
     census: &Census,
-    retained: &Arc<AtomicBool>,
+    retained: &AtomicBool,
 ) -> bool {
-    if let Some(table) = module.as_ref().map(|module| module.table) {
-        if !handle.is_null() {
-            unsafe {
-                let stopped = ((*table).stop)(*handle);
-                census.stops.fetch_add(1, Ordering::Relaxed);
-                if stopped != LCSD_OK {
-                    // The component reports work in flight AT THE FIRST STEP, so the host refuses
-                    // the whole unload: no join, no release, no FreeLibrary (audit condition iv).
-                    // RETAIN means LEAK the image handle: dropping `Module` would FreeLibrary it
-                    // while component code is still live, which is exactly what is forbidden.
-                    if let Some(live) = module.take() {
-                        std::mem::forget(live);
-                    }
-                    retained.store(true, Ordering::Relaxed);
-                    census.retained.fetch_add(1, Ordering::Relaxed);
-                    return false;
-                }
-                let joined = ((*table).join)(*handle);
-                census.joins.fetch_add(1, Ordering::Relaxed);
-                let released = if joined == LCSD_OK {
-                    let code = ((*table).release)(*handle);
-                    // The census counts only calls that ACTUALLY ran, so a refused unload reports
-                    // zero releases rather than a synthetic one.
-                    census.releases.fetch_add(1, Ordering::Relaxed);
-                    code
-                } else {
-                    LCSD_E_INFLIGHT
-                };
-                if joined != LCSD_OK || released != LCSD_OK {
-                    // REFUSE the unload: keep the module + the handle, report it, and never call
-                    // FreeLibrary under a live step (condition iv). The image is leaked on purpose,
-                    // so `Module`'s Drop cannot free a loaded image with work in flight.
-                    if let Some(live) = module.take() {
-                        std::mem::forget(live);
-                    }
-                    retained.store(true, Ordering::Relaxed);
-                    census.retained.fetch_add(1, Ordering::Relaxed);
-                    return false;
-                }
-                *handle = std::ptr::null_mut();
-            }
-        }
-        if handle.is_null() {
-            drop(module.take());
-            census.unloads.fetch_add(1, Ordering::Relaxed);
-            retained.store(false, Ordering::Relaxed);
-            return true;
-        }
+    if !end_session(module, handle, census, retained) {
+        return false;
     }
-    *module = None;
+    if let Some(loaded) = module.take() {
+        drop(loaded);
+        census.unloads.fetch_add(1, Ordering::Relaxed);
+    }
     true
 }
 
@@ -1201,6 +1182,7 @@ pub struct Runtime {
     config: Arc<RwLock<Config>>,
     generation: Arc<AtomicU64>,
     shutdown: Arc<AtomicBool>,
+    disabled: Arc<AtomicBool>,
     credentials: Arc<AtomicUsize>,
     census: Arc<Census>,
     retained: Arc<AtomicBool>,
@@ -1278,40 +1260,52 @@ impl Runtime {
         self.reconcile();
     }
 
-    /// The lifecycle edge: enable -> spawn the worker (and load on demand), disable -> join it.
-    /// Joining is bounded by the shipped cancellation contract: the worker's in-flight component
-    /// step returns within its 20 ms poll quantum once `shutdown`/the content change is visible,
-    /// and its park iteration sleeps 100 ms.
-    fn reconcile(&self) {
-        let enabled = provider_enabled(&current_config(&self.config));
+    pub fn retiring(&self) -> bool {
+        self.disabled.load(Ordering::Acquire)
+    }
+
+    pub fn reap_disabled(&self, before_restart: impl FnOnce()) {
+        if !self.retiring() {
+            return;
+        }
         let mut slot = self.thread.lock().unwrap_or_else(|e| e.into_inner());
-        if enabled {
-            if self.running.load(Ordering::Relaxed) {
-                return;
-            }
-            if let Some(stale) = slot.take() {
-                let _ = stale.join();
-                self.census.worker_joins.fetch_add(1, Ordering::Relaxed);
-            }
-            let config = current_config(&self.config);
-            // WO-U46I (#18): the enable edge consumes the spawn outcome. On failure there is no
-            // handle to store, `worker_running` is already rolled back and the unavailable state
-            // is published, so the next demand edge re-enters this arm and may retry.
-            if let Ok(worker) = spawn_worker(self, &config) {
-                *slot = Some(worker);
+        if !slot
+            .as_ref()
+            .is_some_and(std::thread::JoinHandle::is_finished)
+        {
+            return;
+        }
+        let _ = slot.take().unwrap().join();
+        self.census.worker_joins.fetch_add(1, Ordering::Relaxed);
+        before_restart();
+        self.disabled.store(false, Ordering::Release);
+        drop(slot);
+        self.reconcile();
+    }
+
+    // Once disabled, that worker must exit even if demand returns during an in-flight call.
+    fn reconcile(&self) {
+        let config = current_config(&self.config);
+        let enabled = provider_enabled(&config);
+        let mut slot = self.thread.lock().unwrap_or_else(|e| e.into_inner());
+        if !enabled {
+            if slot.is_some() {
+                self.disabled.store(true, Ordering::Release);
             }
             return;
         }
-        if !self.running.load(Ordering::Relaxed) {
-            if slot.take().is_some() {
-                // The worker already exited on its disable edge; reap the finished handle.
-                self.census.worker_joins.fetch_add(1, Ordering::Relaxed);
-            }
+        if self.retiring()
+            || self.retained.load(Ordering::Acquire)
+            || slot.as_ref().is_some_and(|worker| !worker.is_finished())
+        {
             return;
         }
         if let Some(handle) = slot.take() {
             let _ = handle.join();
             self.census.worker_joins.fetch_add(1, Ordering::Relaxed);
+        }
+        if let Ok(worker) = spawn_worker(self, &config) {
+            *slot = Some(worker);
         }
     }
 }
@@ -1340,6 +1334,7 @@ pub fn spawn_with(config: &Config, loader: TableLoader) -> Runtime {
         config: Arc::new(RwLock::new(config.clone())),
         generation: Arc::new(AtomicU64::new(1)),
         shutdown: Arc::new(AtomicBool::new(false)),
+        disabled: Arc::new(AtomicBool::new(false)),
         credentials: Arc::new(AtomicUsize::new(0)),
         census: Census::new(),
         retained: Arc::new(AtomicBool::new(false)),
@@ -1413,6 +1408,7 @@ fn spawn_worker(runtime: &Runtime, config: &Config) -> Result<std::thread::JoinH
     let worker_config = runtime.config.clone();
     let worker_generation = runtime.generation.clone();
     let worker_shutdown = runtime.shutdown.clone();
+    let worker_disabled = runtime.disabled.clone();
     let worker_credentials = runtime.credentials.clone();
     let worker_census = runtime.census.clone();
     let worker_retained = runtime.retained.clone();
@@ -1444,17 +1440,19 @@ fn spawn_worker(runtime: &Runtime, config: &Config) -> Result<std::thread::JoinH
             let mut revision = u64::MAX;
             let mut first_step = true;
             let mut connected_since = None;
-            let context = WorkerContext {
+            let context = Box::new(WorkerContext {
                 shutdown: worker_shutdown.clone(),
+                disabled: worker_disabled.clone(),
                 config: worker_config.clone(),
                 session_config: RwLock::new(Config::default()),
                 credentials: worker_credentials.clone(),
-            };
+                credential_transaction: Mutex::new(None),
+            });
             let api = host_api(&context);
             while !worker_shutdown.load(Ordering::Relaxed) {
                 let (request_generation, config) =
                     cached_request(&worker_config, &worker_generation, &mut request);
-                if !provider_enabled(&config) {
+                if worker_disabled.load(Ordering::Acquire) || !provider_enabled(&config) {
                     // Conditions (iii)/(iv): the disable edge ENDS this worker thread. The component
                     // session (if any) is stopped, joined and released here; a refused unload
                     // (work in flight) leaves the module RETAINED and REPORTED, and this order
@@ -1531,6 +1529,7 @@ fn spawn_worker(runtime: &Runtime, config: &Config) -> Result<std::thread::JoinH
                             let deadline = Instant::now() + backoff;
                             while Instant::now() < deadline
                                 && !worker_shutdown.load(Ordering::Relaxed)
+                                && !worker_disabled.load(Ordering::Acquire)
                             {
                                 if session_config_changed(
                                     &config,
@@ -1555,6 +1554,13 @@ fn spawn_worker(runtime: &Runtime, config: &Config) -> Result<std::thread::JoinH
                     SERVE_STEP_TIMEOUT_MS
                 };
                 let code = unsafe { ((*table).poll_io)(handle, timeout) };
+                if first_step {
+                    // The synchronous connect step owns the read-through-refresh transaction.
+                    context.credential_transaction.lock().unwrap().take();
+                }
+                if worker_disabled.load(Ordering::Acquire) {
+                    continue;
+                }
                 first_step = false;
                 let now = Instant::now();
                 if matches!(code, LCSD_OK | LCSD_IDLE) {
@@ -1569,24 +1575,24 @@ fn spawn_worker(runtime: &Runtime, config: &Config) -> Result<std::thread::JoinH
                     &mut worker_tx,
                     code,
                 );
-                match code {
-                    LCSD_OK | LCSD_IDLE => {
-                        continue;
-                    }
-                    LCSD_E_CANCELED => {
-                        // The shipped content-driven re-arm: the session ends, the state says so,
-                        // the backoff resets, and the next iteration re-arms on the new content.
-                        end_session(table, &mut handle, &worker_census);
-                        connected_since = None;
-                        state = unavailable(&state, "reconfiguring");
-                        let _ = worker_tx.send(state.clone());
-                        backoff = Duration::from_secs(1);
-                        continue;
-                    }
-                    _ => {}
+                if matches!(code, LCSD_OK | LCSD_IDLE) {
+                    continue;
                 }
-                let error = component_error(table, "Discord RPC disconnected");
-                end_session(table, &mut handle, &worker_census);
+                let error = (code != LCSD_E_CANCELED)
+                    .then(|| component_error(table, "Discord RPC disconnected"));
+                if !end_session(&mut module, &mut handle, &worker_census, &worker_retained) {
+                    state = unavailable(&state, "discord module retained");
+                    let _ = worker_tx.send(state.clone());
+                    crate::log_warn!("Discord component retained: session teardown refused");
+                    break;
+                }
+                connected_since = None;
+                let Some(error) = error else {
+                    state = unavailable(&state, "reconfiguring");
+                    let _ = worker_tx.send(state.clone());
+                    backoff = Duration::from_secs(1);
+                    continue;
+                };
                 if worker_shutdown.load(Ordering::Relaxed) {
                     break;
                 }
@@ -1599,12 +1605,14 @@ fn spawn_worker(runtime: &Runtime, config: &Config) -> Result<std::thread::JoinH
                     backoff = Duration::from_secs(1);
                     continue;
                 }
-                connected_since = None;
                 state = unavailable(&state, &error);
                 let _ = worker_tx.send(state.clone());
                 crate::log_warn!("Discord RPC disconnected: {}", error);
                 let deadline = Instant::now() + backoff;
-                while Instant::now() < deadline && !worker_shutdown.load(Ordering::Relaxed) {
+                while Instant::now() < deadline
+                    && !worker_shutdown.load(Ordering::Relaxed)
+                    && !worker_disabled.load(Ordering::Acquire)
+                {
                     if session_config_changed(
                         &config,
                         &worker_config.read().unwrap_or_else(|e| e.into_inner()),
@@ -1615,8 +1623,14 @@ fn spawn_worker(runtime: &Runtime, config: &Config) -> Result<std::thread::JoinH
                 }
                 backoff = next_backoff(backoff);
             }
-            if !worker_retained.load(Ordering::Relaxed) {
-                unload_module(&mut module, &mut handle, &worker_census, &worker_retained);
+            if !worker_retained.load(Ordering::Acquire)
+                && !unload_module(&mut module, &mut handle, &worker_census, &worker_retained)
+            {
+                crate::log_warn!("Discord component retained: shutdown refused");
+            }
+            if worker_retained.load(Ordering::Acquire) {
+                // Retained component code may still hold the ABI callback context.
+                std::mem::forget(context);
             }
             worker_running.store(false, Ordering::SeqCst);
         }),
@@ -1682,22 +1696,37 @@ fn publish_component_state(
     }
 }
 
-/// Ends one session (stop -> join -> release of the handle) and keeps the MODULE loaded: the
-/// module is present exactly while Discord is enabled-and-demanded, and the next activation
-/// re-`start`s on the same module, so a session restart never re-loads the image.
-fn end_session(table: *const LcsdV1, handle: &mut *mut c_void, census: &Census) {
-    if handle.is_null() {
-        return;
+/// Release the session in ABI order. A refusal preserves both the handle and
+/// the loaded image; dropping the image could free code still in use.
+fn end_session(
+    module: &mut Option<Module>,
+    handle: &mut *mut c_void,
+    census: &Census,
+    retained: &AtomicBool,
+) -> bool {
+    if retained.load(Ordering::Acquire) {
+        return false;
     }
-    unsafe {
-        ((*table).stop)(*handle);
-        census.stops.fetch_add(1, Ordering::Relaxed);
-        ((*table).join)(*handle);
-        census.joins.fetch_add(1, Ordering::Relaxed);
-        ((*table).release)(*handle);
-        census.releases.fetch_add(1, Ordering::Relaxed);
+    if handle.is_null() {
+        return true;
+    }
+    let table = unsafe { &*module.as_ref().expect("session has a component").table };
+    for (step, calls) in [
+        (table.stop, &census.stops),
+        (table.join, &census.joins),
+        (table.release, &census.releases),
+    ] {
+        let status = step(*handle);
+        calls.fetch_add(1, Ordering::Relaxed);
+        if status != LCSD_OK {
+            std::mem::forget(module.take().unwrap());
+            retained.store(true, Ordering::Release);
+            census.retained.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
     }
     *handle = std::ptr::null_mut();
+    true
 }
 
 /// WO-TEL-D3-C (CLI, audit §10(v)): `--discord-authorize` is the documented temporary load. The
@@ -1713,11 +1742,15 @@ pub fn authorize(config: &Config, client_secret: &str) -> Result<(), String> {
         Ok(module) => module,
         Err(fault) => return Err(fault.diagnostic().to_string()),
     };
+    let boundary = CredentialBoundary::open(&credential_root()?, true)?;
+    let lock = boundary.lock_transaction()?;
     let context = WorkerContext {
         shutdown: Arc::new(AtomicBool::new(false)),
+        disabled: Arc::new(AtomicBool::new(false)),
         config: Arc::new(RwLock::new(config.clone())),
         session_config: RwLock::new(config.clone()),
         credentials: Arc::new(AtomicUsize::new(0)),
+        credential_transaction: Mutex::new(Some((boundary, lock))),
     };
     let api = host_api(&context);
     let settings = settings_from_config(config);
@@ -1755,6 +1788,20 @@ pub fn credential_path(user_id: &str) -> Result<PathBuf, String> {
 fn credential_user_id(name: &str) -> Option<&str> {
     let id = name.strip_prefix("discord-")?.strip_suffix(".token")?;
     validate_user_id(id).ok()
+}
+
+fn is_staged_credential(name: &str) -> bool {
+    let Some((final_name, nonce)) = name
+        .strip_suffix(".tmp")
+        .and_then(|base| base.rsplit_once('.'))
+    else {
+        return false;
+    };
+    credential_user_id(final_name).is_some()
+        && nonce.len() == 32
+        && nonce
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 fn dpapi(input: &[u8], protect: bool) -> Result<Vec<u8>, String> {
@@ -1812,6 +1859,20 @@ struct CredentialBoundary {
 }
 
 impl CredentialBoundary {
+    fn lock_transaction(&self) -> Result<File, String> {
+        use windows::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE};
+        use windows::Win32::Storage::FileSystem::{FILE_SHARE_MODE, OPEN_ALWAYS};
+
+        self.validate()?;
+        open_regular_no_reparse(
+            &self.root.join("discord-credentials.lock"),
+            GENERIC_READ.0 | GENERIC_WRITE.0,
+            FILE_SHARE_MODE(0),
+            OPEN_ALWAYS,
+        )
+        .map_err(|_| "Discord credential store is busy or its lock could not be opened".into())
+    }
+
     fn open(root: &Path, create_missing: bool) -> Result<Self, String> {
         use windows::Win32::Storage::FileSystem::{
             CreateFileW, GetDriveTypeW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
@@ -2095,10 +2156,10 @@ pub fn clear_token() -> Result<(), String> {
 fn clear_tokens_at(root: &Path) -> Result<(), String> {
     let boundary = match CredentialBoundary::open(root, false) {
         Ok(boundary) => boundary,
-        Err(_) if !root.exists() => return Ok(()),
+        Err(_) if credential_path_missing(root) => return Ok(()),
         Err(error) => return Err(error),
     };
-    boundary.validate()?;
+    let _transaction = boundary.lock_transaction()?;
     let mut owned = Vec::new();
     for entry in std::fs::read_dir(root)
         .map_err(|_| "Discord credential directory could not be enumerated")?
@@ -2108,15 +2169,23 @@ fn clear_tokens_at(root: &Path) -> Result<(), String> {
         let Some(name) = name.to_str() else {
             continue;
         };
-        if name == "discord.token" || credential_user_id(name).is_some() {
+        let name = name.to_ascii_lowercase();
+        if name == "discord.token"
+            || credential_user_id(&name).is_some()
+            || is_staged_credential(&name)
+        {
             owned.push(entry.path());
         }
     }
-    drop(boundary);
+    let mut failure = None;
     for path in owned {
-        clear_token_at(&path)?;
+        if let Err(error) = clear_token_at(&path) {
+            failure.get_or_insert(error);
+        }
     }
-    Ok(())
+    failure.map_or(Ok(()), |error| {
+        Err(format!("not all Discord credentials were removed: {error}"))
+    })
 }
 
 fn clear_token_at(path: &Path) -> Result<(), String> {
@@ -2130,7 +2199,7 @@ fn clear_token_at(path: &Path) -> Result<(), String> {
         .ok_or("Discord credential path has no parent")?;
     let boundary = match CredentialBoundary::open(parent, false) {
         Ok(boundary) => boundary,
-        Err(_) if !parent.exists() => return Ok(()),
+        Err(_) if credential_path_missing(parent) => return Ok(()),
         Err(error) => return Err(error),
     };
     boundary.validate()?;
@@ -2141,7 +2210,7 @@ fn clear_token_at(path: &Path) -> Result<(), String> {
         OPEN_EXISTING,
     ) {
         Ok(file) => file,
-        Err(_) if !path.exists() => return Ok(()),
+        Err(_) if credential_path_missing(path) => return Ok(()),
         Err(error) => return Err(error),
     };
     let disposition = FILE_DISPOSITION_INFO {
@@ -2159,6 +2228,10 @@ fn clear_token_at(path: &Path) -> Result<(), String> {
     drop(file);
     drop(boundary);
     Ok(())
+}
+
+fn credential_path_missing(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
 }
 
 #[derive(Clone, Debug)]
@@ -2653,6 +2726,20 @@ mod tests {
     }
 
     #[test]
+    fn clear_removes_case_variants_and_continues_after_a_refused_record() {
+        let temp = TestDir::new();
+        let root = temp.0.join("runtime");
+        std::fs::create_dir(&root).unwrap();
+        let record = root.join("DISCORD-111.TOKEN");
+        std::fs::write(&record, b"fixture").unwrap();
+        let refused = root.join("discord-222.token");
+        std::fs::create_dir(&refused).unwrap();
+        assert!(clear_tokens_at(&root).unwrap_err().contains("not all"));
+        assert!(!record.exists());
+        assert!(refused.is_dir());
+    }
+
+    #[test]
     fn credential_boundary_rejects_hard_link_and_reparse_targets() {
         let temp = TestDir::new();
         let root = temp.0.join("runtime");
@@ -3142,8 +3229,9 @@ mod tests {
             "L4 (restated): a bounded 100 ms park quantum remains, never a busy loop"
         );
         assert!(
-            loop_src.contains("if !provider_enabled(&config) {"),
-            "the accepted config gate drives the park arm unchanged"
+            loop_src.contains("|| !provider_enabled(&config)")
+                && loop_src.contains("worker_disabled.load(Ordering::Acquire)"),
+            "the config gate and sticky disable both drive worker teardown"
         );
         let spawn_body = fn_body(&source, "pub fn spawn(config: &Config) -> Runtime {");
         assert!(
@@ -3199,7 +3287,7 @@ mod tests {
         );
         assert!(
             update.contains("self.reconcile();"),
-            "D3-C: the reload edge is what spawns/joins the worker (hot reload reaches the gate)"
+            "D3-C: the reload edge drives the enable/disable gate"
         );
         assert!(
             source.contains("generation: Arc<AtomicU64>,"),
@@ -3458,6 +3546,15 @@ mod tests {
             last_error: stub_last_error,
         };
 
+        extern "system" fn canceled_poll(_handle: *mut c_void, _timeout_ms: u32) -> i32 {
+            LCSD_E_CANCELED
+        }
+
+        pub static TABLE_RECONNECT_REFUSAL: LcsdV1 = LcsdV1 {
+            poll_io: canceled_poll,
+            ..TABLE_RETAINED
+        };
+
         pub fn loader(
             _diagnostic: &mut [u8; LOADER_DIAGNOSTIC_CAPACITY],
         ) -> Result<Module, LoadFault> {
@@ -3598,6 +3695,7 @@ mod tests {
     ) -> Option<DiscordState> {
         let deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < deadline {
+            runtime.reap_disabled(|| {});
             if let Ok(update) = runtime.updates.try_recv() {
                 if want(&update) {
                     return Some(update);
@@ -3606,6 +3704,15 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         None
+    }
+
+    fn wait_for_disabled_worker(runtime: &Runtime) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while runtime.retiring() && Instant::now() < deadline {
+            runtime.reap_disabled(|| {});
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!runtime.retiring() && !runtime.worker_running());
     }
 
     /// V1(a): the disabled / unconfigured case performs NO component call, spawns NO worker thread
@@ -4209,7 +4316,8 @@ mod tests {
             );
             runtime.update_config(&off);
             let deadline = Instant::now() + Duration::from_secs(2);
-            while runtime.worker_running() && Instant::now() < deadline {
+            while runtime.census_snapshot().worker_joins < want && Instant::now() < deadline {
+                runtime.reap_disabled(|| {});
                 std::thread::sleep(Duration::from_millis(5));
             }
             assert!(
@@ -4311,10 +4419,7 @@ mod tests {
                 "cycle {cycle}: the activation edge made exactly one attempt"
             );
             runtime.update_config(&off);
-            let deadline = Instant::now() + Duration::from_secs(2);
-            while runtime.worker_running() && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(5));
-            }
+            wait_for_disabled_worker(&runtime);
             assert!(
                 !component_loaded(&path),
                 "cycle {cycle}: GetModuleHandleW sees no component module"
@@ -4336,6 +4441,24 @@ mod tests {
 
     /// V1: the refuse-unload-if-inflight policy. A component that reports work in flight is NOT
     /// unloaded; the module is retained, the state reports it, and no unload is claimed.
+    #[test]
+    fn a_reconnect_teardown_refusal_retains_the_component_and_blocks_new_sessions() {
+        let cfg = enabled_config("123456789012345678");
+        let runtime = spawn_with(&cfg, |_| {
+            Ok(Module {
+                library: windows::Win32::Foundation::HMODULE(std::ptr::null_mut()),
+                table: &stub_v1::TABLE_RECONNECT_REFUSAL,
+            })
+        });
+        wait_for_state(&runtime, |state| state.error == "discord module retained")
+            .expect("session teardown refusal must be reported");
+        runtime.update_config(&cfg);
+        assert!(runtime.module_retained());
+        let census = runtime.census_snapshot();
+        assert_eq!((census.starts, census.stops, census.joins), (1, 1, 1));
+        assert_eq!((census.releases, census.unloads), (0, 0));
+    }
+
     #[test]
     fn discord_refuses_unload_while_the_component_reports_work_in_flight_and_retains_the_module() {
         let on = enabled_config("123456789012345678");
@@ -4452,11 +4575,16 @@ mod tests {
         save_credential(&owned, "111", b"version-2-record-for-111").unwrap();
         let legacy = root.join("discord.token");
         std::fs::write(&legacy, b"legacy").unwrap();
+        let staged = root.join("discord-222.token.0123456789abcdef0123456789abcdef.tmp");
+        std::fs::copy(&owned, &staged).unwrap();
+        let unrelated = root.join("discord-222.token.notes.tmp");
+        std::fs::write(&unrelated, b"unrelated").unwrap();
         clear_tokens_at(&root).unwrap();
         assert!(
-            !owned.exists() && !legacy.exists(),
+            !owned.exists() && !legacy.exists() && !staged.exists(),
             "the shipped clear semantics (exact ownership + legacy) survive the split"
         );
+        assert_eq!(std::fs::read(unrelated).unwrap(), b"unrelated");
         // The DLL-free claim is a SOURCE property of the CLI path: neither entry point names the
         // loader, a module handle, the v1 table, or any ABI entry, so no component code can run.
         let source = include_str!("discord.rs").replace("\r\n", "\n");
@@ -4479,6 +4607,25 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn credential_clear_refuses_an_inflight_refresh() {
+        let temp = TestDir::new();
+        let root = temp.0.join("credentials");
+        let path = credential_path_at(&root, "111").unwrap();
+        save_credential(&path, "111", b"old-test-record").unwrap();
+        let boundary = CredentialBoundary::open(&root, false).unwrap();
+        let refresh = boundary.lock_transaction().unwrap();
+        assert_eq!(
+            load_credential_blob(&path).unwrap().as_deref(),
+            Some(b"old-test-record".as_slice())
+        );
+        assert!(clear_tokens_at(&root).unwrap_err().contains("busy"));
+        save_credential(&path, "111", b"rotated-test-record").unwrap();
+        drop(refresh);
+        clear_tokens_at(&root).unwrap();
+        assert!(load_credential_blob(&path).unwrap().is_none());
     }
 
     /// V1: `authorize` is the documented temporary load: one component authorize call, and the
@@ -4763,8 +4910,8 @@ mod tests {
             .find("session_backoff(backoff, connected_since, now)")
             .expect("the reset is measured from the session start");
         let matched = body
-            .find("match code {")
-            .expect("the worker branches on the poll status");
+            .find("if matches!(code, LCSD_OK | LCSD_IDLE) {\n                    continue;")
+            .expect("successful polls bypass the shared teardown path");
         assert!(
             measured < matched,
             "the reset is on the shared path, so the disconnect-side twin uses the same measurement"
@@ -4772,9 +4919,12 @@ mod tests {
         let disconnect_wait = body
             .rfind("let deadline = Instant::now() + backoff;")
             .expect("a backoff-bounded wait follows the disconnect");
+        let teardown = body
+            .find("if !end_session(")
+            .expect("poll failures pass through checked session teardown");
         assert!(
-            disconnect_wait > matched,
-            "that deadline is the disconnect-side wait, taken AFTER the session-measured reset"
+            matched < teardown && teardown < disconnect_wait,
+            "the disconnect-side wait follows both the session-measured reset and teardown"
         );
         let arm_head = body
             .find("Ok(started_handle) => {")
@@ -4993,6 +5143,7 @@ mod tests {
             discord_enabled: false,
             ..config.clone()
         });
+        wait_for_disabled_worker(&runtime);
         let census = runtime.census_snapshot();
         assert_eq!(
             census.stops, 1,
@@ -5387,8 +5538,7 @@ mod tests {
                 }
             }
             if let Some(deadline) = session.disable_deadline {
-                // update_config joins synchronously. Wait only for the host cancellation bit,
-                // then let the worker loop head perform disable (not the canceled-poll path).
+                // Wait for host cancellation, then let the worker loop head perform teardown.
                 // Stay in this mode if the worker sees the config write before its generation bump.
                 while Instant::now() < deadline {
                     if (session.api.canceled)(session.api.context) != 0 {
@@ -5461,7 +5611,7 @@ mod tests {
                 discord_enabled: false,
                 ..on.clone()
             });
-            assert!(!runtime.worker_running());
+            wait_for_disabled_worker(runtime);
         }
 
         fn drain(runtime: &Runtime, max: usize) -> Vec<DiscordState> {
@@ -5562,8 +5712,27 @@ mod tests {
             runtime.update_config(&b);
             a_done.send(Step::Cancel).unwrap();
             driver.gate(b'B', 0).send(Step::Through(1)).unwrap();
-            disable(&runtime, &b, driver.gate(b'B', 1));
+            let blocked = driver.gate(b'B', 1);
+            runtime.update_config(&Config {
+                discord_enabled: false,
+                ..b.clone()
+            });
+            assert!(
+                runtime.worker_running(),
+                "disable returns while the native call is still blocked"
+            );
             runtime.update_config(&c);
+            assert_eq!(
+                runtime.census_snapshot().spawns,
+                1,
+                "no parallel replacement"
+            );
+            blocked.send(Step::AwaitDisable).unwrap();
+            let deadline = Instant::now() + WAIT;
+            while runtime.retiring() && Instant::now() < deadline {
+                runtime.reap_disabled(|| {});
+                std::thread::yield_now();
+            }
             driver.gate(b'C', 0).send(Step::Through(1)).unwrap();
             let c_next = driver.gate(b'C', 1);
 

@@ -2,10 +2,16 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::os::windows::ffi::OsStrExt;
+use std::os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHandle};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Storage::FileSystem::{
+    GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum Level {
@@ -48,6 +54,7 @@ struct RotatingFile {
     max_bytes: u64,
     backups: i32,
     next_slot: i32,
+    write_failed: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -61,10 +68,12 @@ static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 impl RotatingFile {
     fn open(path: PathBuf, max_bytes: u64, backups: i32) -> io::Result<Self> {
+        let path = std::path::absolute(path)?;
+        let _directories = pin_log_parent(&path)?;
         normalize_set(&path, max_bytes, backups)?;
-        let size = existing_len(&path)?;
         let next_slot = next_backup_slot(&path, backups)?;
-        let file = OpenOptions::new().create(true).append(true).open(&path)?;
+        let file = open_log(&path, OpenOptions::new().create(true).append(true))?;
+        let size = file.metadata()?.len();
         Ok(Self {
             path,
             file: Some(file),
@@ -72,6 +81,7 @@ impl RotatingFile {
             max_bytes,
             backups,
             next_slot,
+            write_failed: false,
         })
     }
 
@@ -82,39 +92,92 @@ impl RotatingFile {
                 "log line exceeds cap",
             ));
         }
+        if self.file.is_none() {
+            self.reopen()?;
+        }
         if self.size.saturating_add(bytes.len() as u64) > self.max_bytes {
             if let Err(error) = self.rotate(RotationFault::None) {
-                self.file = OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&self.path)
-                    .ok();
+                // Keep the rotation error; a failed reopen is retried on the next write.
+                let _ = self.reopen();
                 return Err(error);
             }
         }
-        self.file
-            .as_mut()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "log file closed"))?
-            .write_all(bytes)?;
+        if let Err(error) = self.file.as_mut().unwrap().write_all(bytes) {
+            // A partial write can change the length even though write_all failed.
+            self.file.take();
+            return Err(error);
+        }
         self.size += bytes.len() as u64;
         Ok(())
     }
 
+    fn reopen(&mut self) -> io::Result<()> {
+        let _directories = pin_log_parent(&self.path)?;
+        let file = open_log(&self.path, OpenOptions::new().create(true).append(true))?;
+        self.size = file.metadata()?.len();
+        self.file = Some(file);
+        Ok(())
+    }
+
     fn rotate(&mut self, fault: RotationFault) -> io::Result<()> {
+        let _directories = pin_log_parent(&self.path)?;
         self.file.take();
         let backup = backup_path(&self.path, self.next_slot);
+        let file = open_log(&self.path, OpenOptions::new().read(true).write(true))?;
         rotate_to(&self.path, &backup, self.max_bytes, fault)?;
-        self.file = Some(
-            OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(&self.path)?,
-        );
+        check_log_handle(&file, false)?;
+        file.set_len(0)?;
+        self.file = Some(file);
         self.size = 0;
         self.next_slot = self.next_slot % self.backups + 1;
         Ok(())
     }
+}
+
+fn pin_log_parent(path: &Path) -> io::Result<Vec<File>> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::other("log path has no parent"))?;
+    let mut ancestors: Vec<_> = parent.ancestors().collect();
+    ancestors.reverse();
+    ancestors
+        .into_iter()
+        .map(|ancestor| {
+            let file = OpenOptions::new()
+                .access_mode(FILE_READ_ATTRIBUTES.0)
+                .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
+                .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).0)
+                .open(ancestor)?;
+            check_log_handle(&file, true)?;
+            Ok(file)
+        })
+        .collect()
+}
+
+fn open_log(path: &Path, options: &mut OpenOptions) -> io::Result<File> {
+    let file = options
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
+        .open(path)?;
+    check_log_handle(&file, false)?;
+    Ok(file)
+}
+
+fn check_log_handle(file: &File, directory: bool) -> io::Result<()> {
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }
+        .map_err(io::Error::other)?;
+    let attributes = info.dwFileAttributes;
+    if attributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
+        || (attributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0) != directory
+        || (!directory && info.nNumberOfLinks != 1)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unsafe log path",
+        ));
+    }
+    Ok(())
 }
 
 static LOGGER: std::sync::OnceLock<Logger> = std::sync::OnceLock::new();
@@ -145,7 +208,7 @@ pub fn log(level: Level, message: &str) {
         return;
     }
     let message: String = message.chars().take(4096).collect();
-    let line = format!("{} [{}] {}\n", chrono_friendly_now(), level.name(), message);
+    let line = format!("{} [{}] {}\n", utc_timestamp(), level.name(), message);
     print!("{}", line);
     let _ = std::io::stdout().flush();
     let mut guard = logger
@@ -153,9 +216,15 @@ pub fn log(level: Level, message: &str) {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some(file) = guard.as_mut() {
-        // Drop only this line; retaining the sink lets a transient filesystem
-        // failure recover on the next independent log call without recursion.
-        let _ = file.write(line.as_bytes());
+        match file.write(line.as_bytes()) {
+            Ok(()) => file.write_failed = false,
+            Err(error) => {
+                if !file.write_failed {
+                    let _ = writeln!(io::stderr(), "LCDSirPlus log write failed: {error}");
+                    file.write_failed = true;
+                }
+            }
+        }
     }
 }
 
@@ -165,17 +234,12 @@ fn normalize_set(path: &Path, max_bytes: u64, backups: i32) -> io::Result<()> {
         .collect();
     let mut oversized = Vec::new();
     for candidate in &retained {
-        match std::fs::metadata(candidate) {
-            Ok(metadata) if !metadata.is_file() => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "log path is not a regular file",
-                ));
+        match open_log(candidate, OpenOptions::new().read(true)) {
+            Ok(file) => {
+                if file.metadata()?.len() > max_bytes {
+                    oversized.push(candidate.clone());
+                }
             }
-            Ok(metadata) if metadata.len() > max_bytes => {
-                oversized.push(candidate.clone());
-            }
-            Ok(_) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
         }
@@ -230,7 +294,7 @@ fn prepare_tail(source: &Path, max_bytes: u64) -> io::Result<PathBuf> {
         .create_new(true)
         .open(&temporary)?;
     let result = (|| {
-        let mut input = File::open(source)?;
+        let mut input = open_log(source, OpenOptions::new().read(true))?;
         let length = input.metadata()?.len();
         input.seek(SeekFrom::Start(length.saturating_sub(max_bytes)))?;
         io::copy(&mut input.take(max_bytes), &mut output)?;
@@ -282,42 +346,12 @@ fn backup_path(path: &Path, index: i32) -> PathBuf {
     path.with_extension(format!("log.{index}"))
 }
 
-fn existing_len(path: &Path) -> io::Result<u64> {
-    match std::fs::metadata(path) {
-        Ok(metadata) => Ok(metadata.len()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(0),
-        Err(error) => Err(error),
-    }
-}
-
-fn chrono_friendly_now() -> String {
-    // UTC timestamp without external crates.
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::SystemTime::UNIX_EPOCH)
-        .unwrap_or_default();
-    let secs = now.as_secs();
-    let millis = now.subsec_millis();
-    let days = secs / 86400;
-    let (y, mo, d) = civil_from_days(days as i64);
-    let (h, mi, s) = ((secs / 3600) % 24, (secs / 60) % 60, secs % 60);
+fn utc_timestamp() -> String {
+    let now = unsafe { windows::Win32::System::SystemInformation::GetSystemTime() };
     format!(
         "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
-        y, mo, d, h, mi, s, millis
+        now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond, now.wMilliseconds
     )
-}
-
-/// Howard Hinnant's civil-from-days algorithm.
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
 #[macro_export]
@@ -359,11 +393,13 @@ mod tests {
     }
 
     #[test]
-    fn civil_from_days_matches_known_dates() {
-        // 2026-08-08 is day 20673 since epoch.
-        assert_eq!(civil_from_days(20673), (2026, 8, 8));
-        assert_eq!(civil_from_days(0), (1970, 1, 1));
-        assert_eq!(civil_from_days(19723), (2024, 1, 1));
+    fn timestamp_keeps_the_log_schema() {
+        let timestamp = utc_timestamp();
+        let shape: String = timestamp
+            .chars()
+            .map(|c| if c.is_ascii_digit() { '0' } else { c })
+            .collect();
+        assert_eq!(shape, "0000-00-00T00:00:00.000Z");
     }
 
     #[test]
@@ -503,6 +539,20 @@ mod tests {
     }
 
     #[test]
+    fn closed_log_reopens_for_a_short_line() {
+        let dir = temp_dir("closed-handle");
+        let path = dir.join("lcdsirplus.log");
+        let mut file = RotatingFile::open(path.clone(), 32, 1).unwrap();
+        file.write(b"before\n").unwrap();
+        // This is the state left when both rotation and its fallback open fail.
+        file.file.take();
+        file.write(b"after\n").unwrap();
+        drop(file);
+        assert_eq!(std::fs::read(&path).unwrap(), b"before\nafter\n");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn invalid_log_paths_fail_without_panicking_or_overwriting() {
         let dir = temp_dir("failure");
         let parent_file = dir.join("not-a-directory");
@@ -515,5 +565,17 @@ mod tests {
         assert!(RotatingFile::open(path.clone(), 4, 1).is_err());
         assert_eq!(std::fs::read(path).unwrap(), b"12345678");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn linked_logs_are_refused_without_touching_the_target() {
+        let dir = temp_dir("linked");
+        let target = dir.join("other.txt");
+        let path = dir.join("lcdsirplus.log");
+        std::fs::write(&target, b"untouched").unwrap();
+        std::fs::hard_link(&target, &path).unwrap();
+        assert!(RotatingFile::open(path, 16, 1).is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"untouched");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
