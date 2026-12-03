@@ -24,17 +24,18 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NOTIFYICONDATAW, NOTIFY_ICON_DATA_FLAGS, NOTIFY_ICON_MESSAGE,
+    Shell_NotifyIconW, NIM_ADD, NIM_MODIFY, NOTIFYICONDATAW, NOTIFY_ICON_DATA_FLAGS,
+    NOTIFY_ICON_MESSAGE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AdjustWindowRect, AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
-    DispatchMessageW, GetCursorPos, GetMessageW, LoadCursorW, LoadIconW, PostMessageW,
-    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, ShowWindow,
-    TrackPopupMenu, TranslateMessage, CW_USEDEFAULT, HICON, HMENU, IDC_ARROW, IDI_APPLICATION,
-    MA_NOACTIVATE, MENU_ITEM_FLAGS, MSG, SW_HIDE, SW_SHOWNOACTIVATE, TRACK_POPUP_MENU_FLAGS,
-    WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_CREATE, WM_DESTROY,
-    WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_PAINT, WM_RBUTTONDOWN, WNDCLASSW, WS_EX_NOACTIVATE,
-    WS_OVERLAPPEDWINDOW,
+    AdjustWindowRectEx, AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
+    DispatchMessageW, GetCursorPos, GetMessageW, KillTimer, LoadCursorW, LoadIconW, PostMessageW,
+    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetTimer,
+    ShowWindow, TrackPopupMenu, TranslateMessage, CW_USEDEFAULT, HICON, HMENU, IDC_ARROW,
+    IDI_APPLICATION, MA_NOACTIVATE, MENU_ITEM_FLAGS, MSG, SW_HIDE, SW_SHOWNOACTIVATE,
+    TRACK_POPUP_MENU_FLAGS, WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU,
+    WM_CREATE, WM_DESTROY, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_PAINT, WM_RBUTTONDOWN, WM_TIMER,
+    WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW,
 };
 
 pub const FRAME_W: u32 = crate::model::WIDTH as u32;
@@ -43,6 +44,8 @@ const WM_APP_FRAME: u32 = WM_APP + 1;
 const WM_APP_TRAY: u32 = WM_APP + 2;
 const ID_MENU_SHOW: usize = 1001;
 const ID_MENU_EXIT: usize = 1002;
+const ID_TRAY_RETRY: usize = 1;
+const TRAY_RETRY_MS: u32 = 1_000;
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 static TRAY_READY: AtomicBool = AtomicBool::new(false);
 
@@ -68,7 +71,7 @@ fn preview_size(scale: i32) -> (i32, i32) {
 }
 
 fn preview_ex_style() -> WINDOW_EX_STYLE {
-    WS_EX_NOACTIVATE
+    WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW
 }
 
 fn preview_show_command(visible: bool) -> windows::Win32::UI::WindowsAndMessaging::SHOW_WINDOW_CMD {
@@ -349,9 +352,6 @@ impl Ui {
 
     #[allow(dead_code)] // tray toggle drives visibility directly; API kept for config changes
     pub fn set_preview_visible(&self, visible: bool) {
-        if !visible && !TRAY_READY.load(Ordering::Relaxed) {
-            return;
-        }
         let before = UI.preview_visible.swap(visible, Ordering::Relaxed);
         if before == visible {
             return;
@@ -429,21 +429,25 @@ fn ui_main(ready: &std::sync::mpsc::SyncSender<Result<(), String>>) -> Result<()
         }
 
         let scale = UI.scale.load(Ordering::Relaxed) as i32;
-        let mut rect = windows::Win32::Foundation::RECT::default();
-        let _ = AdjustWindowRect(&mut rect, WS_OVERLAPPEDWINDOW, false);
         let (client_w, client_h) = preview_size(scale);
-        let width = client_w + (rect.right - rect.left);
-        let height = client_h + (rect.bottom - rect.top);
+        let ex_style = preview_ex_style();
+        let mut rect = windows::Win32::Foundation::RECT {
+            right: client_w,
+            bottom: client_h,
+            ..Default::default()
+        };
+        AdjustWindowRectEx(&mut rect, WS_OVERLAPPEDWINDOW, false, ex_style)
+            .map_err(|error| format!("could not size preview window: {error}"))?;
         let window_name: Vec<u16> = "LCDSirPlus Preview\0".encode_utf16().collect();
         let hwnd = CreateWindowExW(
-            preview_ex_style(),
+            ex_style,
             PCWSTR::from_raw(class_name.as_ptr()),
             PCWSTR::from_raw(window_name.as_ptr()),
             WS_OVERLAPPEDWINDOW,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            width,
-            height,
+            rect.right - rect.left,
+            rect.bottom - rect.top,
             None,
             None,
             hinstance,
@@ -451,16 +455,14 @@ fn ui_main(ready: &std::sync::mpsc::SyncSender<Result<(), String>>) -> Result<()
         )
         .map_err(|error| format!("could not create preview window: {error}"))?;
         let tray_ready = add_tray_icon(hwnd, icon);
-        TRAY_READY.store(tray_ready, Ordering::Relaxed);
+        apply_tray_registration(hwnd, tray_ready)?;
         if !tray_ready {
-            crate::log_warn!("notification area unavailable at startup; showing the preview");
-            UI.preview_visible.store(true, Ordering::Relaxed);
-            UI.manual_visibility.store(true, Ordering::Relaxed);
+            crate::log_warn!("notification area unavailable at startup; retrying the tray icon");
         }
         UI.hwnd.store(hwnd.0 as isize, Ordering::SeqCst);
         // The window-ready handoff (WO-OPT03 repair): an exit signal or a publish
-        // edge that arrived while `hwnd` was still 0 is delivered here, before the
-        // tray icon exists, so neither is stranded (F-AUD-OPT03-1/-2).
+        // edge that arrived while `hwnd` was still 0 is delivered here so
+        // neither is stranded (F-AUD-OPT03-1/-2).
         window_ready_handoff(hwnd, notify_frame);
 
         let visible = UI.preview_visible.load(Ordering::Relaxed);
@@ -483,6 +485,7 @@ fn ui_main(ready: &std::sync::mpsc::SyncSender<Result<(), String>>) -> Result<()
             DispatchMessageW(&msg);
         }
         UI.hwnd.store(0, Ordering::SeqCst);
+        let _ = KillTimer(hwnd, ID_TRAY_RETRY);
         remove_tray_icon(hwnd);
         Ok(())
     }
@@ -563,12 +566,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             PostQuitMessage(0);
             LRESULT(0)
         }
-        msg if msg != 0 && msg == TASKBAR_CREATED.load(Ordering::Relaxed) => {
-            if let Ok(module) = GetModuleHandleW(None) {
-                TRAY_READY.store(
-                    add_tray_icon(hwnd, load_app_icon(HINSTANCE::from(module))),
-                    Ordering::Relaxed,
-                );
+        msg if (msg != 0 && msg == TASKBAR_CREATED.load(Ordering::Relaxed))
+            || (msg == WM_TIMER
+                && wparam.0 == ID_TRAY_RETRY
+                && !TRAY_READY.load(Ordering::Relaxed)) =>
+        {
+            let registered = GetModuleHandleW(None)
+                .is_ok_and(|module| add_tray_icon(hwnd, load_app_icon(HINSTANCE::from(module))));
+            if let Err(error) = apply_tray_registration(hwnd, registered) {
+                crate::log_error!("{error}");
             }
             LRESULT(0)
         }
@@ -579,9 +585,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 unsafe fn toggle_preview(hwnd: HWND) {
     let before = UI.preview_visible.load(Ordering::Relaxed);
     let visible = !before;
-    if !visible && !TRAY_READY.load(Ordering::Relaxed) {
-        return;
-    }
     UI.manual_visibility.store(true, Ordering::Relaxed);
     UI.preview_visible.store(visible, Ordering::Relaxed);
     let _ = ShowWindow(hwnd, preview_show_command(visible));
@@ -640,7 +643,21 @@ unsafe fn add_tray_icon(hwnd: HWND, icon: HICON) -> bool {
             nid.szTip[i] = c;
         }
     }
-    Shell_NotifyIconW(NOTIFY_ICON_MESSAGE(0x00000000), &nid).as_bool() // NIM_ADD
+    // A retry can add the icon before Explorer's TaskbarCreated message arrives.
+    Shell_NotifyIconW(NIM_ADD, &nid).as_bool() || Shell_NotifyIconW(NIM_MODIFY, &nid).as_bool()
+}
+
+unsafe fn apply_tray_registration(hwnd: HWND, registered: bool) -> Result<(), String> {
+    TRAY_READY.store(registered, Ordering::Relaxed);
+    if registered {
+        let _ = KillTimer(hwnd, ID_TRAY_RETRY);
+    } else if SetTimer(hwnd, ID_TRAY_RETRY, TRAY_RETRY_MS, None) == 0 {
+        return Err(format!(
+            "could not schedule notification area retry: {}",
+            windows::core::Error::from_win32()
+        ));
+    }
+    Ok(())
 }
 
 unsafe fn remove_tray_icon(hwnd: HWND) {
@@ -692,8 +709,12 @@ mod tests {
     }
 
     #[test]
-    fn preview_uses_no_activate_window_behavior() {
+    fn preview_stays_off_taskbar_and_does_not_activate() {
+        use windows::Win32::UI::WindowsAndMessaging::WS_EX_APPWINDOW;
+
         assert_ne!(preview_ex_style().0 & WS_EX_NOACTIVATE.0, 0);
+        assert_ne!(preview_ex_style().0 & WS_EX_TOOLWINDOW.0, 0);
+        assert_eq!(preview_ex_style().0 & WS_EX_APPWINDOW.0, 0);
         assert_eq!(preview_show_command(true), SW_SHOWNOACTIVATE);
         assert_eq!(
             preview_mouse_activation(WM_MOUSEACTIVATE),
@@ -719,6 +740,60 @@ mod tests {
 
     fn serial() -> std::sync::MutexGuard<'static, ()> {
         SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[test]
+    fn tray_registration_failure_does_not_open_the_hidden_preview() {
+        use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, WINDOW_STYLE};
+
+        let _guard = serial();
+        unsafe {
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                windows::core::w!("STATIC"),
+                PCWSTR::null(),
+                WINDOW_STYLE(0),
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("create hidden tray retry test window");
+            let was_ready = TRAY_READY.load(Ordering::Relaxed);
+            let was_visible = UI.preview_visible.swap(false, Ordering::Relaxed);
+            let was_manual = UI.manual_visibility.swap(false, Ordering::Relaxed);
+
+            let failure = apply_tray_registration(hwnd, false);
+            let after_failure = (
+                TRAY_READY.load(Ordering::Relaxed),
+                UI.preview_visible.load(Ordering::Relaxed),
+                UI.manual_visibility.load(Ordering::Relaxed),
+            );
+            let retry_scheduled = KillTimer(hwnd, ID_TRAY_RETRY).is_ok();
+            let retry = apply_tray_registration(hwnd, false);
+            // A G13 connection can hide an automatic preview before the tray is ready.
+            UI.preview_visible.store(true, Ordering::Relaxed);
+            let previous_handle = UI.hwnd.swap(0, Ordering::Relaxed);
+            Ui::test_ui().set_preview_auto_visible(false);
+            UI.hwnd.store(previous_handle, Ordering::Relaxed);
+            let success = apply_tray_registration(hwnd, true);
+            let retry_stopped = KillTimer(hwnd, ID_TRAY_RETRY).is_err();
+            let after_success = (
+                TRAY_READY.swap(was_ready, Ordering::Relaxed),
+                UI.preview_visible.swap(was_visible, Ordering::Relaxed),
+                UI.manual_visibility.swap(was_manual, Ordering::Relaxed),
+            );
+            DestroyWindow(hwnd).expect("destroy tray retry test window");
+
+            assert!(failure.is_ok() && retry.is_ok() && success.is_ok());
+            assert_eq!(after_failure, (false, false, false));
+            assert!(retry_scheduled && retry_stopped);
+            assert_eq!(after_success, (true, false, false));
+        }
     }
 
     fn slot_guard() -> std::sync::MutexGuard<'static, Vec<u8>> {

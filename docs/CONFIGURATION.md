@@ -76,7 +76,12 @@ For display message meanings and setup tasks, see the
 | `safe_mode` | `0` | boolean | Restrict the normal dashboard to local CPU, RAM, and clock data; harmless slot cycling remains available. |
 
 `preview_mode auto` shows the preview when neither physical G13 connection is
-active. A tray toggle overrides later automatic visibility changes.
+active. Use `preview_mode never` to keep it hidden automatically, even while
+the G13 is disconnected. The preview is a floating window without a taskbar
+button; open or hide it from the notification area. A tray toggle overrides
+later automatic visibility changes. If the notification area is still
+starting, LCDSirPlus retries adding its icon without changing the preview
+setting.
 
 Layouts are fixed:
 
