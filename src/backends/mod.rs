@@ -925,6 +925,10 @@ thread_local! {
     static HID_PACK_POLL: std::cell::RefCell<Option<HidPackPoll>> = const {
         std::cell::RefCell::new(None)
     };
+    static STOP_CLOSE_COMMANDS: std::cell::RefCell<Option<Arc<CommandQueue>>> = const {
+        std::cell::RefCell::new(None)
+    };
+    static STOP_CLOSE_OPENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Scripted device history: `(scenario, event, session, device key)`. Events:
@@ -1011,6 +1015,10 @@ impl ScriptedDevice {
     }
 
     fn close(&self, blank: bool) -> Result<(), LossError> {
+        if matches!(self.scenario, "stop-reconnect" | "stop-owner") {
+            // Synthetic native-close boundary: stop arrives before close returns.
+            STOP_CLOSE_COMMANDS.with(|slot| slot.borrow().as_ref().unwrap().shutdown());
+        }
         if blank {
             self.record("close-blank", Vec::new());
         }
@@ -1027,40 +1035,46 @@ type ProbeCandidates = fn(BackendKind) -> bool;
 
 fn open_physical(kind: BackendKind, friendly_name: &str) -> Result<PhysicalDevice, LossError> {
     hid::check_hid_drain()?;
-    // WO-U46G item 3 (audit finding #6) supersedes WO-U46B's refusal for a mode
-    // that cannot own the SDK: the circuit guards SDK calls only, so the branch
-    // is entered only by a mode that may own an SDK device. An explicit `hid`
-    // selection is the backend the user chose, and with the audit #1 wedge
-    // (circuit open, episode live, window empty) the flag was permanent after a
-    // transient SDK hang: `hid` was then refused forever while the G13 was
-    // reachable, panel blank until the process restarted. The 46b core property
-    // stands: the resolver stays inside this gate, so `hid`/`virtual` can never
-    // receive an SDK device, and `hid` still refuses the device while LCore
-    // owns it - `select_physical_kind` answers OwnerConflict below and
-    // `src/backends/hid.rs:359-370` re-checks ownership after the exclusive
-    // open. SDK/auto keep the 45a shape byte-identically, and `virtual` never
-    // reaches this function in production (`worker()` routes it to
-    // `virtual_worker`).
-    if sdk::circuit_open() && sdk_permits_ownership(kind) {
+    open_physical_with(
+        kind,
+        sdk::circuit_open(),
+        sdk::lcore,
+        || sdk::try_circuit_recovery(friendly_name).map(PhysicalDevice::Sdk),
+        |selected, owner| match (selected, owner) {
+            (BackendKind::Sdk, Some(owner)) => {
+                sdk::SdkDevice::open(&owner, friendly_name).map(PhysicalDevice::Sdk)
+            }
+            (BackendKind::Hid, None) => {
+                hid::HidDevice::open().map(|(device, _)| PhysicalDevice::Hid(device))
+            }
+            _ => unreachable!(),
+        },
+    )
+}
+
+fn open_physical_with<T>(
+    kind: BackendKind,
+    circuit_open: bool,
+    discover: impl FnOnce() -> Result<Option<sdk::LCore>, String>,
+    recover: impl FnOnce() -> Option<T>,
+    open: impl FnOnce(BackendKind, Option<sdk::LCore>) -> Result<T, LossError>,
+) -> Result<T, LossError> {
+    // Absence must be authoritative before auto may bypass the SDK circuit.
+    let owner = discover().map_err(|reason| LossError::new(LossCause::ProbeFail, reason))?;
+    // The circuit guards SDK calls, not HID arbitration after LCore exits.
+    // SDK recovery retains its trust, quarantine and bounded-owner checks.
+    if circuit_open && sdk_permits_ownership(kind) && (kind != BackendKind::Auto || owner.is_some())
+    {
         // The worker's reconnect backoff paces fresh SDK opens.
-        if let Some(device) = sdk::try_circuit_recovery(friendly_name) {
-            return Ok(PhysicalDevice::Sdk(device));
+        if let Some(device) = recover() {
+            return Ok(device);
         }
         return Err(LossError::new(
             LossCause::CircuitOpen,
             "physical backend circuit is open after an unreturning SDK owner".into(),
         ));
     }
-    let owner = sdk::lcore().map_err(|reason| LossError::new(LossCause::ProbeFail, reason))?;
-    match (select_physical_kind(kind, owner.is_some())?, owner) {
-        (BackendKind::Sdk, Some(owner)) => {
-            sdk::SdkDevice::open(&owner, friendly_name).map(PhysicalDevice::Sdk)
-        }
-        (BackendKind::Hid, None) => {
-            hid::HidDevice::open().map(|(device, _)| PhysicalDevice::Hid(device))
-        }
-        _ => unreachable!(),
-    }
+    open(select_physical_kind(kind, owner.is_some())?, owner)
 }
 
 fn select_physical_kind(kind: BackendKind, lcore_present: bool) -> Result<BackendKind, LossError> {
@@ -1108,6 +1122,9 @@ fn ownership_changed(device: &mut PhysicalDevice) -> Result<bool, LossError> {
     // of the device-loss site a scripted test is driving.
     #[cfg(test)]
     if let PhysicalDevice::Scripted(device) = device {
+        if device.scenario == "stop-owner" {
+            return Ok(true);
+        }
         if device.scenario == SCRIPT_OWNER_LOSS && device.poll_count.get() == 3 {
             return Err(LossError::new(
                 LossCause::ProbeFail,
@@ -1171,6 +1188,9 @@ fn physical_worker(
     let mut last_probe: Option<Instant> = None;
 
     'outer: loop {
+        if commands.is_shutdown() {
+            break 'outer;
+        }
         let reconnect_requested = commands.reconnect.swap(false, Ordering::AcqRel);
         if reconnect_requested {
             backoff = reconnect;
@@ -1185,6 +1205,9 @@ fn physical_worker(
                 break 'outer;
             }
             if reconnect_requested || last_probe.is_none_or(|when| when.elapsed() >= reconnect) {
+                if commands.is_shutdown() {
+                    break 'outer;
+                }
                 last_probe = Some(Instant::now());
                 if probe(kind) {
                     terminal = false;
@@ -1196,6 +1219,9 @@ fn physical_worker(
             } else {
                 continue 'outer;
             }
+        }
+        if commands.is_shutdown() {
+            break 'outer;
         }
         match open(kind, &friendly_name) {
             Err(error) => {
@@ -1245,6 +1271,9 @@ fn physical_worker(
                         }
                         msg_tx.send(canceled_buttons(&mut tracker, active_kind.name()));
                         let _ = device.close(false);
+                        if commands.is_shutdown() {
+                            break 'outer;
+                        }
                         msg_tx.send(Message::State(BackendState::Discovering));
                         continue 'outer;
                     }
@@ -1257,6 +1286,9 @@ fn physical_worker(
                         // Publish loss of input before a native close can block.
                         msg_tx.send(canceled_buttons(&mut tracker, active_kind.name()));
                         let _ = device.close(false);
+                        if commands.is_shutdown() {
+                            break 'outer;
+                        }
                         match ownership {
                             Ok(_) => msg_tx.send(Message::State(BackendState::Discovering)),
                             Err(error) => msg_tx.send(disconnect(&error)),
@@ -2030,6 +2062,147 @@ mod tests {
             .filter(|event| event.0 == scenario)
             .map(|event| (event.1, event.2, event.3.clone()))
             .collect()
+    }
+
+    #[test]
+    fn stop_during_close_prevents_reconnect_and_owner_loss_reopens() {
+        fn open(kind: BackendKind, scenario: &str) -> Result<PhysicalDevice, LossError> {
+            assert_eq!(kind, BackendKind::Auto);
+            let count = STOP_CLOSE_OPENS.with(|count| {
+                count.set(count.get() + 1);
+                count.get()
+            });
+            if count > 1 {
+                return Err(LossError::new(
+                    LossCause::DeviceAbsent,
+                    "unexpected reopen".into(),
+                ));
+            }
+            let scenario = if scenario == "stop-reconnect" {
+                STOP_CLOSE_COMMANDS
+                    .with(|slot| slot.borrow().as_ref().unwrap().request_reconnect());
+                "stop-reconnect"
+            } else {
+                "stop-owner"
+            };
+            Ok(PhysicalDevice::Scripted(ScriptedDevice {
+                scenario,
+                session: 1,
+                poll_count: std::cell::Cell::new(0),
+            }))
+        }
+        for scenario in ["stop-reconnect", "stop-owner"] {
+            let (commands, wake) = command_queue();
+            STOP_CLOSE_COMMANDS.with(|slot| *slot.borrow_mut() = Some(Arc::clone(&commands)));
+            STOP_CLOSE_OPENS.with(|count| count.set(0));
+            let (tx, _rx) = std::sync::mpsc::channel();
+            physical_worker(
+                BackendKind::Auto,
+                &commands,
+                &wake,
+                &tx,
+                Duration::from_millis(1),
+                Duration::from_millis(1),
+                Duration::from_millis(1),
+                Duration::ZERO,
+                "normal".into(),
+                false,
+                scenario.into(),
+                open,
+                |_| panic!("stop must prevent candidate discovery"),
+            );
+            assert!(commands.is_shutdown());
+            STOP_CLOSE_OPENS.with(|count| assert_eq!(count.get(), 1, "{scenario}"));
+            STOP_CLOSE_COMMANDS.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+
+    #[test]
+    fn stop_during_candidate_probe_prevents_followup_open() {
+        fn absent(_: BackendKind, _: &str) -> Result<PhysicalDevice, LossError> {
+            STOP_CLOSE_OPENS.with(|count| count.set(count.get() + 1));
+            Err(LossError::new(
+                LossCause::DeviceAbsent,
+                "synthetic absence".into(),
+            ))
+        }
+        fn probe(_: BackendKind) -> bool {
+            STOP_CLOSE_COMMANDS.with(|slot| slot.borrow().as_ref().unwrap().shutdown());
+            true
+        }
+        let (commands, wake) = command_queue();
+        STOP_CLOSE_COMMANDS.with(|slot| *slot.borrow_mut() = Some(Arc::clone(&commands)));
+        STOP_CLOSE_OPENS.with(|count| count.set(0));
+        let (tx, _rx) = std::sync::mpsc::channel();
+        physical_worker(
+            BackendKind::Auto,
+            &commands,
+            &wake,
+            &tx,
+            Duration::ZERO,
+            Duration::ZERO,
+            Duration::ZERO,
+            Duration::ZERO,
+            "normal".into(),
+            false,
+            String::new(),
+            absent,
+            probe,
+        );
+        STOP_CLOSE_OPENS.with(|count| assert_eq!(count.get(), ABSENT_TERMINATION_PASSES));
+        STOP_CLOSE_COMMANDS.with(|slot| *slot.borrow_mut() = None);
+    }
+
+    #[test]
+    fn quarantined_auto_uses_hid_only_after_authoritative_lcore_absence() {
+        for kind in [BackendKind::Auto, BackendKind::Sdk, BackendKind::Hid] {
+            for present in [false, true] {
+                let recovery_calls = std::cell::Cell::new(0);
+                let normal_calls = std::cell::Cell::new(0);
+                let result = open_physical_with(
+                    kind,
+                    true,
+                    || {
+                        Ok(present.then(|| sdk::LCore {
+                            path: "synthetic".into(),
+                            pid: 1,
+                        }))
+                    },
+                    || {
+                        recovery_calls.set(recovery_calls.get() + 1);
+                        None // Quarantine/trust/bounded-owner guard refuses SDK recovery.
+                    },
+                    |selected, owner| {
+                        normal_calls.set(normal_calls.get() + 1);
+                        assert_eq!(selected, BackendKind::Hid);
+                        assert!(owner.is_none());
+                        Ok(selected)
+                    },
+                );
+                if !present && kind != BackendKind::Sdk {
+                    assert_eq!(result.unwrap(), BackendKind::Hid);
+                    assert_eq!(normal_calls.get(), 1);
+                    assert_eq!(recovery_calls.get(), 0);
+                } else {
+                    let expected = if kind == BackendKind::Hid {
+                        LossCause::OwnerConflict
+                    } else {
+                        LossCause::CircuitOpen
+                    };
+                    assert_eq!(result.unwrap_err().cause, expected);
+                    assert_eq!(normal_calls.get(), 0);
+                    assert_eq!(recovery_calls.get(), usize::from(kind != BackendKind::Hid));
+                }
+            }
+            let result: Result<(), _> = open_physical_with(
+                kind,
+                true,
+                || Err("synthetic probe failure".into()),
+                || panic!("uncertain ownership must not start SDK recovery"),
+                |_, _| panic!("uncertain ownership must not open HID"),
+            );
+            assert_eq!(result.unwrap_err().cause, LossCause::ProbeFail);
+        }
     }
 
     #[test]
@@ -3666,32 +3839,19 @@ mod tests {
         circuit_open: bool,
         lcore_present: bool,
     ) -> (Option<&'static str>, String) {
-        // WO-U46G item 3 (audit #6, supersession of the 46b model's shape): the
-        // circuit guards SDK calls only, so the arm is entered by a mode that
-        // MAY own an SDK device. `hid` (and the never-dispatched `virtual`)
-        // take the NORMAL arbitration, where the existing LCore-ownership guard
-        // (`hid.rs:359-370` post-open twin) keeps HID off a device LCore owns.
-        if circuit_open && sdk_permits_ownership(kind) {
-            // The gated arm: the 45a contract (`sdk.rs:362`
-            // `try_circuit_recovery`) yields a fresh SDK device exactly when a
-            // trusted, responsive LCore authorizes the one open per episode
-            // window; every other pass publishes the byte-identical refusal row.
-            if lcore_present {
-                return (Some("sdk"), String::new());
-            }
-            return (
-                None,
-                published(&LossError::new(
-                    LossCause::CircuitOpen,
-                    CIRCUIT_OPEN_DETAIL.into(),
-                ))
-                .1,
-            );
-        }
-        match select_physical_kind(kind, lcore_present) {
-            Ok(BackendKind::Sdk) => (Some("sdk"), String::new()),
-            Ok(BackendKind::Hid) => (Some("hid"), String::new()),
-            Ok(other) => (None, format!("unexpected arbitration to {}", other.name())),
+        match open_physical_with(
+            kind,
+            circuit_open,
+            || {
+                Ok(lcore_present.then(|| sdk::LCore {
+                    path: "synthetic".into(),
+                    pid: 1,
+                }))
+            },
+            || lcore_present.then_some("sdk"),
+            |selected, _| Ok(selected.name()),
+        ) {
+            Ok(device) => (Some(device), String::new()),
             Err(error) => (None, published(&error).1),
         }
     }
@@ -3729,8 +3889,8 @@ mod tests {
                 BackendKind::Auto,
                 true,
                 false,
-                None,
-                CIRCUIT_OPEN_ROW,
+                Some("hid"),
+                "",
             ),
             (
                 "auto/closed/lcore",
@@ -3883,7 +4043,7 @@ mod tests {
             .next()
             .expect("the test module marker");
         let arm = production
-            .split("fn open_physical")
+            .split("fn open_physical(")
             .nth(1)
             .and_then(|rest| rest.split("fn select_physical_kind").next())
             .expect("the open_physical production body");
@@ -3912,9 +4072,9 @@ mod tests {
             "the arm consults the fresh-open resolver exactly once"
         );
         assert_eq!(
-            arm_flat.matches("PhysicalDevice::Sdk(device)").count(),
+            arm_flat.matches("recover()").count(),
             1,
-            "the resolver's device is the only SDK construction in the arm"
+            "the recovery boundary is called once"
         );
         assert_eq!(
             arm_flat.matches(CIRCUIT_OPEN_DETAIL).count(),
@@ -3929,11 +4089,8 @@ mod tests {
         let gate = arm_flat
             .find("sdk_permits_ownership(kind)")
             .expect("the mode gate lives in the circuit-open arm");
-        let resolver = arm_flat
-            .find("sdk::try_circuit_recovery(friendly_name)")
-            .expect("the resolver call lives in the circuit-open arm");
         assert!(
-            gate < resolver,
+            gate < arm_flat.find("recover()").unwrap(),
             "the mode gate precedes the resolver, so a refused mode cannot reach an SDK device"
         );
         assert_eq!(
@@ -4098,7 +4255,7 @@ mod tests {
             .next()
             .expect("the test module marker");
         let arm = production
-            .split("fn open_physical")
+            .split("fn open_physical(")
             .nth(1)
             .and_then(|rest| rest.split("fn select_physical_kind").next())
             .expect("the open_physical production body");
@@ -4112,7 +4269,7 @@ mod tests {
         // this census with are plain text, so they are unaffected).
         assert_eq!(
             arm_flat
-                .split("sdk::circuit_open() && sdk_permits_ownership(kind)")
+                .split("circuit_open && sdk_permits_ownership(kind)")
                 .count()
                 - 1,
             1,
@@ -4140,8 +4297,7 @@ mod tests {
             Some(BackendKind::Hid),
             "an explicit hid selection with no LCore reaches its own open"
         );
-        // The cells the supersession changes, and the SDK/auto cells it must
-        // not touch.
+        // Auto now follows HID arbitration after authoritative LCore absence.
         let table: [(&str, BackendKind, bool, Option<&'static str>, &str); 5] = [
             (
                 "hid/open/lcore",
@@ -4162,8 +4318,8 @@ mod tests {
                 "auto/open/no-lcore",
                 BackendKind::Auto,
                 false,
-                None,
-                CIRCUIT_OPEN_ROW,
+                Some("hid"),
+                "",
             ),
             (
                 "sdk/open/no-lcore",
@@ -4182,31 +4338,29 @@ mod tests {
 
     /// The arm under `RECOVERY_BLOCKED` (the trust class, where 45a forbids
     /// every fresh open): the resolver returns None at
-    /// `src/backends/sdk.rs:365`, so a permitting mode publishes the refusal
-    /// row and a non-permitting mode never sees the block state at all.
+    /// `src/backends/sdk.rs:365`. SDK routes retain the refusal; auto without
+    /// LCore and explicit HID still use the normal ownership arbitration.
     fn blocked_arm_cell(kind: BackendKind, lcore_present: bool) -> (Option<&'static str>, String) {
-        if sdk_permits_ownership(kind) {
-            return (
-                None,
-                published(&LossError::new(
-                    LossCause::CircuitOpen,
-                    CIRCUIT_OPEN_DETAIL.into(),
-                ))
-                .1,
-            );
-        }
-        match select_physical_kind(kind, lcore_present) {
-            Ok(BackendKind::Sdk) => (Some("sdk"), String::new()),
-            Ok(BackendKind::Hid) => (Some("hid"), String::new()),
-            Ok(other) => (None, format!("unexpected arbitration to {}", other.name())),
+        match open_physical_with(
+            kind,
+            true,
+            || {
+                Ok(lcore_present.then(|| sdk::LCore {
+                    path: "synthetic".into(),
+                    pid: 1,
+                }))
+            },
+            || None,
+            |selected, _| Ok(selected.name()),
+        ) {
+            Ok(device) => (Some(device), String::new()),
             Err(error) => (None, published(&error).1),
         }
     }
 
     #[test]
     fn the_recovery_block_is_scoped_to_the_modes_the_circuit_guards() {
-        // Coverage row: `hid/blocked` is unaffected by RECOVERY_BLOCKED, and
-        // `auto`/`sdk` under a block keep the refusal row byte-identical.
+        // SDK routes keep the refusal; authoritative absence lets auto use HID.
         let table: [(&str, BackendKind, bool, Option<&'static str>, &str); 6] = [
             (
                 "auto/blocked/lcore",
@@ -4219,8 +4373,8 @@ mod tests {
                 "auto/blocked/no-lcore",
                 BackendKind::Auto,
                 false,
-                None,
-                CIRCUIT_OPEN_ROW,
+                Some("hid"),
+                "",
             ),
             (
                 "sdk/blocked/lcore",
