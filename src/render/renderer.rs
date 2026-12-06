@@ -19,6 +19,7 @@ use crate::telemetry::PROBE_INDETERMINATE;
 #[derive(Clone, Copy, Debug)]
 pub struct OverlayOptions {
     pub main_display: i32,
+    pub discord_fulldash: bool,
     pub discord_linger: Duration,
     pub discord_max_speakers: usize,
     pub discord_show_self: bool,
@@ -35,6 +36,7 @@ impl Default for OverlayOptions {
     fn default() -> Self {
         OverlayOptions {
             main_display: 1,
+            discord_fulldash: false,
             discord_linger: Duration::from_millis(700),
             discord_max_speakers: 2,
             discord_show_self: false,
@@ -46,6 +48,18 @@ impl Default for OverlayOptions {
             cpu_temp_max_c: 90.0,
             gpu_temp_max_c: 90.0,
         }
+    }
+}
+
+impl OverlayOptions {
+    pub fn shows_discord_fulldash(&self, state: &DiscordState) -> bool {
+        self.discord_fulldash
+            && state.connected
+            && state.authenticated
+            && state
+                .speakers
+                .iter()
+                .any(|speaker| speaker.speaking && (self.discord_show_self || !speaker.is_self))
     }
 }
 
@@ -80,13 +94,12 @@ impl Renderer {
     pub fn render(&mut self, s: &Snapshot, opts: OverlayOptions, v: &View) -> Frame {
         self.now = s.now;
         self.capture(s);
-        // WO-REMOVE-ALERTS: the full-screen takeovers are deleted — the non-hang
-        // critical-alert overlay and the speaker-triggered Discord overlay — so every
-        // frame is the user's selected dashboard. The hung-process target and action
-        // progress are presented by the `PROC_HANG` slot arm (`hang_slot`), the one
-        // attention path the product keeps, and it draws inside this same frame.
         let mut f = Frame::new();
-        self.dashboard(&mut f, s, v, &opts);
+        if opts.shows_discord_fulldash(&s.discord) {
+            discord_fulldash(&mut f, &s.discord, &opts);
+        } else {
+            self.dashboard(&mut f, s, v, &opts);
+        }
         f
     }
 
@@ -1682,7 +1695,43 @@ fn canonical_percent_metric(
     metric
 }
 
-/// Explicitly selected voice information. Never changes the dashboard or owns input.
+fn discord_title<'a>(state: &'a DiscordState, opts: &OverlayOptions) -> &'a str {
+    if opts.discord_show_channel && !state.channel_name.is_empty() {
+        &state.channel_name
+    } else {
+        "DISCORD"
+    }
+}
+
+fn discord_fulldash(f: &mut Frame, state: &DiscordState, opts: &OverlayOptions) {
+    let mut speakers: Vec<_> = state
+        .speakers
+        .iter()
+        .filter(|speaker| speaker.speaking && (opts.discord_show_self || !speaker.is_self))
+        .collect();
+    speakers.sort_unstable_by(|a, b| {
+        b.started_at
+            .cmp(&a.started_at)
+            .then_with(|| a.user_id.cmp(&b.user_id))
+    });
+
+    f.rect(0, 0, WIDTH as i32, crate::model::HEIGHT as i32, true);
+    let limit = opts.discord_max_speakers.clamp(1, 4).min(speakers.len());
+    let title = fit_text(discord_title(state, opts), 154, 1);
+    f.text_centered(3, 154, 2, &title, 1, true);
+    let (top, scale) = if limit == 1 { (16, 2) } else { (11, 1) };
+    for (row, speaker) in speakers.iter().take(limit).enumerate() {
+        let name = if speaker.name.is_empty() {
+            "?"
+        } else {
+            &speaker.name
+        };
+        let name = fit_text(name, 152, scale);
+        f.text_centered(4, 152, top + row as i32 * 8, &name, scale, true);
+    }
+}
+
+/// Explicitly selected voice information in a single slot.
 /// Names are fitted to a single slot; any omitted speakers retain an explicit +N suffix.
 fn discord_slot_text(
     state: &DiscordState,
@@ -1690,11 +1739,7 @@ fn discord_slot_text(
     opts: &OverlayOptions,
     width: i32,
 ) -> (String, String) {
-    let title = if opts.discord_show_channel && !state.channel_name.is_empty() {
-        state.channel_name.clone()
-    } else {
-        "DISCORD".to_string()
-    };
+    let title = discord_title(state, opts).to_owned();
     if !state.connected {
         return (title, "OFFLINE".into());
     }
@@ -3546,7 +3591,7 @@ mod tests {
 
     #[test]
     fn canonical_registry_dispatches_all_modules_with_bounded_frames() {
-        // ALERTS and BOTTLENECK remain retired; DISCORD is an explicitly selected, noninterrupting pane.
+        // ALERTS and BOTTLENECK remain retired; the compact DISCORD pane is still selectable.
         assert_eq!(crate::config::MODULES.len(), 50);
         let normal = audit_snapshot();
         let edge = edge_snapshot();
@@ -4056,6 +4101,55 @@ mod tests {
         assert_eq!(format_disk_rate('R', 999_999.0, 38), "R 1MB/s");
         assert_eq!(format_disk_rate('R', f64::MAX, 38), "R >99GB/s");
     }
+    #[test]
+    fn discord_fulldash_only_replaces_the_dashboard_while_someone_is_speaking() {
+        let mut snapshot = sample_snapshot();
+        let mut renderer = Renderer::new();
+        let view = golden_view();
+        let opts = OverlayOptions {
+            discord_fulldash: true,
+            discord_show_channel: true,
+            ..Default::default()
+        };
+        let dashboard = renderer.render(&snapshot, opts, &view);
+        snapshot.discord = DiscordState {
+            connected: true,
+            authenticated: true,
+            channel_name: "Game Night".into(),
+            speakers: vec![crate::model::Speaker {
+                name: "Alice With A Long Name".into(),
+                speaking: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut expected = Frame::new();
+        expected.rect(0, 0, 160, 43, true);
+        expected.text_centered(3, 154, 2, "Game Night", 1, true);
+        let name = fit_text("Alice With A Long Name", 152, 2);
+        expected.text_centered(4, 152, 16, &name, 2, true);
+        assert!(!dashboard.equal(&expected));
+        assert!(renderer.render(&snapshot, opts, &view).equal(&expected));
+        assert!(renderer
+            .render(&snapshot, OverlayOptions::default(), &view)
+            .equal(&dashboard));
+
+        snapshot.discord.authenticated = false;
+        assert!(renderer.render(&snapshot, opts, &view).equal(&dashboard));
+        snapshot.discord.authenticated = true;
+        snapshot.discord.speakers[0].is_self = true;
+        assert!(renderer.render(&snapshot, opts, &view).equal(&dashboard));
+        let opts = OverlayOptions {
+            discord_show_self: true,
+            ..opts
+        };
+        assert!(renderer.render(&snapshot, opts, &view).equal(&expected));
+
+        snapshot.discord.speakers[0].speaking = false;
+        snapshot.discord.speakers[0].stopped_at = snapshot.now;
+        assert!(renderer.render(&snapshot, opts, &view).equal(&dashboard));
+    }
+
     #[test]
     fn selected_discord_changes_only_its_slot_and_never_takes_over() {
         let mut snapshot = Snapshot {

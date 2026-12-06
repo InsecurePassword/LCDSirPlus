@@ -158,8 +158,10 @@ Credentials are separated by immutable Discord user ID and protected for the
 current Windows account. The local Discord process, user, session,
 executable, signature, and publisher are checked before use. Authorization opens
 no browser or callback listener. LCDSirPlus reads voice state only and publishes
-no Rich Presence. The explicitly selected `DISCORD` slot shows voice activity
-without a screen takeover. Unselected alternatives do not demand monitoring.
+no Rich Presence. The explicitly selected `DISCORD` slot shows compact voice
+activity. The opt-in `discord_fulldash` setting instead shows active speakers
+across the entire display and restores the dashboard when they stop. Without
+either display mode in use, the app does not demand voice monitoring.
 
 ## No ordinary alerts, and safe mode
 
@@ -178,8 +180,8 @@ temperatures, THERMALS, headset/controller/system battery states, power, disk,
 network, FPS, audio, and stutter counts. `cpu_temp_max_c` and `gpu_temp_max_c`
 remain graph scales only.
 
-The hung-window feature below is the only permitted attention path, and no
-ordinary reading may intercept its input or cover its panel.
+Ordinary readings do not intercept hung-window input or cover its panel. The
+opt-in Discord overlay does not count as displaying a hung-window target.
 
 Safe mode restricts the dashboard snapshot to Windows-local date/time, native
 CPU and RAM, the fixed layout shell, and the safe-mode health marker. It starts

@@ -384,15 +384,21 @@ file, but repeating the same spelling in one file is an error.
 | Key | Default | Accepted value or constraint | What it controls |
 |---|---|---|---|
 | `discord_enabled` | `1` | boolean | Discord voice-state integration; safe mode disables Discord access by the normal dashboard. |
+| `discord_fulldash` | `0` | boolean | Replace the dashboard with a full-screen speaker view while someone is speaking. |
 | `discord_client_id` | empty | up to 64 ASCII digits | Public application ID. Empty means not configured. |
 | `discord_linger_ms` | `700` | `0..10000` | How long the provider keeps a speaker in the published voice state after speaking stops. |
 | `discord_max_speakers` | `2` | `1..4` | Speaker entries the provider tracks before reporting `+N`. |
 | `discord_show_self` | `0` | boolean | Include the current user in the published voice state. |
 | `discord_show_channel` | `0` | boolean | Voice channel name carried in the published voice state. |
 
-Explicitly select `DISCORD` in a slot to show speakers and, optionally, the
-channel. The settings above control that pane. It never takes over the screen
-or starts monitoring when another slot option is temporarily unavailable.
+Set `discord_fulldash 1` to show speakers across the full display without
+selecting a slot. The dashboard returns when the last displayed speaker
+stops. The full-screen view respects `discord_show_self`,
+`discord_show_channel`, and `discord_max_speakers`. `discord_linger_ms` applies
+to the compact pane only.
+
+Select `DISCORD` in a slot to use the compact pane. With full-screen mode off,
+Discord only monitors voice while that pane is selected.
 `PROVIDER_STATUS` includes Discord in its aggregate count.
 
 The client ID is not secret. Each user creates a Discord application and
@@ -432,10 +438,9 @@ too late, the hold is refused rather than fired late.
 
 Termination can lose unsaved work. The default keeps detection and action off.
 
-This is the product's only attention path. No ordinary reading produces an alert,
-episode, flash, full-screen warning, sticky banner, bottleneck verdict, or
-acknowledgement step, so nothing can intercept this button, steal the frame, or
-queue ahead of a hung-window panel. A requested termination is reported as
+No ordinary reading produces an alert, episode, flash, full-screen warning,
+sticky banner, bottleneck verdict, or acknowledgement step. The opt-in Discord
+overlay does not display a hung-window target. A requested termination is reported as
 requested: `TerminateProcess` can return before the process exits, and pending
 I/O can delay it, so no outcome is presented as a confirmed recovery.
 
@@ -479,8 +484,8 @@ threshold, retained episode, severity ranking, linger timer, queue,
 acknowledgement state, full-screen warning, pane flash, `ALERTS` option,
 `BOTTLENECK` option, or alarm-only polling remains.
 
-The hung-process `PROC_HANG` feature is the only remaining attention path. Its
-detection, target presentation, short-press and long-press handling,
+The hung-process `PROC_HANG` feature remains available. Its detection,
+target presentation, short-press and long-press handling,
 cancellation, safe-mode refusal, guarded termination, audit lines, and outcomes
 are unchanged, and no ordinary alert can intercept its input or cover its panel.
 

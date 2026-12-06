@@ -2550,9 +2550,9 @@ fn unavailable(_previous: &DiscordState, error: &str) -> DiscordState {
 
 fn provider_enabled(config: &Config) -> bool {
     // WO-TEL-D2 (S3, U-4): CONFIG GATE, not a demand gate. `discord_enabled 1`
-    // is the effective gate supplied by the app's selected DISCORD pane. The
-    // app masks it off without changing stored preferences when no pane consumes
-    // voice state, so only an active display keeps reconnect behavior running. An EMPTY
+    // is the effective gate supplied by the selected DISCORD pane or full-screen
+    // mode. The app masks it off without changing stored preferences when neither
+    // consumes voice state. An EMPTY
     // `discord_client_id` is a permanent configuration failure — the body
     // hard-fails at the `connect_and_serve` entry before any pipe open — so it
     // routes into the shipped disabled arm (100 ms park, backoff reset, zero
@@ -4714,17 +4714,8 @@ mod tests {
             state.speakers[1].stopped_at,
             Some(SystemTime::UNIX_EPOCH + Duration::from_millis(1_700_000_001_000))
         );
-        // The surviving consumer of this state is the `Discord` health row the app publishes
-        // from it (`app.rs`: connected AND authenticated). WO-REMOVE-ALERTS deleted the
-        // speaker-triggered renderer takeover (`visible_speakers` + `discord_overlay`) and the
-        // alert overlay that used to rank above it, together with the shipped renderer tests
-        // that pinned those surfaces (discord_overlay_draws_border,
-        // discord_visibility_order_linger_self_and_restoration,
-        // critical_alert_overrides_discord_and_dashboard,
-        // hung_hold_overrides_alert_and_discord_then_restores_exact_dashboard, now
-        // hung_hold_is_the_only_attention_surface_and_restores_exact_dashboard). The projection
-        // below still supplies every field those routes read, so the provider contract is
-        // unchanged; no renderer entry any more consumes `speakers`.
+        // The health row uses the connection flags; both display modes use the
+        // same projected voice state.
         let health = state.connected && state.authenticated;
         assert!(
             health,

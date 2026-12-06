@@ -237,6 +237,7 @@ pub struct Config {
     pub audio_poll: Duration,
 
     pub discord_enabled: bool,
+    pub discord_fulldash: bool,
     pub discord_client_id: String,
     // Legacy configuration key accepted for compatibility; Discord RPC OAuth ignores it.
     pub discord_redirect_uri: String,
@@ -352,6 +353,7 @@ impl Default for Config {
             audio_enabled: true,
             audio_poll: Duration::from_secs(1),
             discord_enabled: true,
+            discord_fulldash: false,
             discord_client_id: String::new(),
             discord_redirect_uri: "http://127.0.0.1".into(),
             discord_linger: Duration::from_millis(700),

@@ -518,13 +518,19 @@ Discord display needs Discord Desktop and your own application:
    }
    ```
 
-9. Approve the prompt in Discord and join a voice channel. Add `DISCORD` to a
-   button slot and select it to display voice activity. The compact pane shows
-   speaking names (fitted to the slot), a `+N` count for omitted speakers, and
-   optionally the channel as its title. Self visibility, linger and maximum
-   speaker settings still apply. Without a selected `DISCORD` pane, monitoring
-   stops and the optional DLL unloads; authorization commands remain explicit.
-   Speaking never replaces another pane or takes over the dashboard.
+9. Approve the prompt in Discord and join a voice channel. Choose how to show
+   speakers in `lcdsirplus.txt`:
+
+   - **Full screen:** Set `discord_fulldash 1`. No button slot is needed.
+     Speaker names replace the dashboard while someone is talking. The
+     dashboard comes back when the last displayed speaker stops.
+   - **Compact pane:** Add `DISCORD` to a button slot and select it. The pane
+     fits names to the slot, shows a `+N` count for omitted speakers, and can
+     display the channel as its title. The compact pane can keep names visible
+     briefly after someone stops speaking.
+
+   If full-screen mode is off and no `DISCORD` pane is selected, monitoring
+   stops and the optional DLL unloads.
 
 Discord's **Public Client** switch does not remove the secret requirement for
 this workflow. Windows protects the secret and access records for the current
@@ -752,8 +758,8 @@ limit. Do not trust a stale temperature.
 
 ### Discord speakers do not appear on the panel
 
-Select `DISCORD` in a button slot to show voice speakers and the channel. The
-panel does not switch to Discord on its own. If the selected slot shows
+Set `discord_fulldash 1` to show active speakers full-screen, or select
+`DISCORD` in a button slot for the compact view. If the selected slot shows
 `OFFLINE` or `AUTH`, confirm the Application ID, tester access, active-account
 authorization, and voice channel. `PROVIDER_STATUS` shows an aggregate count.
 Discord Desktop must run under the same Windows account. Never share credential

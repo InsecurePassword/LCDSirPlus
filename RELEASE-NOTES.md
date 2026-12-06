@@ -18,8 +18,9 @@ Older b7 builds do not contain every delta below and are not final 0.3.0 builds.
   a failed post-install repair or startup-task step as a failed install.
 - Invalid configuration saves no longer hide a valid repair to a new include.
   A failed preview startup reports an error instead of leaving a hidden process.
-- Discord starts voice monitoring only when its slot is explicitly selected.
-  Credential removal reports a partial failure if records cannot be removed.
+- Discord voice monitoring runs while its compact pane is selected or
+  `discord_fulldash 1` is enabled. Credential removal reports a partial failure
+  if records cannot be removed.
 - PresentMon stops publishing a capture while its cleanup is pending and
   discards expired workload scores. LibreHardwareMonitor temperature values
   are shown in Celsius even when its web view uses Fahrenheit.
@@ -79,12 +80,12 @@ Older b7 builds do not contain every delta below and are not final 0.3.0 builds.
 - Keeps the hung-window `PROC_HANG` feature exactly as before: detection,
   identity and self checks, slot ownership, short-press and long-press
   semantics, cancellation, safe-mode refusal, guarded termination, audit, and
-  outcomes. It is the only remaining attention path. Its limits stay honest: a
+  outcomes. Its limits stay honest: a
   `TerminateProcess` request can return before the process exits, so a
   requested termination is never reported as a confirmed one.
-- Removes the automatic full-screen Discord speaker takeover. Select `DISCORD`
-  in a button slot to show voice speakers and the channel. `PROVIDER_STATUS`
-  still reports Discord connection state.
+- Set `discord_fulldash 1` to show active Discord speakers across the full
+  display. The dashboard returns when they stop. The compact `DISCORD` slot
+  remains available, and `PROVIDER_STATUS` still reports Discord connection state.
 - Keeps network probing and the destructive hung-window action off by default.
 - Adds independent download/inbound and upload/outbound network graph ceilings,
   both defaulting to `1000` Mbps.

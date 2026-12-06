@@ -184,7 +184,7 @@ pub fn run(opts: RunOptions) -> Result<i32, (i32, String)> {
     let mut slots = Manager::new(&cfg, [0; 4]);
     let mut snapshot = Snapshot::default();
     let seed_modules = effective_slot_modules(&slots, &snapshot, &cfg);
-    let mut discord_demanded = discord_display_demand(&seed_modules);
+    let mut discord_demanded = discord_display_demand(&cfg, &seed_modules);
     let telemetry_runtime = crate::telemetry::spawn(
         &cfg,
         provider_consumer_bits(&seed_modules, &cfg, false)
@@ -272,6 +272,9 @@ pub fn run(opts: RunOptions) -> Result<i32, (i32, String)> {
             while let Ok(update) = discord_runtime.updates.try_recv() {
                 if !update.connected || accept_connected {
                     discord = update;
+                    if cfg.discord_fulldash {
+                        snapshot.discord.clone_from(&discord);
+                    }
                 }
             }
         };
@@ -314,9 +317,10 @@ pub fn run(opts: RunOptions) -> Result<i32, (i32, String)> {
                         invalidate_telemetry_publication(&mut telemetry, &mut snapshot, generation);
                         renderer = Renderer::new();
                         slots.apply(&cfg);
-                        discord_demanded = discord_display_demand(&effective_slot_modules(
-                            &slots, &snapshot, &cfg,
-                        ));
+                        discord_demanded = discord_display_demand(
+                            &cfg,
+                            &effective_slot_modules(&slots, &snapshot, &cfg),
+                        );
                         discord_runtime
                             .update_config(&discord_runtime_config(&cfg, discord_demanded));
                         if !discord_demanded || discord_runtime.retiring() {
@@ -448,7 +452,7 @@ pub fn run(opts: RunOptions) -> Result<i32, (i32, String)> {
         if cadence_due(render_elapsed, cfg.render_interval) {
             last_render = Some(now);
             let slot_modules = effective_slot_modules(&slots, &snapshot, &cfg);
-            let demanded = discord_display_demand(&slot_modules);
+            let demanded = discord_display_demand(&cfg, &slot_modules);
             if demanded != discord_demanded {
                 discord_demanded = demanded;
                 discord_runtime.update_config(&discord_runtime_config(&cfg, demanded));
@@ -475,27 +479,28 @@ pub fn run(opts: RunOptions) -> Result<i32, (i32, String)> {
                 hung_detail: hang_hold.hung_detail,
                 hung_hold: hang_hold.progress(now, &cfg),
             };
-            let frame = renderer.render(
-                &snapshot,
-                OverlayOptions {
-                    main_display: cfg.main_display,
-                    discord_linger: cfg.discord_linger,
-                    discord_max_speakers: cfg.discord_max_speakers.max(1) as usize,
-                    discord_show_self: cfg.discord_show_self,
-                    discord_show_channel: cfg.discord_show_channel,
-                    disk_graph_ceiling_mbps: cfg.disk_graph_ceiling_mbps,
-                    fps_graph_ceiling: cfg.fps_graph_ceiling,
-                    cpu_temp_max_c: cfg.cpu_temp_max_c,
-                    gpu_temp_max_c: cfg.gpu_temp_max_c,
-                    ..network_overlay_options(&cfg)
-                },
-                &view,
-            );
+            let overlay_opts = OverlayOptions {
+                main_display: cfg.main_display,
+                discord_fulldash: cfg.discord_fulldash && cfg.discord_enabled && !cfg.safe_mode,
+                discord_linger: cfg.discord_linger,
+                discord_max_speakers: cfg.discord_max_speakers.max(1) as usize,
+                discord_show_self: cfg.discord_show_self,
+                discord_show_channel: cfg.discord_show_channel,
+                disk_graph_ceiling_mbps: cfg.disk_graph_ceiling_mbps,
+                fps_graph_ceiling: cfg.fps_graph_ceiling,
+                cpu_temp_max_c: cfg.cpu_temp_max_c,
+                gpu_temp_max_c: cfg.gpu_temp_max_c,
+                ..network_overlay_options(&cfg)
+            };
+            let frame = renderer.render(&snapshot, overlay_opts, &view);
             ui.show_frame(&frame);
             let shown_hang = hang_owner
                 .cached
                 .flatten()
-                .filter(|&slot| view.slot_modules[slot] == "PROC_HANG")
+                .filter(|&slot| {
+                    view.slot_modules[slot] == "PROC_HANG"
+                        && !overlay_opts.shows_discord_fulldash(&snapshot.discord)
+                })
                 .zip(
                     snapshot
                         .hung
@@ -1222,10 +1227,11 @@ fn pending_presentmon_fallback_demand(slots: &Manager, modules: &[String; 4]) ->
     false
 }
 
-fn discord_display_demand(modules: &[String; 4]) -> bool {
-    modules
-        .iter()
-        .any(|module| module.eq_ignore_ascii_case("DISCORD"))
+fn discord_display_demand(cfg: &Config, modules: &[String; 4]) -> bool {
+    cfg.discord_fulldash
+        || modules
+            .iter()
+            .any(|module| module.eq_ignore_ascii_case("DISCORD"))
 }
 
 /// Reuse the existing enable/disable lifecycle; allocate a config only at a
@@ -7618,17 +7624,29 @@ mod tests {
     }
 
     #[test]
-    fn discord_has_demand_only_while_selected_without_rewriting_user_preferences() {
+    fn discord_demand_tracks_fulldash_or_the_selected_pane() {
         let cfg = Config {
             discord_enabled: true,
             discord_client_id: "123456789".into(),
             ..Default::default()
         };
         let mut hidden = slots_showing(["CLOCK", "CPU_LOAD", "RAM_USAGE", "CLOCK"]);
-        assert!(!discord_display_demand(&hidden));
-        assert!(!discord_runtime_config(&cfg, discord_display_demand(&hidden)).discord_enabled);
+        assert!(!discord_display_demand(&cfg, &hidden));
+        assert!(
+            !discord_runtime_config(&cfg, discord_display_demand(&cfg, &hidden)).discord_enabled
+        );
+        let fulldash = Config {
+            discord_fulldash: true,
+            ..cfg.clone()
+        };
+        assert!(
+            discord_runtime_config(&fulldash, discord_display_demand(&fulldash, &hidden))
+                .discord_enabled
+        );
         hidden[2] = "DISCORD".into();
-        assert!(discord_runtime_config(&cfg, discord_display_demand(&hidden)).discord_enabled);
+        assert!(
+            discord_runtime_config(&cfg, discord_display_demand(&cfg, &hidden)).discord_enabled
+        );
         assert!(cfg.discord_enabled);
         let disabled = Config {
             discord_enabled: false,
@@ -7641,10 +7659,10 @@ mod tests {
         let mut slots = Manager::new(&cfg, [0; 4]);
         let effective = effective_slot_modules(&slots, &Snapshot::default(), &cfg);
         assert_eq!(effective[1], "CLOCK");
-        assert!(!discord_display_demand(&effective));
+        assert!(!discord_display_demand(&cfg, &effective));
         slots.cycle(1, 1);
         let effective = effective_slot_modules(&slots, &Snapshot::default(), &cfg);
-        assert!(discord_display_demand(&effective));
+        assert!(discord_display_demand(&cfg, &effective));
     }
 
     #[test]

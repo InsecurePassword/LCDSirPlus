@@ -176,6 +176,7 @@ audio_poll_ms           auto          # 1000
 # steps and paste the secret only into its masked prompt.
 
 discord_enabled         1
+discord_fulldash        0             # 1 shows full-screen speakers only while talking
 discord_client_id       ""
 discord_linger_ms       700
 discord_max_speakers    2

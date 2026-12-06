@@ -137,10 +137,11 @@ other unavailable PresentMon values. No eligible value produces `CLEAR`.
 
 Button 4 cycles slot 4 like any other button. A
 selected `PROC_HANG` owns its physical slot button and exact press-bound target.
-Every frame is the selected dashboard: the retired non-hang alert overlay, the
-Discord speaker takeover, the threshold pane inversion, and the acknowledgement
-step are deleted, so hung-action progress and the target panel in the
-`PROC_HANG` slot are the only attention surface, and nothing competes with them.
+The non-hang alert overlay, threshold pane inversion, and acknowledgement
+step are retired. The optional `discord_fulldash` replaces the dashboard only
+while an eligible speaker is active. An overlay frame does not publish a
+displayed `PROC_HANG` target; physical authorization still requires a displayed
+dashboard target. The compact `DISCORD` slot remains available.
 
 ## Data-source rules
 

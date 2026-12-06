@@ -568,6 +568,7 @@ impl ParseContext {
             "audio_enabled" => cfg.audio_enabled = boolv(v)?,
             "audio_poll_ms" => cfg.audio_poll = ms_auto(v, Duration::from_secs(1))?,
             "discord_enabled" => cfg.discord_enabled = boolv(v)?,
+            "discord_fulldash" => cfg.discord_fulldash = boolv(v)?,
             "discord_client_id" => cfg.discord_client_id = one(v)?,
             "discord_redirect_uri" => cfg.discord_redirect_uri = one(v)?,
             "discord_linger_ms" => cfg.discord_linger = msv(v)?,
@@ -926,6 +927,22 @@ mod tests {
         let err = parse_standalone(b"preview_scale 3\npreview_scale 4\n").unwrap_err();
         assert_eq!(err.line, 2);
         assert!(err.message.contains("duplicate key"));
+    }
+
+    #[test]
+    fn discord_fulldash_is_an_opt_in_boolean() {
+        assert!(
+            parse_standalone(b"discord_fulldash 1\n")
+                .unwrap()
+                .discord_fulldash
+        );
+        assert!(
+            !parse_standalone(b"discord_fulldash 0\n")
+                .unwrap()
+                .discord_fulldash
+        );
+        assert!(!parse_standalone(b"").unwrap().discord_fulldash);
+        assert!(parse_standalone(b"discord_fulldash 2\n").is_err());
     }
 
     #[test]
