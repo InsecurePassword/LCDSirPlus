@@ -103,11 +103,11 @@ connections, system battery, and page-read pressure. XInput supplies controller
 battery. Installed NVIDIA or AMD drivers supply GPU load, video memory,
 temperature, and available power values.
 
-HWiNFO and LibreHardwareMonitor are optional for readings without a suitable
-Windows or driver source. Both remain user-managed. HWiNFO is read only through
-exact label pairs. LibreHardwareMonitor is local-only and uses exact or limited
-automatic sensor selection. LCDSirPlus does not read raw MSR, SMBus, EC, or
-Super-I/O registers.
+HWiNFO is optional and read only through user-configured exact label pairs.
+LibreHardwareMonitor prefers the desktop app's loopback server and falls back
+to the bundled collector when HTTP is off or unavailable. The collector
+requires an existing, accessible PawnIO driver. Both LibreHardwareMonitor
+paths use exact or limited automatic sensor selection.
 
 Headset battery support is limited to exact documented SteelSeries
 Arctis/GameBuds wireless USB receiver profiles. Bluetooth-only, wired, unknown,

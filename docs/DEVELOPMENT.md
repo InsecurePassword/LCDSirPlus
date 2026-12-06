@@ -125,6 +125,12 @@ the committed HEAD, never an overlay of uncommitted worktree files. Each ZIP has
 one root, `SOURCE-COMMIT.txt`, and a sorted `PACKAGE-MANIFEST.txt`. The outer
 checksum file covers the ZIPs and setup EXE.
 
+Packaging also requires the .NET 10 SDK and .NET Framework 4.8 targeting
+pack. `scripts/Build-Thermal.ps1` restores the locked NuGet dependencies and
+compares two builds of the local thermal collector before staging it under
+`thermal/` in both Windows packages. For a raw Cargo build, use that script
+with a scratch `-WorkDir` and the executable's directory as `-OutputRoot`.
+
 `REPRODUCIBILITY.json` records source and tool identities without local paths.
 Package validation compares the staged and portable executable, Discord DLL,
 and default configuration against both recorded builds. It also verifies that

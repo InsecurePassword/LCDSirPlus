@@ -334,11 +334,16 @@ not the normal operating mode.
 
 ## Set up CPU temperature
 
-CPU temperature needs either
-[HWiNFO](https://www.hwinfo.com/) or
-[LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor),
-installed and set up separately. LCDSirPlus has no fixed minimum supported
-version for either tool; use a current official release and validate your setup.
+Packaged LCDSirPlus builds include a local LibreHardwareMonitor collector.
+It needs the official [PawnIO driver](https://pawnio.eu/) installed separately
+and accessible to the current Windows account. Some PawnIO configurations
+restrict access to administrators; the collector does not request elevation.
+If access is unavailable, use the LibreHardwareMonitor desktop app with its
+loopback web server, or configure [HWiNFO](https://www.hwinfo.com/).
+
+Keep `lhm_mode auto` to prefer the web server and use the local collector if
+it cannot read a sensor snapshot. Set `lhm_mode off` to skip the web server
+and use the local collector only.
 
 ### Use HWiNFO
 
@@ -449,7 +454,6 @@ headset_enabled       0
 controller_enabled    0
 audio_enabled         0
 gpu_provider          off
-lhm_mode              off
 presentmon_enabled    0
 network_probe_enabled 0
 ```

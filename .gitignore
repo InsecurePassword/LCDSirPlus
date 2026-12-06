@@ -42,3 +42,6 @@ Desktop.ini
 !.env.example
 *.token
 lcdsirplus.local.txt
+# Managed thermal collector build outputs.
+/components/lcdsirplus_thermal/bin/
+/components/lcdsirplus_thermal/obj/

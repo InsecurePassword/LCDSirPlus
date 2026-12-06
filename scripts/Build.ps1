@@ -213,6 +213,7 @@ try {
         foreach ($license in @('LICENSE.txt', 'THIRD_PARTY.txt')) {
             Copy-Item -LiteralPath (Join-Path $repo ('third_party\PresentMon\' + $license)) -Destination (Join-Path $presentMonLicenses $license)
         }
+        & (Join-Path $sourceRoot 'scripts/Build-Thermal.ps1') -WorkDir $work -OutputRoot $portableRoot
         Write-PackageManifest $portableRoot
 
         [IO.Directory]::CreateDirectory($innoPayload) | Out-Null
@@ -232,6 +233,7 @@ try {
         foreach ($license in @('LICENSE.txt', 'THIRD_PARTY.txt')) {
             Copy-Item -LiteralPath (Join-Path $repo ('third_party\PresentMon\' + $license)) -Destination (Join-Path $innoPresentMonLicenses $license)
         }
+        Copy-Allowlist -SourceRoot $portableRoot -Destination $innoPayload -Paths @(Get-ThermalPayloadMembers)
 
         [IO.File]::WriteAllText((Join-Path $sourceRoot 'SOURCE-COMMIT.txt'), $head + "`n", [Text.Encoding]::ASCII)
         Write-PackageManifest $sourceRoot

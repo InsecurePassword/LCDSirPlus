@@ -479,7 +479,7 @@ fn enabled(cfg: &Config, provider: &str) -> bool {
     }
     match provider {
         "headset" => cfg.headset_enabled,
-        "lhm" => cfg.lhm_mode != "off",
+        "lhm" => true,
         "controller" => cfg.controller_enabled,
         "audio" => cfg.audio_enabled,
         "net" => true,
@@ -531,7 +531,7 @@ fn lhm_selectors(cfg: &Config) -> lhm::ExtendedSelectors {
 }
 
 fn lhm_url(cfg: &Config) -> Option<&str> {
-    if !enabled(cfg, "lhm") {
+    if !enabled(cfg, "lhm") || cfg.lhm_mode == "off" {
         None
     } else if cfg.lhm_url == "auto" {
         Some(DEFAULT_LHM_URL)
@@ -647,7 +647,14 @@ fn set_hwinfo_diagnostic(
 }
 
 fn lhm_diagnostic(error: &str) -> &'static str {
-    if error.contains("JSON") || error.contains("UTF-8") || error.contains("returned no sensors") {
+    if error == "LHM local requires PawnIO" {
+        "local fallback requires an installed PawnIO driver"
+    } else if error.starts_with("LHM local") {
+        "local fallback unavailable; verify the bundled collector and PawnIO access"
+    } else if error.contains("JSON")
+        || error.contains("UTF-8")
+        || error.contains("returned no sensors")
+    {
         LHM_DATA_UNAVAILABLE
     } else {
         LHM_ENDPOINT_UNAVAILABLE
@@ -1030,7 +1037,13 @@ impl Worker {
                     selection_failed.then_some(LHM_SELECTION_UNAVAILABLE),
                 );
                 self.lhm_success = Some(now);
-                self.set_provider("lhm", true);
+                if selection.local {
+                    self.remove_provider("lhm");
+                    self.set_provider("lhm local", true);
+                } else {
+                    self.remove_provider("lhm local");
+                    self.set_provider("lhm", true);
+                }
             }
             Err(error) => {
                 set_provider_diagnostic(
@@ -1038,7 +1051,13 @@ impl Worker {
                     "LibreHardwareMonitor",
                     Some(lhm_diagnostic(&error)),
                 );
-                self.set_provider("lhm", false);
+                if error.starts_with("LHM local") {
+                    self.remove_provider("lhm");
+                    self.set_provider("lhm local", false);
+                } else {
+                    self.remove_provider("lhm local");
+                    self.set_provider("lhm", false);
+                }
             }
         }
     }
@@ -1413,6 +1432,7 @@ impl Worker {
             self.lhm_success = None;
             self.lhm_diagnostic = None;
             self.remove_provider("lhm");
+            self.remove_provider("lhm local");
         }
 
         if enabled(cfg, "gpu") {
@@ -1677,6 +1697,16 @@ type LhmSampler = fn(
     Duration,
 ) -> Result<(lhm::ExtendedSample, SystemTime), String>;
 
+fn lhm_fallback<T, E>(
+    remote: Result<Option<T>, E>,
+    local: impl FnOnce() -> Result<T, E>,
+) -> Result<T, E> {
+    match remote {
+        Ok(Some(sample)) => Ok(sample),
+        Ok(None) | Err(_) => local(),
+    }
+}
+
 fn spawn_lhm(
     config: Arc<RwLock<Config>>,
     generation: Arc<AtomicU64>,
@@ -1684,6 +1714,7 @@ fn spawn_lhm(
     shutdown: Arc<AtomicBool>,
     tx: mpsc::SyncSender<SlowEvent>,
     sample: LhmSampler,
+    mut local: Option<lhm::LocalSampler>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::Builder::new()
         .name("telemetry-lhm".into())
@@ -1691,29 +1722,22 @@ fn spawn_lhm(
             let mut request = (0u64, Arc::new(current_config(&config)));
             let mut last_attempt = None;
             let mut last_generation = 0u64;
-            // WO-TEL-D2 (S4, U-1): the shipped `temps_need_refresh` store read
-            // here inverted the cadence — an endpoint yielding nothing was
-            // polled at the FULL rate (removed mechanism; the audit refutes any
-            // production-rate claim from the soak log). The provider's own
-            // outcome now drives a backoff: consecutive sampler `Err`s double
-            // the interval from the configured cadence up to the existing
-            // `lhm_stale_after` bound; a success resets it. Demand (S2): no
-            // displayed temperature consumer parks the loop in the
-            // shipped disabled arm — zero HTTP.
             let mut failures = 0u32;
+            let mut retry_http = None;
             while !shutdown.load(Ordering::Relaxed) {
                 let (generation, cfg) = cached_request(&config, &generation, &mut request);
                 if generation != last_generation {
                     last_generation = generation;
                     last_attempt = None;
+                    retry_http = None;
+                    if let Some(local) = &mut local {
+                        *local = lhm::LocalSampler::default();
+                    }
                 }
-                // WO-TEL-D2 (S4, U-1): the failure streak deliberately survives a
-                // generation bump (the cleared stamp above still samples
-                // immediately; the next success resets the streak). Keeping the
-                // shipped branch shape byte-exact is the structural pin
-                // `telemetry_sampling_loops_clear_cadence_only_on_generation_change`.
-                if let Some(url) =
-                    lhm_url(&cfg).filter(|_| demanded(consumers.load(Ordering::Relaxed), "lhm"))
+                let url = lhm_url(&cfg);
+                if enabled(&cfg, "lhm")
+                    && (url.is_some() || local.is_some())
+                    && demanded(consumers.load(Ordering::Relaxed), "lhm")
                 {
                     let now = Instant::now();
                     let settled_interval = (cfg.lhm_stale_after / 2).max(cfg.lhm_interval);
@@ -1731,16 +1755,38 @@ fn spawn_lhm(
                         sampling_interval(&cfg, consumers.load(Ordering::Relaxed), "lhm", full);
                     if due(last_attempt, interval, now) {
                         last_attempt = Some(now);
-                        let result = sample(
-                            url,
-                            &cfg.lhm_sensors,
-                            &lhm_selectors(&cfg),
-                            Duration::from_secs(2),
-                        );
-                        match &result {
-                            Ok(_) => failures = 0,
+                        let selectors = lhm_selectors(&cfg);
+                        let remote = url
+                            .filter(|_| retry_http.is_none_or(|deadline| now >= deadline))
+                            .map(|url| {
+                                let timeout = if retry_http.is_some() {
+                                    Duration::from_millis(500)
+                                } else {
+                                    Duration::from_secs(2)
+                                };
+                                sample(url, &cfg.lhm_sensors, &selectors, timeout)
+                            })
+                            .transpose();
+                        match &remote {
+                            Ok(Some(_)) => {
+                                failures = 0;
+                                retry_http = None;
+                            }
+                            Err(_) if local.is_some() => {
+                                // Keep sampling locally between remote recovery probes.
+                                retry_http = Some(Instant::now() + Duration::from_secs(5));
+                            }
                             Err(_) => failures = failures.saturating_add(1),
+                            Ok(None) => {}
                         }
+                        let result = if let Some(local) = &mut local {
+                            if matches!(&remote, Ok(Some(_))) {
+                                *local = lhm::LocalSampler::default();
+                            }
+                            lhm_fallback(remote, || local.sample(&cfg.lhm_sensors, &selectors))
+                        } else {
+                            remote.map(|sample| sample.expect("HTTP-only test sampler"))
+                        };
                         if !send_slow(&tx, SlowEvent::Lhm(generation, Box::new(result))) {
                             return;
                         }
@@ -1753,6 +1799,10 @@ fn spawn_lhm(
                     std::thread::park_timeout(sampling_loop_park(last_attempt, interval, after));
                 } else {
                     last_attempt = None;
+                    retry_http = None;
+                    if let Some(local) = &mut local {
+                        *local = lhm::LocalSampler::default();
+                    }
                     std::thread::park();
                     continue;
                 }
@@ -2128,6 +2178,7 @@ pub fn spawn(cfg: &Config, initial_consumers: u64) -> Telemetry {
         Arc::clone(&shutdown),
         slow_tx.clone(),
         lhm::sample_extended,
+        Some(lhm::LocalSampler::default()),
     ));
     threads.push(spawn_gpu(
         Arc::clone(&config),
@@ -2325,6 +2376,26 @@ mod tests {
         assert!(!enabled(&cfg, "lhm"));
         assert!(!enabled(&cfg, "audio"));
         assert!(!enabled(&cfg, "net"));
+    }
+
+    #[test]
+    fn lhm_fallback_samples_locally_only_without_a_remote_sample() {
+        let cfg = Config {
+            lhm_mode: "off".into(),
+            ..Config::default()
+        };
+        assert!(enabled(&cfg, "lhm"));
+        assert!(lhm_url(&cfg).is_none());
+        assert_eq!(
+            lhm_fallback(Ok::<_, &str>(Some(1)), || panic!("HTTP was healthy")),
+            Ok(1)
+        );
+        assert_eq!(lhm_fallback(Err("HTTP offline"), || Ok(2)), Ok(2));
+        assert_eq!(lhm_fallback(Ok(None), || Ok::<_, &str>(2)), Ok(2));
+        assert_eq!(
+            lhm_fallback(Ok::<_, &str>(Some(3)), || panic!("HTTP recovered")),
+            Ok(3)
+        );
     }
 
     #[test]
@@ -4078,6 +4149,7 @@ mod tests {
             Arc::clone(&shutdown),
             tx,
             behavioral_lhm_sampler,
+            None,
         );
         let cadence_start = Instant::now();
         enter_rx
@@ -4670,6 +4742,7 @@ mod tests {
             Arc::clone(&shutdown),
             tx,
             zd_lhm_sampler,
+            None,
         );
         assert!(
             enter_rx.recv_timeout(Duration::from_millis(900)).is_err(),
@@ -4978,6 +5051,7 @@ mod tests {
             Arc::clone(&shutdown),
             tx,
             bo_lhm_sampler,
+            None,
         );
         let start = Instant::now();
         let mut entries = 0usize;

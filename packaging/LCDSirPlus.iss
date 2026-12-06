@@ -94,6 +94,22 @@ Name: "startup"; Description: "Start LCDSirPlus when I sign in"; GroupDescriptio
 Source: "{#PayloadRoot}\LCDSirPlus.exe"; DestDir: "{app}"; Flags: ignoreversion notimestamp
 Source: "{#PayloadRoot}\lcdsirplus_discord.dll"; DestDir: "{app}"; Flags: ignoreversion notimestamp
 Source: "{#PayloadRoot}\PresentMon.exe"; DestDir: "{app}"; Flags: ignoreversion notimestamp
+Source: "{#PayloadRoot}\thermal\BlackSharp.Core.dll"; DestDir: "{app}\thermal"; Flags: ignoreversion notimestamp
+Source: "{#PayloadRoot}\thermal\DiskInfoToolkit.dll"; DestDir: "{app}\thermal"; Flags: ignoreversion notimestamp
+Source: "{#PayloadRoot}\thermal\HidSharp.dll"; DestDir: "{app}\thermal"; Flags: ignoreversion notimestamp
+Source: "{#PayloadRoot}\thermal\LCDSirPlus.Thermal.exe"; DestDir: "{app}\thermal"; Flags: ignoreversion notimestamp
+Source: "{#PayloadRoot}\thermal\LCDSirPlus.Thermal.exe.config"; DestDir: "{app}\thermal"; Flags: ignoreversion notimestamp
+Source: "{#PayloadRoot}\thermal\LibreHardwareMonitorLib.dll"; DestDir: "{app}\thermal"; Flags: ignoreversion notimestamp
+Source: "{#PayloadRoot}\thermal\RAMSPDToolkit-NDD.dll"; DestDir: "{app}\thermal"; Flags: ignoreversion notimestamp
+Source: "{#PayloadRoot}\thermal\System.Buffers.dll"; DestDir: "{app}\thermal"; Flags: ignoreversion notimestamp
+Source: "{#PayloadRoot}\thermal\System.CodeDom.dll"; DestDir: "{app}\thermal"; Flags: ignoreversion notimestamp
+Source: "{#PayloadRoot}\thermal\System.Memory.dll"; DestDir: "{app}\thermal"; Flags: ignoreversion notimestamp
+Source: "{#PayloadRoot}\thermal\System.Numerics.Vectors.dll"; DestDir: "{app}\thermal"; Flags: ignoreversion notimestamp
+Source: "{#PayloadRoot}\thermal\System.Runtime.CompilerServices.Unsafe.dll"; DestDir: "{app}\thermal"; Flags: ignoreversion notimestamp
+Source: "{#PayloadRoot}\thermal\System.Security.AccessControl.dll"; DestDir: "{app}\thermal"; Flags: ignoreversion notimestamp
+Source: "{#PayloadRoot}\thermal\System.Security.Principal.Windows.dll"; DestDir: "{app}\thermal"; Flags: ignoreversion notimestamp
+Source: "{#PayloadRoot}\thermal\System.Threading.AccessControl.dll"; DestDir: "{app}\thermal"; Flags: ignoreversion notimestamp
+Source: "{#PayloadRoot}\thermal\THIRD_PARTY.txt"; DestDir: "{app}\thermal"; Flags: ignoreversion notimestamp
 Source: "{#PayloadRoot}\lcdsirplus.default.txt"; DestDir: "{app}"; Flags: ignoreversion notimestamp
 Source: "{#PayloadRoot}\lcdsirplus.layout"; DestDir: "{app}"; Flags: ignoreversion notimestamp
 Source: "{#PayloadRoot}\SOURCE-COMMIT.txt"; DestDir: "{app}"; Attribs: readonly; Flags: overwritereadonly uninsremovereadonly ignoreversion notimestamp

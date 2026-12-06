@@ -152,13 +152,16 @@ cannot establish ownership.
 
 ## Use LibreHardwareMonitor
 
-LibreHardwareMonitor is optional and not bundled. Start it yourself and safely
-enable its web server. LCDSirPlus accepts local HTTP only and never starts or
-configures LibreHardwareMonitor.
+LCDSirPlus prefers a usable sensor response from the desktop LibreHardwareMonitor
+web server on loopback. If it is unavailable or turned off, packaged builds
+try the bundled `LibreHardwareMonitorLib` collector when a displayed module
+needs it. The collector needs a separately installed [PawnIO](https://pawnio.eu/)
+driver that grants the running account access. Setup installs no driver or
+service. Safe mode disables both LibreHardwareMonitor paths.
 
 | Key | Default | Accepted value or constraint | What it controls |
 |---|---|---|---|
-| `lhm_mode` | `auto` | `auto`, `on`, `off` | Enable, disable, or try local LibreHardwareMonitor. |
+| `lhm_mode` | `auto` | `auto`, `on`, `off` | `auto` tries the web server at the normal cadence, `on` polls it at the configured interval, and `off` skips HTTP and uses only the local collector. |
 | `lhm_url` | `auto` | `auto` or local `http://` URL with no credentials, query, or fragment | JSON address; `auto` is `http://127.0.0.1:8085/data.json`. |
 | `lhm_interval_ms` | `300` (`auto`) | `100..60000` | Read interval. |
 | `lhm_stale_ms` | `3000` (`auto`) | at least interval; at most `300000` | Age limit. |
@@ -177,7 +180,8 @@ configures LibreHardwareMonitor.
 | `cpu_fan_max_rpm` | `0` | `0..30000`; `0` disables RPM estimate | Fan RPM calibration. |
 | `pump_max_rpm` | `0` | `0..30000`; `0` disables RPM estimate | Pump RPM calibration. |
 
-Copy exact SensorIds from your local `data.json` page. Diagnostics does not
+Both paths use the same SensorIds. Copy exact IDs from the local `data.json`
+page when using the desktop app. Diagnostics does not
 contain them. Missing, duplicate, wrong-type, or out-of-range exact sensors are
 not used. LibreHardwareMonitor supplies temperature and exact configured
 cooling/power readings only. It does not supply LCDSirPlus CPU/GPU load, memory,

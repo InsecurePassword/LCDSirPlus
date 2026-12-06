@@ -7,6 +7,10 @@ Older b7 builds do not contain every delta below and are not final 0.3.0 builds.
 
 ## Deltas
 
+- Setup and the portable ZIP include a local LibreHardwareMonitor collector.
+  It uses an existing PawnIO installation when LHM's local web server is off
+  or unavailable.
+
 - SteelSeries headset battery readings now default to a five-minute poll
   interval and become stale after 20 minutes without a successful reading.
   If you set a shorter stale timeout, also set a poll interval no longer than

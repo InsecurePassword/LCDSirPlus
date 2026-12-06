@@ -166,6 +166,18 @@ If capture access is denied, record **Performance Log Users** membership and
 whether sign-out/sign-in fixed it. Elevation is a diagnosis only. Keep names,
 paths, and debug logs private.
 
+## Check thermal fallback
+
+Use a disposable Windows installation and record the PawnIO version and
+whether the account can access it. With `CPU_TEMP` selected, check `lhm_mode
+auto` with a working LHM web server, stop the server, and verify that the
+bundled collector starts and supplies a plausible CPU reading on supported
+hardware. Restart the server; HTTP should take over and the collector should
+exit. Set `lhm_mode off` and verify the collector works without any HTTP
+requests. Check missing and inaccessible PawnIO: the app should continue and
+leave the unavailable CPU reading blank or `N/A`, without publishing a zero.
+Safe mode and removing all LHM-consuming panes should stop the collector.
+
 ## Check Discord
 
 Use a dedicated application and test accounts. Never record the client secret or

@@ -538,7 +538,7 @@ function Test-InstallerStatic {
         @([regex]::Matches($postInstall, 'RollbackPreparedMetadata')).Count -ne 2) {
         throw 'post-install must not write uninstall registration values and must roll back cache/owner files with task failures'
     }
-    if ($iss -match '(?i)CurrentVersion\\Run|LibreHardwareMonitor|\bLHM\b|SignTool=|GetDateTimeString|GetEnv\(|\[UninstallRun\]|/REPAIR') {
+    if ($iss -match '(?i)CurrentVersion\\Run|LibreHardwareMonitor\.exe|PawnIO.*\.(?:exe|sys)|SignTool=|GetDateTimeString|GetEnv\(|\[UninstallRun\]|/REPAIR') {
         throw 'installer source contains a forbidden component, Run-key integration, script payload, or signing directive'
     }
     $buildSource = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'Build.ps1'), [Text.Encoding]::UTF8)
@@ -590,7 +590,7 @@ function Test-InstallerStatic {
         'docs/CONFIGURATION.md', 'docs/INSTRUCTION-MANUAL.md',
         'docs/LCDSirPlus-Instruction-Manual.pdf', 'licenses/PresentMon/LICENSE.txt',
         'licenses/PresentMon/THIRD_PARTY.txt'
-    )
+    ) + @(Get-ThermalPayloadMembers)
     Assert-ExpectedInventory @($sourceFiles | ForEach-Object { [pscustomobject]@{ Path = $_ } }) $expectedFiles 'setup source'
     if (@([regex]::Matches($iss, '(?m)^Source: .*Flags: .*ignoreversion notimestamp\r?$')).Count -ne $expectedFiles.Count) {
         throw 'every setup payload file must disable source timestamps and restore on repair'
@@ -886,6 +886,9 @@ function Invoke-InstallerLifecycleQualification {
     if ($null -ne (Get-StartupTaskXml -AllowMissing)) { throw 'qualification requires the LCDSirPlus startup task name to be unused' }
     if ($null -ne (Get-ScheduledTaskXmlText -Name $legacyStartupTaskName -AllowMissing)) {
         throw 'qualification requires the legacy startup task name to be unused'
+    }
+    foreach ($member in Get-ThermalPayloadMembers) {
+        Assert-RegularSingleLinkFile (Join-Path $InstallRoot $member) | Out-Null
     }
 
     $id = [Guid]::NewGuid().ToString('N')
@@ -1672,8 +1675,14 @@ try {
         'docs/INSTRUCTION-MANUAL.md',
         'docs/LCDSirPlus-Instruction-Manual.pdf',
         'licenses/PresentMon/LICENSE.txt', 'licenses/PresentMon/THIRD_PARTY.txt'
-    )
+    ) + @(Get-ThermalPayloadMembers)
     Assert-ExpectedInventory $portableEntries $portableFiles 'portable'
+    foreach ($member in Get-ThermalPayloadMembers) {
+        if ((Get-FileHash -LiteralPath (Join-Path $portable $member)).Hash -cne
+            (Get-FileHash -LiteralPath (Join-Path $installerPayloadRoot $member)).Hash) {
+            throw "Thermal payload differs between packages: $member"
+        }
+    }
     foreach ($output in @(
         @('LCDSirPlus.exe', 'LCDSirPlus.exe', 'executable'),
         @('lcdsirplus_discord.dll', 'lcdsirplus_discord.dll', 'discord_component'),

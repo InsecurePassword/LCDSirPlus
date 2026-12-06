@@ -147,7 +147,8 @@ dashboard target. The compact `DISCORD` slot remains available.
 
 Windows and installed GPU driver APIs are preferred. HWiNFO and
 LibreHardwareMonitor fill only readings without a usable preferred source.
-LCDSirPlus does not read raw MSR, SMBus, EC, or Super-I/O registers.
+LCDSirPlus delegates low-level sensor access to the optional
+LibreHardwareMonitor collector instead of implementing register access.
 
 CPU topology uses native L3-cache domains with NUMA fallback. A manual topology
 requires both `ccd_cache_processors` and `ccd_frequency_processors` to be
@@ -168,8 +169,13 @@ invalid-on-no-data discipline: a failed Nt-query reads as unavailable there too,
 current 0% bar.
 
 HWiNFO access is read-only shared memory with exact original-label pairs.
-LibreHardwareMonitor is user-managed and restricted to loopback HTTP. Exact
-SensorIds come from its live `data.json`, not diagnostics. Total power is never
+LibreHardwareMonitor's user-managed HTTP server is restricted to loopback.
+On HTTP failure or when HTTP is off, the demand-gated telemetry worker can run
+the bundled LibreHardwareMonitorLib collector through redirected standard
+streams. It uses an existing PawnIO installation and stops when HTTP recovers,
+sensor demand ends, or safe mode is entered. Both inputs use the same selector
+and range validation. Exact SensorIds come from `data.json`, not diagnostics.
+Total power is never
 created by adding components; CPU plus GPU power is a separate subtotal.
 
 Discord account changes and pipe timeouts end the current connection. Credential

@@ -1,16 +1,16 @@
-//! LibreHardwareMonitor loopback JSON client — the optional fallback for
-//! values native APIs cannot provide (CPU/GPU temperatures only).
-//!
-//! Contract: the user runs LHM with its web server on 127.0.0.1:8085 (same
-//! as the 0.1.0 release). Sensor selection follows the Go implementation's
-//! fail-closed heuristics: explicit config overrides first, then name-scored
-//! candidates with range validation; ambiguous or out-of-range values are
-//! rejected rather than guessed.
+//! LibreHardwareMonitor sensor selection shared by the loopback HTTP client
+//! and the bundled local collector.
 
 #![cfg(windows)]
 #![allow(dead_code)]
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    io::{BufRead, BufReader, Read, Write},
+    os::windows::process::CommandExt,
+    process::{Child, Command, Stdio},
+    sync::{mpsc, Arc},
+    time::{Duration, Instant, SystemTime},
+};
 
 use crate::json::Json;
 
@@ -210,6 +210,7 @@ pub struct ExtendedSelectors {
 
 #[derive(Clone, Debug, Default)]
 pub struct ExtendedSample {
+    pub local: bool,
     pub legacy: Selection,
     pub vrm_temp: Option<Sensor>,
     pub chipset_temp: Option<Sensor>,
@@ -389,7 +390,15 @@ pub fn sample_extended(
     timeout: Duration,
 ) -> Result<(ExtendedSample, std::time::SystemTime), String> {
     let body = crate::http::get(url, timeout)?;
-    let text = std::str::from_utf8(&body).map_err(|_| "LHM response is not UTF-8".to_string())?;
+    select_payload(&body, overrides, selectors)
+}
+
+fn select_payload(
+    body: &[u8],
+    overrides: &std::collections::BTreeMap<String, String>,
+    selectors: &ExtendedSelectors,
+) -> Result<(ExtendedSample, SystemTime), String> {
+    let text = std::str::from_utf8(body).map_err(|_| "LHM response is not UTF-8".to_string())?;
     let doc = Json::parse(text).map_err(|e| format!("LHM JSON: {e}"))?;
     let sensors = collect(&doc);
     if sensors.is_empty() {
@@ -401,9 +410,179 @@ pub fn sample_extended(
     ))
 }
 
+#[derive(Default)]
+pub struct LocalSampler {
+    session: Option<LocalSession>,
+    retry: Option<(Instant, String)>,
+}
+
+struct LocalSession {
+    child: Child,
+    responses: mpsc::Receiver<Vec<u8>>,
+}
+
+impl LocalSession {
+    fn start(board: bool) -> Result<Self, String> {
+        let exe = std::env::current_exe().map_err(|_| "LHM local executable path unavailable")?;
+        let dir = exe
+            .parent()
+            .ok_or("LHM local executable directory unavailable")?;
+        let helper = dir.join("thermal/LCDSirPlus.Thermal.exe");
+        let mut command = Command::new(helper);
+        command
+            .current_dir(dir.join("thermal"))
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        if board {
+            command.arg("board");
+        }
+        let mut child = command
+            .spawn()
+            .map_err(|_| "LHM local helper could not start")?;
+        let output = child.stdout.take().expect("piped stdout");
+        let (sender, responses) = mpsc::sync_channel(1);
+        let session = Self { child, responses };
+        std::thread::Builder::new()
+            .name("lhm-local-output".into())
+            .spawn(move || {
+                let mut reader = BufReader::new(output);
+                loop {
+                    let mut bytes = Vec::new();
+                    let read = reader.by_ref().take(65_537).read_until(b'\n', &mut bytes);
+                    if !matches!(read, Ok(1..=65_536))
+                        || !bytes.ends_with(b"\n")
+                        || sender.try_send(bytes).is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .map_err(|_| "LHM local output reader could not start")?;
+        Ok(session)
+    }
+}
+
+impl Drop for LocalSession {
+    fn drop(&mut self) {
+        drop(self.child.stdin.take());
+        if !matches!(self.child.try_wait(), Ok(Some(_))) {
+            if let Err(error) = self.child.kill() {
+                if !matches!(self.child.try_wait(), Ok(Some(_))) {
+                    crate::log_warn!("LHM local helper could not be stopped: {error}");
+                    return;
+                }
+            }
+            // Windows reclaims the terminated process when the handles close.
+            // A pending driver request must not block the telemetry worker here.
+        }
+    }
+}
+
+impl LocalSampler {
+    pub fn sample(
+        &mut self,
+        overrides: &std::collections::BTreeMap<String, String>,
+        selectors: &ExtendedSelectors,
+    ) -> Result<(ExtendedSample, SystemTime), String> {
+        if let Some((after, error)) = &self.retry {
+            if Instant::now() < *after {
+                return Err(error.clone());
+            }
+        }
+        let result = self.read(overrides, selectors);
+        if let Err(error) = &result {
+            self.session = None;
+            self.retry = Some((Instant::now() + Duration::from_secs(30), error.clone()));
+        } else {
+            self.retry = None;
+        }
+        result
+    }
+
+    fn read(
+        &mut self,
+        overrides: &std::collections::BTreeMap<String, String>,
+        selectors: &ExtendedSelectors,
+    ) -> Result<(ExtendedSample, SystemTime), String> {
+        if self.session.is_none() {
+            let board = [
+                &selectors.vrm_temp,
+                &selectors.chipset_temp,
+                &selectors.motherboard_temp,
+                &selectors.cpu_fan_control,
+                &selectors.cpu_fan_rpm,
+                &selectors.pump_control,
+                &selectors.pump_rpm,
+                &selectors.total_power,
+            ]
+            .iter()
+            .any(|id| !id.is_empty());
+            self.session = Some(LocalSession::start(board)?);
+        }
+        let session = self.session.as_mut().expect("started local helper");
+        // A helper with no driver may already have exited after writing its error.
+        let sent = session
+            .child
+            .stdin
+            .as_mut()
+            .expect("piped stdin")
+            .write_all(&[1]);
+        let bytes = session
+            .responses
+            .recv_timeout(Duration::from_secs(2))
+            .map_err(|_| {
+                if sent.is_ok() {
+                    "LHM local helper did not reply"
+                } else {
+                    "LHM local helper stopped"
+                }
+            })?;
+        select_local_payload(&bytes, overrides, selectors)
+    }
+}
+
+fn select_local_payload(
+    bytes: &[u8],
+    overrides: &std::collections::BTreeMap<String, String>,
+    selectors: &ExtendedSelectors,
+) -> Result<(ExtendedSample, SystemTime), String> {
+    if bytes.starts_with(b"{\"Error\":\"missing-driver\"}") {
+        return Err("LHM local requires PawnIO".into());
+    }
+    let (mut selection, at) = select_payload(bytes, overrides, selectors)
+        .map_err(|_| "LHM local returned no usable sensors")?;
+    selection.local = true;
+    Ok((selection, at))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_payload_uses_the_same_exact_ids_and_reports_missing_driver() {
+        let selectors = ExtendedSelectors {
+            cpu_fan_rpm: "/testboard/0/fan/0".into(),
+            ..Default::default()
+        };
+        let overrides = std::collections::BTreeMap::new();
+        let (sample, _) = select_local_payload(
+            br#"{"Children":[{"SensorId":"/amdcpu/0/temperature/2","Text":"Core (Tctl/Tdie)","Type":"Temperature","HardwareType":"Cpu","RawValue":55.25},{"SensorId":"/testboard/0/fan/0","Type":"Fan","RawValue":933}]}"#,
+            &overrides,
+            &selectors,
+        )
+        .unwrap();
+        assert!(sample.local);
+        assert_eq!(sample.legacy.cpu_temp.unwrap().value, 55.25);
+        assert_eq!(sample.cpu_fan_rpm.unwrap().value, 933.0);
+        assert_eq!(
+            select_local_payload(br#"{"Error":"missing-driver"}"#, &overrides, &selectors)
+                .unwrap_err(),
+            "LHM local requires PawnIO"
+        );
+    }
 
     #[test]
     fn sibling_sensors_share_inherited_hardware_metadata() {

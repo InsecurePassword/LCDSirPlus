@@ -1,5 +1,26 @@
 Set-StrictMode -Version 2.0
 
+function Get-ThermalPayloadMembers {
+    @(
+        'thermal/BlackSharp.Core.dll'
+        'thermal/DiskInfoToolkit.dll'
+        'thermal/HidSharp.dll'
+        'thermal/LCDSirPlus.Thermal.exe'
+        'thermal/LCDSirPlus.Thermal.exe.config'
+        'thermal/LibreHardwareMonitorLib.dll'
+        'thermal/RAMSPDToolkit-NDD.dll'
+        'thermal/System.Buffers.dll'
+        'thermal/System.CodeDom.dll'
+        'thermal/System.Memory.dll'
+        'thermal/System.Numerics.Vectors.dll'
+        'thermal/System.Runtime.CompilerServices.Unsafe.dll'
+        'thermal/System.Security.AccessControl.dll'
+        'thermal/System.Security.Principal.Windows.dll'
+        'thermal/System.Threading.AccessControl.dll'
+        'thermal/THIRD_PARTY.txt'
+    )
+}
+
 function Get-ManualPdfTitle([string]$MarkdownText) {
     $source = $MarkdownText.Replace("`r`n", "`n")
     $digest = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($source)))
