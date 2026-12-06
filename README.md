@@ -73,19 +73,19 @@ Multiple top row display options are available:
 CPU bar has support for multi-CCD processors, giving you a visual split between your Freq CCD and your Cache CCD for 9950x3d users.
 
 <!-- lcdsirplus-preview:classic sha256=1c7f3c657bfd1410c324be1d82df4fccaced7956d58a0812a1e709f35c7baddf -->
-Option 1: CPU/RAM/GPU/VRAM with dual-CCD bars.
+Option 1: CPU/RAM/GPU/VRAM (example shows dual-CCD bars.)
 
-![Option 1: CPU/RAM/GPU/VRAM with dual-CCD bars.](sample%20images/main-dashboard.png)
+![Option 1: CPU/RAM/GPU/VRAM (example shows dual-CCD bars.)](https://raw.githubusercontent.com/InsecurePassword/LCDSirPlus/2d27edd7a6fb3894b9de8757180001523fd23c13/sample%20images/main-dashboard.png)
 
 <!-- lcdsirplus-preview:thirds sha256=79cb79cfefb49243d42db490027d0f8b33e0dc0f64c1194fa2e090e2982cc223 -->
 Option 2: CPU/RAM, GPU/VRAM, and network thirds.
 
-![Option 2: CPU/RAM, GPU/VRAM, and network thirds.](sample%20images/thirds-dashboard.png)
+![Option 2: CPU/RAM, GPU/VRAM, and network thirds.](https://raw.githubusercontent.com/InsecurePassword/LCDSirPlus/2d27edd7a6fb3894b9de8757180001523fd23c13/sample%20images/thirds-dashboard.png)
 
 <!-- lcdsirplus-preview:network sha256=9061522320b31147acf2dd3e1374a111c2a93d8ffed8c6ba91ebb7a7588c52ee -->
 Option 3: CPU/RAM and network, the original LCDSirReal layout.
 
-![Option 3: CPU/RAM and network, the original LCDSirReal layout.](sample%20images/network-dashboard.png)
+![Option 3: CPU/RAM and network, the original LCDSirReal layout.](https://raw.githubusercontent.com/InsecurePassword/LCDSirPlus/2d27edd7a6fb3894b9de8757180001523fd23c13/sample%20images/network-dashboard.png)
 
 
 ## Help and documentation
