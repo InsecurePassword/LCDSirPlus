@@ -447,7 +447,7 @@ fn select_payload(
 
 pub struct LocalSampler {
     session: Option<LocalSession>,
-    retry: Option<(Instant, String)>,
+    retry: Option<(Instant, Duration, String)>,
     native_gpu_current: Arc<AtomicBool>,
 }
 
@@ -540,15 +540,22 @@ impl LocalSampler {
         overrides: &std::collections::BTreeMap<String, String>,
         selectors: &ExtendedSelectors,
     ) -> Result<(ExtendedSample, SystemTime), String> {
-        if let Some((after, error)) = &self.retry {
+        if let Some((after, _, error)) = &self.retry {
             if Instant::now() < *after {
                 return Err(error.clone());
             }
         }
         let result = self.read(overrides, selectors);
         if let Err(error) = &result {
+            crate::log_debug!("{error}");
             self.session = None;
-            self.retry = Some((Instant::now() + Duration::from_secs(30), error.clone()));
+            let delay = self
+                .retry
+                .as_ref()
+                .map_or(Duration::from_secs(1), |(_, delay, _)| {
+                    (*delay * 2).min(Duration::from_secs(30))
+                });
+            self.retry = Some((Instant::now() + delay, delay, error.clone()));
         } else {
             self.retry = None;
         }
@@ -562,11 +569,11 @@ impl LocalSampler {
     ) -> Result<(ExtendedSample, SystemTime), String> {
         let gpu = !self.native_gpu_current.load(Ordering::Relaxed)
             || !selectors.gpu_board_power.is_empty();
-        if !self
+        let starting = !self
             .session
             .as_ref()
-            .is_some_and(|session| session.gpu == gpu)
-        {
+            .is_some_and(|session| session.gpu == gpu);
+        if starting {
             self.session = None;
             let board = [
                 &selectors.vrm_temp,
@@ -600,7 +607,15 @@ impl LocalSampler {
                     "LHM local helper stopped"
                 }
             })?;
-        select_local_payload(&bytes, overrides, selectors)
+        let result = select_local_payload(&bytes, overrides, selectors)?;
+        if starting {
+            crate::log_debug!(
+                "LHM local helper ready: CPU temperature={}, GPU temperature={}",
+                result.0.legacy.cpu_temp.is_some(),
+                result.0.legacy.gpu_temp.is_some()
+            );
+        }
+        Ok(result)
     }
 }
 
