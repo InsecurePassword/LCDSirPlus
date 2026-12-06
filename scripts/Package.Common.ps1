@@ -1,5 +1,59 @@
 Set-StrictMode -Version 2.0
 
+function Get-PawnIOManifest {
+    $path = Join-Path (Split-Path $PSScriptRoot -Parent) 'third_party/PawnIO/manifest.json'
+    [IO.File]::ReadAllText($path) | ConvertFrom-Json
+}
+
+function Assert-PawnIOInstaller([string]$Path) {
+    $manifest = Get-PawnIOManifest
+    $file = Assert-RegularSingleLinkFile $Path
+    if ($file.Size -ne $manifest.size -or
+        (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant() -cne $manifest.sha256) {
+        throw 'PawnIO installer does not match its pinned size and SHA-256'
+    }
+    $signature = Get-AuthenticodeSignature -LiteralPath $Path
+    if ($signature.Status -ne 'Valid' -or $null -eq $signature.TimeStamperCertificate -or
+        $signature.SignerCertificate.Thumbprint -cne $manifest.authenticodeThumbprint) {
+        throw 'PawnIO installer does not match its pinned timestamped Authenticode signer'
+    }
+}
+
+function Get-ThermalPayloadMembers {
+    @(
+        'thermal/BlackSharp.Core.dll'
+        'thermal/DiskInfoToolkit.dll'
+        'thermal/HidSharp.dll'
+        'thermal/LCDSirPlus.Thermal.exe'
+        'thermal/LCDSirPlus.Thermal.exe.config'
+        'thermal/LibreHardwareMonitorLib.dll'
+        'thermal/RAMSPDToolkit-NDD.dll'
+        'thermal/System.Buffers.dll'
+        'thermal/System.CodeDom.dll'
+        'thermal/System.Memory.dll'
+        'thermal/System.Numerics.Vectors.dll'
+        'thermal/System.Runtime.CompilerServices.Unsafe.dll'
+        'thermal/System.Security.AccessControl.dll'
+        'thermal/System.Security.Principal.Windows.dll'
+        'thermal/System.Threading.AccessControl.dll'
+        'thermal/THIRD_PARTY.txt'
+    )
+}
+
+function Get-ManualPdfTitle([string]$MarkdownText) {
+    $source = $MarkdownText.Replace("`r`n", "`n")
+    $digest = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($source)))
+    "LCDSirPlus Instruction Manual - source SHA256 $digest"
+}
+
+function Assert-ManualPdfSource([string]$Markdown, [string]$Pdf) {
+    $title = Get-ManualPdfTitle ([IO.File]::ReadAllText($Markdown))
+    $bytes = [IO.File]::ReadAllBytes($Pdf)
+    if (-not [Text.Encoding]::Latin1.GetString($bytes).Contains("/Title ($title)", [StringComparison]::Ordinal)) {
+        throw 'Instruction manual PDF is out of date. Run scripts/Build-Manual.ps1.'
+    }
+}
+
 if (-not ('LCDSirPlus.PackageNative' -as [type])) {
     Add-Type -TypeDefinition @'
 using System;
@@ -41,6 +95,26 @@ function Get-OrdinalSorted {
     $copy = [string[]]@($Values)
     [Array]::Sort($copy, [StringComparer]::Ordinal)
     return $copy
+}
+
+function Get-SourceManifest {
+    param([object[]]$Files)
+    $lines = foreach ($file in $Files) {
+        $item = Get-Item -LiteralPath $file.FullName -Force
+        $hash = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+        "$hash`t$($item.Length)`t$($file.Relative)"
+    }
+    $text = ($lines -join "`n") + "`n"
+    $aggregate = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($text))).ToLowerInvariant()
+    [pscustomobject]@{ Lines = @($lines); Count = @($lines).Count; Sha256 = $aggregate }
+}
+
+function Assert-BuildSourceManifest {
+    param([object[]]$Files, $Evidence)
+    $manifest = Get-SourceManifest $Files
+    if ($manifest.Count -ne $Evidence.file_count -or $manifest.Sha256 -cne $Evidence.manifest_sha256) {
+        throw 'source ZIP does not match the reproducible build input manifest'
+    }
 }
 
 function Assert-SafeRelativePath {
@@ -193,8 +267,8 @@ function Complete-ReleaseOutputTransaction {
     try {
         if ($TestFailAt -eq 'BeforeMove') { throw "injected release failure before canonical move" }
         if ($null -ne $prior) {
-            $Transaction.Prior = $prior
             [IO.Directory]::Move($output, $prior)
+            $Transaction.Prior = $prior
             $movedPrior = $true
         }
         if ($TestFailAt -eq 'AfterMove') { throw "injected release failure after canonical move" }
@@ -215,14 +289,6 @@ function Complete-ReleaseOutputTransaction {
         throw $promotionFailure
     }
 
-    if ($null -ne $prior -and [IO.Directory]::Exists($prior)) {
-        try {
-            Assert-SafeTree $prior
-            Remove-Item -LiteralPath $prior -Recurse -Force
-            $Transaction.Prior = $null
-        }
-        catch { Write-Warning "Current release was promoted; prior-output cleanup residue retained at ${prior}: $_" }
-    }
 }
 
 function Assert-SafeTree {

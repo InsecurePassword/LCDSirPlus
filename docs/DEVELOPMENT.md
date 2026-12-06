@@ -28,17 +28,25 @@ Microsoft `windows` crate and the vendored `winres` build dependency.
 Run from the repository root:
 
 ```powershell
-cargo build
-cargo build --release
-cargo fmt --check
-cargo clippy --all-targets
-cargo test --release --locked
-pwsh -NoProfile -File .\scripts\Test.ps1
+cargo build --workspace -j 1
+cargo build --workspace --release --locked -j 1
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -j 1
+cargo test --workspace --release --locked -j 1
+pwsh -NoProfile -NonInteractive -WindowStyle Hidden -File .\scripts\Test.ps1
 ```
 
 `scripts/Test.ps1` checks PowerShell syntax, dependency notices, product
 identity, module documentation order, formatting, zero Clippy warnings, tests,
 release build, public commands, virtual G13 output, and process lifecycle.
+Every process the gate launches appears with a hidden window: syntax-check
+children run `-WindowStyle Hidden -NonInteractive`, and the GUI lifecycle smoke
+launches under a smoke configuration with `preview_mode never` and
+`start_minimized 1`, so automation shows no desktop window. The
+invalid-configuration smoke is the one exception: its native startup-error
+dialog is the assertion.
+The virtual and normal lifecycle smokes use temporary diagnostics and profile
+directories so they do not touch the operator's logs or recovery journal.
 `-ReleaseOnly` stops after release tests and does not package.
 
 Public scripts expose PowerShell help. From the repository root, inspect the
@@ -54,9 +62,9 @@ Get-Help .\scripts\Build.ps1 -Full
 Get-Help .\scripts\Build-Manual.ps1 -Full
 ```
 
-`build.rs` copies root `lcdsirplus.txt` beside Cargo executables. It does not
-copy `lcdsirplus.local.txt`. Installed runs use the per-user configuration path
-instead.
+`build.rs` seeds `lcdsirplus.txt` beside Cargo executables when it is missing.
+Rebuilds preserve an existing file. It does not copy `lcdsirplus.local.txt`.
+Installed runs use the per-user configuration path instead.
 
 The binary uses the Windows GUI subsystem. Normal dashboard launch has no
 console. One-shot commands attach to a parent console or redirected handles.
@@ -104,6 +112,11 @@ The script verifies official Inno Setup 6.7.3 against
 compiler, verify it, use it, and remove it. Compiler binaries are not included
 in the source ZIP.
 
+Run `scripts/Acquire-PawnIO.ps1` to download the pinned official prerequisite
+before packaging. The build verifies its SHA-256 and Authenticode signer and
+embeds it in Setup only. The source and licenses are linked in
+`third_party/PawnIO/NOTICE.txt`.
+
 ## Build release packages
 
 ```powershell
@@ -111,15 +124,30 @@ pwsh -NoProfile -File .\scripts\Build.ps1
 ```
 
 Release packaging requires a clean unchanged Git HEAD. It runs the quality
-checks, creates the source ZIP from `git archive HEAD`, and produces
+checks, creates the source ZIP from `git archive` of the captured commit, and produces
 deterministic portable/source ZIPs and a versioned setup EXE. The source ZIP is
 the committed HEAD, never an overlay of uncommitted worktree files. Each ZIP has
 one root, `SOURCE-COMMIT.txt`, and a sorted `PACKAGE-MANIFEST.txt`. The outer
 checksum file covers the ZIPs and setup EXE.
 
+Packaging also requires the .NET 10 SDK and .NET Framework 4.8 targeting
+pack. `scripts/Build-Thermal.ps1` restores the locked NuGet dependencies and
+compares two builds of the local thermal collector before staging it under
+`thermal/` in both Windows packages. For a raw Cargo build, use that script
+with a scratch `-WorkDir` and the executable's directory as `-OutputRoot`.
+
 `REPRODUCIBILITY.json` records source and tool identities without local paths.
+Package validation compares the staged and portable executable, Discord DLL,
+and default configuration against both recorded builds. It also verifies that
+the source ZIP's raw byte manifest matches the build's input manifest.
 The setup is compiled twice and must match byte-for-byte. Static package tests
 do not install it.
+
+An existing output directory is preserved as a sibling backup when a release is
+published; the build prints its path and does not remove it. For standalone
+`Package-Test.ps1 -Mode All`, supply `-ExpectedPortableSha256` from a trusted
+source independent of the package directory. The script checks it before
+extracting and running the portable smoke checks.
 
 The current document inventories are:
 
@@ -139,7 +167,8 @@ documents, including the acceptance ledger, remain source-only.
 
 ## Qualify installer lifecycle
 
-System-changing checks require an explicit switch and a disposable environment:
+System-changing checks require an explicit switch and elevated PowerShell on a
+disposable VM:
 
 ```powershell
 $setup = (Resolve-Path .\artifacts\release\LCDSirPlus-0.3.0-win-x64-setup.exe).Path
@@ -147,24 +176,33 @@ $setupSha = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash.ToLowerInv
 $portable = (Resolve-Path .\artifacts\release\LCDSirPlus-0.3.0-win-x64-portable.zip).Path
 $sourceIdentity = (& tar.exe -xOf $portable `
   LCDSirPlus-0.3.0-win-x64-portable/SOURCE-COMMIT.txt).Trim()
-pwsh -NoProfile -File .\scripts\Package-Test.ps1 -Mode CurrentUserLifecycle `
+pwsh -NoProfile -File .\scripts\Package-Test.ps1 -Mode AllUsersQualification `
   -SetupPath $setup -ExpectedSetupSha256 $setupSha `
   -ExpectedSourceIdentity $sourceIdentity -ConfirmSystemMutation
 ```
 
-Run `AllUsersQualification` from elevated PowerShell on a disposable VM with
-the same setup checksum and source identity. Keep both transcripts. The checks
+Keep the transcript with the setup checksum and source identity. The checks
 cover install scope, startup-task ownership, repair, collision refusal,
 uninstall, and LocalAppData preservation. Interactive cancellation,
 over-the-shoulder approval, and second-account coexistence still need explicit
 manual checks where automation cannot reproduce them.
+For the all-users path, start setup from a normal desktop, test both the
+owner's UAC consent and an administrator approving for another account.
+Verify that only same-account approval creates a highest-privilege task,
+and repeat without startup selected.
+All-users qualification requires an unused `%ProgramFiles%\LCDSirPlus` on
+the disposable system. Setup checks directory ownership, write permissions,
+and links before accepting that location.
+Also verify a same-scope repair refuses a different destination before writes,
+and that a post-install maintenance or startup-task failure returns setup exit
+code 10. A failed post-install step can leave program files installed.
 
 ## Update documentation
 
-`modules.md` is the canonical quick reference for all 53 values. Its table must
+`modules.md` is the canonical quick reference for all 50 values. Its table must
 contain exactly the `src/config.rs` values in code order and be mirrored exactly
-in the instruction manual/PDF. The parser/document inventory has 123 accepted
-entries, the default template has 96 active keys, and exactly five advanced
+in the instruction manual/PDF. The parser/document inventory has 105 accepted
+entries, the default template has 79 active keys, and exactly four advanced
 compatibility-only keys are ignored. `scripts/Test.ps1` checks these inventories,
 source order, row parity, and required links.
 
@@ -175,7 +213,9 @@ pwsh -NoProfile -File .\scripts\Build-Manual.ps1
 ```
 
 PowerShell 7 and installed Chrome or Edge are required. The script normalizes
-PDF timestamps and replaces the tracked PDF only after validation.
+PDF timestamps and records the Markdown SHA-256 digest in the PDF metadata.
+The test and packaging scripts reject a PDF whose source digest no longer
+matches the Markdown.
 
 ## Keep notices current
 
@@ -184,3 +224,12 @@ under vendor terms. LibreHardwareMonitor is MPL-2.0. NVIDIA and AMD interfaces
 come from vendor-installed drivers. None of those projects endorses
 LCDSirPlus. Update `THIRD_PARTY_LICENSES.txt` only through the separate legal
 and dependency review process.
+
+## PR 1 paired build verification
+
+The supported build and test commands select the whole workspace. The application
+and `lcdsirplus_discord.dll` are a paired output; both are covered by the
+reproducibility evidence and staged package inventories. `Test.ps1` respects
+`CARGO_TARGET_DIR` and performs a credentials-free ABI handshake against the DLL
+beside the built EXE. Missing-DLL tests use an explicitly absent fixture path;
+do not move DLLs out of `deps` to make a suite pass.

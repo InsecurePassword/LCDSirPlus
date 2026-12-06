@@ -284,18 +284,37 @@ impl<'a> Parser<'a> {
         if self.peek() == Some(b'-') {
             self.pos += 1;
         }
-        while self
-            .peek()
-            .map(|c| c.is_ascii_digit() || matches!(c, b'.' | b'e' | b'E' | b'+' | b'-'))
-            .unwrap_or(false)
-        {
+        if self.peek() == Some(b'0') {
             self.pos += 1;
+        } else {
+            self.number_digits()?;
+        }
+        if self.peek() == Some(b'.') {
+            self.pos += 1;
+            self.number_digits()?;
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            self.number_digits()?;
         }
         let text =
             std::str::from_utf8(&self.bytes[start..self.pos]).map_err(|_| "invalid number")?;
         text.parse::<f64>()
             .map(Json::Num)
             .map_err(|_| format!("invalid number {:?}", text))
+    }
+
+    fn number_digits(&mut self) -> Result<(), String> {
+        let start = self.pos;
+        while self.peek().is_some_and(|byte| byte.is_ascii_digit()) {
+            self.pos += 1;
+        }
+        (self.pos != start)
+            .then_some(())
+            .ok_or_else(|| format!("expected number digit at byte {start}"))
     }
 }
 
@@ -350,6 +369,16 @@ mod tests {
         assert_eq!(doc.get("d"), Some(&Json::Bool(true)));
         assert_eq!(doc.get("e"), Some(&Json::Null));
         assert_eq!(doc.get("f"), Some(&Json::Bool(false)));
+    }
+
+    #[test]
+    fn audit_regression_requires_json_number_grammar() {
+        for number in ["01", "-01", "00", "1.", "1e+", "-.2"] {
+            assert!(Json::parse(number).is_err(), "accepted {number}");
+        }
+        for number in ["0", "-0", "0.1", "1e+2", "1E-01"] {
+            assert!(Json::parse(number).is_ok(), "rejected {number}");
+        }
     }
 
     #[test]

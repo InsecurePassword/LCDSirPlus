@@ -12,6 +12,13 @@ use windows::Win32::NetworkManagement::Ndis::IF_OPER_STATUS;
 const IF_TYPE_SOFTWARE_LOOPBACK: u32 = 24;
 const IF_OPER_STATUS_UP: i32 = 1;
 
+fn physical_and_up(interface_type: u32, status: IF_OPER_STATUS, flags: u8) -> bool {
+    // The first MIB_IF_ROW2 flag is HardwareInterface.
+    flags & 1 != 0
+        && interface_type != IF_TYPE_SOFTWARE_LOOPBACK
+        && status == IF_OPER_STATUS(IF_OPER_STATUS_UP)
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct NetThroughput {
     /// Receive bytes/second across all physical interfaces.
@@ -54,15 +61,14 @@ fn snapshot() -> Result<SystemCounters, String> {
         let rows = std::ptr::addr_of!((*table).Table) as *const MIB_IF_ROW2;
         let slice = std::slice::from_raw_parts(rows, (*table).NumEntries as usize);
         for row in slice {
-            // Skip loopback and non-operational interfaces.
-            if row.Type == IF_TYPE_SOFTWARE_LOOPBACK {
-                continue;
+            if physical_and_up(
+                row.Type,
+                row.OperStatus,
+                row.InterfaceAndOperStatusFlags._bitfield,
+            ) {
+                out.entries
+                    .push((row.InterfaceIndex as usize, row.InOctets, row.OutOctets));
             }
-            if row.OperStatus != IF_OPER_STATUS(IF_OPER_STATUS_UP) {
-                continue;
-            }
-            out.entries
-                .push((row.InterfaceIndex as usize, row.InOctets, row.OutOctets));
         }
         FreeMibTable(table.cast());
         Ok(out)
@@ -72,6 +78,12 @@ fn snapshot() -> Result<SystemCounters, String> {
 impl NetProvider {
     pub fn new() -> Self {
         NetProvider::default()
+    }
+
+    /// A period with no consumer is unobserved, not a long sampling interval.
+    pub fn reset(&mut self) {
+        self.prev = None;
+        self.prev_at = None;
     }
 
     /// Sample throughput. `Ok(None)` means a baseline was captured but no
@@ -136,6 +148,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_active_physical_interfaces_contribute() {
+        let up = IF_OPER_STATUS(IF_OPER_STATUS_UP);
+        assert!(physical_and_up(6, up, 1)); // Ethernet
+        assert!(!physical_and_up(131, up, 0)); // Tunnel
+        assert!(!physical_and_up(IF_TYPE_SOFTWARE_LOOPBACK, up, 1));
+        assert!(!physical_and_up(6, IF_OPER_STATUS(2), 1)); // Down
+    }
+
+    #[test]
     fn failure_clears_baseline_and_recovery_requires_a_new_interval() {
         let mut p = NetProvider::new();
         let now = std::time::Instant::now();
@@ -190,5 +211,43 @@ mod tests {
             recovered.sampled_at,
             sampled_at + std::time::Duration::from_secs(4)
         );
+    }
+    #[test]
+    fn inactive_interval_is_not_reported_as_current_throughput() {
+        let mut provider = NetProvider::new();
+        let t = std::time::Instant::now();
+        let wall = std::time::SystemTime::UNIX_EPOCH;
+        let counters = |n| {
+            Ok(SystemCounters {
+                entries: vec![(1, n, n)],
+            })
+        };
+        assert!(provider
+            .update_from(counters(0), t, wall)
+            .unwrap()
+            .is_none());
+        assert!(provider
+            .update_from(counters(100), t + std::time::Duration::from_secs(1), wall)
+            .unwrap()
+            .is_some());
+        provider.reset();
+        assert!(provider
+            .update_from(
+                counters(600_000_100),
+                t + std::time::Duration::from_secs(61),
+                wall
+            )
+            .unwrap()
+            .is_none());
+        let resumed = provider
+            .update_from(
+                counters(600_000_100),
+                t + std::time::Duration::from_secs(62),
+                wall,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(resumed.in_bps, 0.0);
+        assert_eq!(resumed.out_bps, 0.0);
     }
 }

@@ -23,7 +23,7 @@ Start here: [verify a download](#verify-a-download),
 - [Connect devices and network data](#connect-devices-and-network-data)
 - [Understand PROVIDER_STATUS](#understand-provider_status)
 - [Connect Discord](#connect-discord)
-- [Use alerts and safe mode](#use-alerts-and-safe-mode)
+- [Use safe mode](#use-safe-mode)
 - [Run command-line tools](#run-command-line-tools)
 - [Check a Logitech G13](#check-a-logitech-g13)
 - [Fix common problems](#fix-common-problems)
@@ -39,7 +39,7 @@ Start here: [verify a download](#verify-a-download),
 - `OFFLINE`: a supported device is disconnected or turned off.
 - `DISABLED`: the feature or safe mode turned the data source off.
 - `IDLE`: no active PresentMon game session.
-- `CLEAR`: no alert or no available temporary button option.
+- `CLEAR`: no available temporary button option.
 - `DOWN`: one or more tracked sources are disabled, unconfigured,
   disconnected, or unavailable. Optional sources you do not use can count as
   down, so this is not necessarily a failure.
@@ -79,23 +79,30 @@ every file's checksum and size. PresentMon has its own Intel signature.
 
 ## Install or run portable
 
-### Install for the current user or all users
+### Install for all users
 
 Exit LCDSirPlus, then run `LCDSirPlus-0.3.0-win-x64-setup.exe`.
 
-- Current-user program files go to
-  `%LOCALAPPDATA%\Programs\LCDSirPlus`.
-- All-users program files go to `%ProgramFiles%\LCDSirPlus` after approval.
+- Approve the Windows administrator prompt. Setup installs to the protected
+  `%ProgramFiles%\LCDSirPlus` folder.
 - Start Menu shortcuts for LCDSirPlus, this manual, and the security guide are
-  selected by default, as is **Start LCDSirPlus when I sign in**.
+  selected by default, as is **Start LCDSirPlus when I sign in (administrator thermal helper)**.
 - The desktop shortcut is optional.
 
 The install also includes `SECURITY.md`, `RELEASE-NOTES.md`, and
 `modules.md` in the program folder.
 
-An all-users install makes program files available to every user. The selected
-sign-in startup task belongs only to the Windows account that ran setup. Setup
-does not automatically add a startup task for other users.
+Setup checks for PawnIO and runs the bundled official signed installer only if
+it is missing. Existing versions are left alone. Restart Windows if Setup
+reports that PawnIO needs it. PawnIO is shared with other applications and is
+not removed by the LCDSirPlus uninstaller.
+
+The optional sign-in task starts the thermal helper with highest privileges
+and launches the dashboard with the signed-in administrator's normal Windows
+token. There is no separate UAC prompt at each sign-in. If a different administrator
+supplies credentials for your standard-user account, clear the startup option
+and launch LCDSirPlus from Start. Setup never assigns your startup task
+to the approving account.
 
 The first installed start creates this user-owned file only if it is missing:
 
@@ -112,7 +119,7 @@ Updates and repairs do not replace it.
 3. Right-click empty space and select **Open in Terminal**.
 4. Run `.\LCDSirPlus.exe --preview`.
 
-Keep `LCDSirPlus.exe`, `PresentMon.exe`, `lcdsirplus.txt`, `SECURITY.md`,
+Keep `LCDSirPlus.exe`, `lcdsirplus_discord.dll`, `PresentMon.exe`, `lcdsirplus.txt`, `SECURITY.md`,
 `RELEASE-NOTES.md`, `modules.md`, and the `docs` folder together.
 Portable use creates no installer-owned shortcuts.
 
@@ -221,12 +228,11 @@ Each slot is an ordered list for one physical button and preview area:
 slot_0  HEADSET_BATTERY CPU_TEMP CONTROLLER_BATTERY
 slot_1  FPS_CURRENT NET_BOTH NET_GRAPH FRAME_TIME SESSION_TIME
 slot_2  PROC_HANG FPS_1LOW DISK_IO DISK_IO_GRAPH GPU_TEMP PING JITTER AUDIO
-slot_3  BOTTLENECK THERMALS POWER_LIMIT
+slot_3  THERMALS POWER_LIMIT
 ```
 
 A short physical press moves forward. Preview left-click moves forward and
-right-click moves backward. Button 4 first acknowledges the highest active
-alert. `PROC_HANG` can appear only once across all slots.
+right-click moves backward. `PROC_HANG` can appear only once across all slots.
 
 ### Button option guide
 
@@ -258,14 +264,12 @@ In an installed or portable package, open `modules.md` beside `LCDSirPlus.exe`.
 | `SESSION_SUMMARY` | Shows session time and stutters. What you need: PresentMon, included in the 0.3.0 package. |
 | `CLOCK` | Shows time using the Windows Short time format. What you need: Built into Windows and LCDSirPlus; no extra software. |
 | `GAME_NAME` | Shows the selected game or app filename. What you need: PresentMon, included in the 0.3.0 package. A filename may appear under either persist setting; set `presentmon_enabled 0` to prevent this exposure. |
-| `ALERTS` | Shows unacknowledged active alerts or CLEAR. What you need: Built into Windows and LCDSirPlus; no extra software. |
 | `PROVIDER_STATUS` | Shows unavailable tracked data sources or OK. What you need: Built into Windows and LCDSirPlus; no extra software. |
+| `DISCORD` | Shows selected Discord voice speakers and optional channel title without taking over the screen. What you need: Discord Desktop and an authorized configured application. |
 | `CPU_LOAD` | Shows total CPU use. What you need: Built into Windows and LCDSirPlus; no extra software. |
 | `RAM_USAGE` | Shows memory use and capacity. What you need: Built into Windows and LCDSirPlus; no extra software. |
 | `GPU_LOAD` | Shows GPU use. What you need: An NVIDIA or AMD graphics driver. |
 | `VRAM_USAGE` | Shows video memory use and capacity. What you need: An NVIDIA or AMD graphics driver. |
-| `CPU_CACHE_TEMP` | Shows N/A. What you need: Not available in version 0.3.0. |
-| `CPU_FREQ_TEMP` | Shows N/A. What you need: Not available in version 0.3.0. |
 | `CPU_LOAD_GRAPH` | Shows CPU use for 30 seconds. What you need: Built into Windows and LCDSirPlus; no extra software. |
 | `GPU_LOAD_GRAPH` | Shows GPU use for 30 seconds. What you need: An NVIDIA or AMD graphics driver. |
 | `CPU_TEMP_GRAPH` | Shows CPU temperature for 30 seconds. What you need: HWiNFO or LibreHardwareMonitor, installed and set up separately. |
@@ -286,7 +290,6 @@ In an installed or portable package, open `modules.md` beside `LCDSirPlus.exe`.
 | `NET_HEALTH` | Shows ping, jitter, and packet loss. What you need: The optional network probe, enabled and configured separately. |
 | `SYSTEM_BATTERY` | Shows AC, battery, and charging. What you need: Built into Windows and LCDSirPlus; no extra software. |
 | `HARD_FAULTS` | Shows memory-to-disk pressure. What you need: Built into Windows and LCDSirPlus; no extra software. |
-| `BOTTLENECK` | Shows CPU, GPU, RAM, or disk. With current NONE, the next eligible option appears temporarily or the slot shows CLEAR. What you need: Built-in system readings; GPU results also need a supported graphics driver. |
 | `PROC_HANG` | Shows a hung-window target. With no target, including while disabled, the next eligible option appears temporarily or the slot shows CLEAR. What you need: Not supported for end users in version 0.3.0; leave `hang_enabled 0`. |
 
 ## Show game FPS
@@ -313,8 +316,8 @@ presentmon_persist      0
 `presentmon_deferred 1` temporarily skips any unavailable PresentMon option for
 display without changing the stored choice. For example, with
 `slot_2 FPS_CURRENT GPU_TEMP`, a closed game can make the slot show GPU
-temperature; FPS returns when game data becomes available. A temporary result
-is never `PROC_HANG` or `BOTTLENECK`, and an all-unavailable list shows `CLEAR`.
+temperature; FPS returns when game data becomes available. `PROC_HANG` and
+`DISCORD` are never temporary replacements. An all-unavailable list shows `CLEAR`.
 Set `presentmon_deferred 0` to keep the selected inactive panel visible instead.
 
 `presentmon_persist 0` is the normal game preference. When a valid NVIDIA App
@@ -336,11 +339,19 @@ not the normal operating mode.
 
 ## Set up CPU temperature
 
-CPU temperature needs either
-[HWiNFO](https://www.hwinfo.com/) or
-[LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor),
-installed and set up separately. LCDSirPlus has no fixed minimum supported
-version for either tool; use a current official release and validate your setup.
+Packaged LCDSirPlus builds include a local LibreHardwareMonitor collector.
+Setup installs the official [PawnIO driver](https://pawnio.eu/) when absent;
+portable users install the driver separately. The driver must be accessible
+to the current Windows account. Some PawnIO configurations
+restrict access to administrators. The installed sign-in task provides an
+elevated thermal helper while leaving the dashboard at normal privileges for
+Logitech G13 access.
+If access is unavailable, use the LibreHardwareMonitor desktop app with its
+loopback web server, or configure [HWiNFO](https://www.hwinfo.com/).
+
+Keep `lhm_mode auto` to prefer the web server and use the local collector if
+it cannot read a sensor snapshot. Set `lhm_mode off` to skip the web server
+and use the local collector only.
 
 ### Use HWiNFO
 
@@ -397,9 +408,12 @@ licensed HWiNFO Pro. LCDSirPlus does not start or configure HWiNFO.
 
 LCDSirPlus accepts only a local LibreHardwareMonitor address. It does not enable
 the web server or request a firewall exception. Do not expose this server to
-other computers.
+other computers. LCDSirPlus shows temperatures in Celsius even when
+LibreHardwareMonitor uses Fahrenheit.
 
-`CPU_CACHE_TEMP` and `CPU_FREQ_TEMP` are not available in this release.
+`CPU_CACHE_TEMP` and `CPU_FREQ_TEMP` are retired: no data source published them, so
+a button slot naming either one is rejected with the normal unknown-option
+diagnostic and the last valid configuration stays active.
 
 ## Connect devices and network data
 
@@ -413,9 +427,10 @@ See the exact receiver list in
 `controller_index -1` chooses the first connected controller. A wired
 controller shows its wired state because XInput supplies no percentage.
 
-`AUDIO` and `MIC_STATUS` use the current default Windows sound devices.
+`AUDIO` and `MIC_STATUS` use the current default Windows output and microphone
+respectively. Either can work when the other device is unavailable.
 
-Incoming and outgoing rates are built into Windows and send no probe traffic.
+Incoming and outgoing rates use physical adapter counters and send no probe traffic.
 Ping, jitter, and packet loss use a separate optional probe. It is off by
 default because it sends traffic. To enable it:
 
@@ -429,6 +444,7 @@ network_probe_window      30
 ```
 
 The target must be an IP address, not a hostname. TCP can include a port.
+For IPv4 `auto`, the probe reserves part of the timeout to try TCP if ping fails.
 Explicit ICMP accepts IPv4 without a port. Safe mode sends no probe traffic.
 
 ## Understand PROVIDER_STATUS
@@ -446,7 +462,6 @@ headset_enabled       0
 controller_enabled    0
 audio_enabled         0
 gpu_provider          off
-lhm_mode              off
 presentmon_enabled    0
 network_probe_enabled 0
 ```
@@ -455,10 +470,24 @@ Safe mode reports only its healthy safe-mode state, so the button option shows
 `OK`. Add `PROVIDER_STATUS` to any slot if you want this summary; during normal
 use, `DOWN` can reflect intentionally unused sources as described above.
 
-An inactive `PROC_HANG` or `BOTTLENECK` selection temporarily shows the next
-eligible option without changing the stored selection. Neither option is used
-as the other's temporary replacement. If no eligible option is available, the
-slot shows `CLEAR`.
+When the hung-window feature is enabled (`hang_enabled 1`, test users only; keep
+`hang_enabled 0` as noted below), a check cycle that could not evaluate its probes
+replaces the `OK` label with the named cause `probe-indeterminate-<N>`. `N` is the
+number of window checks that could not be evaluated during this update cycle; the
+lost checks never become a hung target, so the row names the loss instead of
+silently reading `OK`. The count reports only the checks the cycle lost: it says
+nothing about whether a hung target was published, and the label shows only when
+the slot has nothing more important to show.
+The label never means a hung target, and it never means `DOWN`, which counts
+unavailable data sources. The row shows only the highest-priority cause:
+device state first, then `N DOWN`, then `probe-indeterminate-<N>`, then `OK`. In
+a four-slot row the first three slots show `probe-...` and
+the last shows `probe-i...`; the full cause `probe-indeterminate-<N>` is in the
+normal log.
+
+An inactive `PROC_HANG` selection temporarily shows the next
+eligible option without changing the stored selection. If no eligible option is
+available, the slot shows `CLEAR`.
 
 ## Connect Discord
 
@@ -501,8 +530,19 @@ Discord display needs Discord Desktop and your own application:
    }
    ```
 
-9. Approve the prompt in Discord and join a voice channel. When someone speaks,
-   their name should appear automatically on the LCD or preview.
+9. Approve the prompt in Discord and join a voice channel. Choose how to show
+   speakers in `lcdsirplus.txt`:
+
+   - **Full screen:** Set `discord_fulldash 1`. No button slot is needed.
+     Speaker names replace the dashboard while someone is talking. The
+     dashboard comes back when the last displayed speaker stops.
+   - **Compact pane:** Add `DISCORD` to a button slot and select it. The pane
+     fits names to the slot, shows a `+N` count for omitted speakers, and can
+     display the channel as its title. The compact pane can keep names visible
+     briefly after someone stops speaking.
+
+   If full-screen mode is off and no `DISCORD` pane is selected, monitoring
+   stops and the optional DLL unloads.
 
 Discord's **Public Client** switch does not remove the secret requirement for
 this workflow. Windows protects the secret and access records for the current
@@ -522,15 +562,17 @@ Windows account. Authorize each Discord account separately.
 
 Local deletion and remote revocation are separate; do both after suspected
 exposure.
+If the local store is busy, let authorization finish or exit LCDSirPlus, then
+retry local deletion. If removal reports that some records remain, correct
+the reported file error and retry. Remote revocation is still separate.
 
-## Use alerts and safe mode
+## Use safe mode
 
-Temperature and memory alerts are independent. Only current readings create an
-alert. `memory_warning` and `vmem_warning` default to `100` and trigger at or
-above that value. Button 4 acknowledges the highest active alert.
-
-`warning 1` flashes the selected temperature button area and suppresses its
-full-screen temperature alert. `warning 0` keeps the full-screen alert.
+LCDSirPlus does not classify ordinary readings into warnings. There is no alert,
+threshold, episode, linger, flash, full-screen warning, acknowledgement step, or
+bottleneck verdict to configure, and button 4 only cycles its own slot. The
+`PROC_HANG` hung-window feature below is the single attention path, and it is
+off by default in this release.
 
 Start safe mode with:
 
@@ -539,7 +581,7 @@ Start safe mode with:
 ```
 
 Safe mode limits the dashboard to the clock, built-in CPU load, memory, the
-preview, slot cycling, and alert acknowledgement. It disables every optional
+preview, and slot cycling. It disables every optional
 dashboard data source, Discord dashboard access, network probes, startup
 changes, and the destructive hung-window action. The explicit
 `--discord-authorize` and `--discord-clear-token` commands remain available;
@@ -548,6 +590,11 @@ safe mode does not silently authorize or remove credentials.
 Do not enable the hung-window action in this release. Its physical behavior has
 not been release-tested, and there is no supported end-user test. It can
 terminate a program and lose unsaved work. Keep `hang_enabled 0`.
+
+When the action is enabled for a controlled test, a terminate attempt that reaches
+the bounded completion timeout suppresses a repeated press on the same window: the
+press is refused for identities whose last action on the current publish generation reached `wait-timeout`.
+The window becomes pressable again when a new check cycle republishes it.
 
 ## Create diagnostics safely
 
@@ -650,6 +697,10 @@ completed; still inspect the physical image. Normal `logitech_backend auto`
 selects the SDK when validated exact `LCore.exe` is present and otherwise tries
 direct access. Explicit `sdk` and `hid` do not switch to one another.
 
+Each stage takes two seconds. A run that ends before a stage finishes reports
+failure. The virtual backend exercises the same sequence without acquiring a
+device and normally logs to `lcdsirplus.virtual.log`.
+
 ## Fix common problems
 
 ### Settings do not load
@@ -717,24 +768,88 @@ Repeat the HWiNFO or LibreHardwareMonitor setup above. Use your own exact HWiNFO
 labels or LibreHardwareMonitor sensor path. Remember the HWiNFO64 Free 12-hour
 limit. Do not trust a stale temperature.
 
-### Discord speakers do not appear
+### Discord speakers do not appear on the panel
 
-Confirm the Application ID, tester access, active-account authorization, voice
-channel, and `discord_show_self` choice. Discord Desktop must run under the same
-Windows account. Never share credential files.
+Set `discord_fulldash 1` to show active speakers full-screen, or select
+`DISCORD` in a button slot for the compact view. If the selected slot shows
+`OFFLINE` or `AUTH`, confirm the Application ID, tester access, active-account
+authorization, and voice channel. `PROVIDER_STATUS` shows an aggregate count.
+Discord Desktop must run under the same Windows account. Never share credential
+files.
 
 ## Update or uninstall
 
+If upgrading an older copy, back up the settings, review retired options, and
+validate the replacement config before updating. Follow **Migrate settings
+before upgrading** in the [Configuration Reference](CONFIGURATION.md#migrate-settings-before-upgrading).
+
 When an update is published, exit LCDSirPlus, verify the new setup checksum,
-and run setup in the same current-user or all-users mode. Running the same setup
-repairs installed files. Remove an opposite-scope installation owned by the
-same account before changing scope.
+and run setup. Windows requires administrator approval. Any
+administrator can upgrade the protected shared files in place. If setup cannot
+verify the original startup-task owner as the account running setup, it leaves
+the saved ownership details and startup task unchanged, even if the task option
+is selected. When the owner upgrades or repairs with startup selected, Setup
+replaces verified older tasks with one task named `LCDSirPlus` that runs with
+highest privileges. Running the same
+setup repairs installed files. Setup does not move
+an existing installation. If setup reports a maintenance or startup-task error after copying
+files, correct the reported problem and run setup again in the same folder.
+For an older all-users installation registered in another protected folder under
+`%ProgramFiles%`, Setup uses that registered folder for repair and does not move it.
+To repair an older current-user installation, run the verified new Setup with
+`/CURRENTUSER` from that account's normal desktop. The repaired installation's
+**Modify** action selects this mode for future repairs. Setup requests
+administrator approval, then repairs the registered user copy without elevated
+file writes. It leaves PawnIO and the all-users startup task alone. Install a new
+all-users copy only after uninstalling the older current-user installation for
+that account.
 
 Uninstall from Windows **Installed apps**. The uninstaller removes program
 files, shortcuts, and its owned sign-in task. It preserves
 `%LOCALAPPDATA%\LCDSirPlus`, including settings, logs, and Discord credentials.
 Delete that folder only when its data is no longer needed. Revoke Discord access
 separately.
+
+### Recover missing or damaged uninstall details
+
+Uninstall uses the owner recovery record if the uninstall details are missing.
+If uninstall still refuses, sign in to the account that installed LCDSirPlus.
+Run a verified copy of the updated setup and repair into the existing folder.
+Setup checks the registered folder
+and verifies any matching startup task before recreating the details. Then
+retry uninstall, if needed.
+
+All-users startup changes and uninstall still require trusted ownership details.
+If an older installation has lost both its machine-wide owner recovery record
+and owner file, program updates can continue. To recover ownership, ask the
+installing administrator to restore
+`installer\LCDSirPlus-Owner.txt` from a trusted backup of that exact installation,
+then retry. If only the backup is missing, the installing administrator can
+restore the record after verifying all three of these:
+
+1. Confirm the install folder from `InstallLocation` in the machine-wide
+   uninstall registration (the `HKLM` entry for LCDSirPlus, whose key ends in
+   `{EEC8142F-9507-4D89-AF3F-D6BDD0804E5E}_is1`).
+2. Trusted installation records identify the original Windows account. Use
+   `whoami /user` from that account to confirm its SID.
+3. In the Task Scheduler Library, check `LCDSirPlus`. Older installers used
+   `LCDSirPlus_EEC8142F-9507-4D89-AF3F-D6BDD0804E5E_Startup_<SID>` instead. An
+    owned task must have exactly one trigger and one action: run at that account's
+    sign-in with highest privileges (older versions used ordinary privileges),
+    start the registered `LCDSirPlus.exe` with `--thermal-sign-in` (older versions
+    used no arguments), and use its installation folder as the working directory. In the
+   task XML, confirm `Source` is `LCDSirPlus {EEC8142F-9507-4D89-AF3F-D6BDD0804E5E}`
+   and `Description` is `LCDSirPlus interactive startup task`. Stop if a task with
+   that name differs.
+
+Save `installer\LCDSirPlus-Owner.txt` under that installation folder as three
+ASCII lines with Windows line endings and a final newline:
+`LCDSirPlus installer owner v1` on the first line, the verified SID on the second,
+and the exact verified task name on the third. Leave the third line empty only
+if you confirmed the named task is absent. Rerun verified setup so it can check
+the task and create the recovery record. If you cannot
+verify the original account or task, stop and ask the administrator who installed
+it. Do not remove tasks or guess at ownership.
 
 For portable removal, set `start_at_login 0`, run that exact portable copy once,
 exit it, then remove its folder.

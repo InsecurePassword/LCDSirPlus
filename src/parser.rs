@@ -4,13 +4,15 @@
 //! and file/line diagnostics as the original Go implementation.
 
 use std::collections::HashMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::config::{
-    parse_processor_list, validate, validate_config_string, Config, MAX_CONFIG_AGGREGATE_BYTES,
+    parse_processor_list, validate, validate_config_string, Config, FileSignature,
+    DEFAULT_HEADSET_POLL, DEFAULT_HEADSET_STALE_AFTER, MAX_CONFIG_AGGREGATE_BYTES,
     MAX_CONFIG_FILES, MAX_CONFIG_INCLUDE_DIRECTIVES, MAX_CONFIG_LINES, MAX_CONFIG_LIST_ITEMS,
-    MAX_CONFIG_TOKEN_BYTES, MAX_INCLUDES,
+    MAX_CONFIG_STRING_BYTES, MAX_CONFIG_TOKEN_BYTES, MAX_INCLUDES,
 };
 
 #[cfg(test)]
@@ -38,17 +40,37 @@ impl std::fmt::Display for ParseError {
 
 impl std::error::Error for ParseError {}
 
+impl ParseError {
+    pub fn watch_dependency(&self) -> bool {
+        // These guards reject the include graph before looking at the named
+        // child. Only changes to the consumed graph can repair the rejection.
+        !self.message.starts_with("include depth exceeds ")
+            && !self
+                .message
+                .starts_with("config file count exceeds limit of ")
+    }
+}
+
 #[derive(Debug)]
 pub struct LoadedConfig {
     pub config: Config,
     /// Canonical paths of every file in the include graph, primary first.
     pub files: Vec<PathBuf>,
+    /// WO-OPT01 (C1): the signature of the EXACT bytes this parse consumed, one
+    /// entry per file in `files`, in the same order. A path is listed only when
+    /// its bytes were read and handed to the line parser, so a caller that
+    /// records "applied" from this table can never record a version that was
+    /// never parsed. A path is missing from the table only when its metadata
+    /// could not be read, which the watcher treats as pending, never applied.
+    pub signatures: Vec<(PathBuf, FileSignature)>,
 }
 
 struct ParseContext {
     cfg: Config,
+    headset_poll_explicit: bool,
     stack: Vec<String>,
     files: Vec<PathBuf>,
+    signatures: Vec<(PathBuf, FileSignature)>,
     completed: Vec<String>,
     seen_in_file: HashMap<String, usize>,
     total_bytes: usize,
@@ -58,8 +80,24 @@ struct ParseContext {
 
 /// Load and parse a configuration file from disk (includes allowed).
 pub fn load(path: &Path) -> Result<LoadedConfig, ParseError> {
+    let mut consumed = Vec::new();
+    load_with_consumed(path, &mut consumed)
+}
+
+/// WO-OPT01R (F-AUD-OPT01-1): `load`, plus the signature of EVERY file this
+/// attempt consumed, on success AND on failure, handed back through `consumed`.
+/// A rejected load reports only the file that failed, yet the watcher must know
+/// all the bytes that attempt read - the root plus every include, named by an
+/// error or not - to re-verify the whole consumed graph at its bounded full
+/// recheck. The signatures are the parser's own, produced from the bytes it
+/// consumed (C1), so no caller has to re-read anything to learn the set.
+pub fn load_with_consumed(
+    path: &Path,
+    consumed: &mut Vec<(PathBuf, FileSignature)>,
+) -> Result<LoadedConfig, ParseError> {
     #[cfg(test)]
     LOAD_CALLS.set(LOAD_CALLS.get() + 1);
+    *consumed = Vec::new();
     let canonical = std::fs::canonicalize(path).map_err(|e| ParseError {
         file: path.display().to_string(),
         line: 0,
@@ -67,17 +105,21 @@ pub fn load(path: &Path) -> Result<LoadedConfig, ParseError> {
     })?;
     let mut ctx = ParseContext {
         cfg: Config::default(),
+        headset_poll_explicit: false,
         stack: Vec::new(),
         files: Vec::new(),
+        signatures: Vec::new(),
         completed: Vec::new(),
         seen_in_file: HashMap::new(),
         total_bytes: 0,
         total_lines: 0,
         include_directives: 0,
     };
-    ctx.parse_file(&canonical, 0)?;
+    let parsed = ctx.parse_file(&canonical, 0);
+    *consumed = ctx.signatures;
+    parsed?;
     ctx.cfg.path = ctx.files[0].display().to_string();
-    validate(&ctx.cfg).map_err(|message| ParseError {
+    validate_parsed(&mut ctx.cfg, ctx.headset_poll_explicit).map_err(|message| ParseError {
         file: canonical.display().to_string(),
         line: 0,
         message,
@@ -85,19 +127,21 @@ pub fn load(path: &Path) -> Result<LoadedConfig, ParseError> {
     Ok(LoadedConfig {
         config: ctx.cfg,
         files: ctx.files,
+        signatures: consumed.clone(),
     })
 }
 
 /// Parse one immutable byte slice with identical semantics; includes are
 /// rejected so the effective configuration binds to exactly these bytes.
-/// (Isolated-mode surface: tests now, hardware-test evidence in Phase 4.)
-#[allow(dead_code)]
+/// Production caller: the installed-template preflight at `src/runtime.rs:118`.
 pub fn parse_standalone(contents: &[u8]) -> Result<Config, ParseError> {
     const SOURCE: &str = "standalone-configuration";
     let mut ctx = ParseContext {
         cfg: Config::default(),
+        headset_poll_explicit: false,
         stack: Vec::new(),
         files: vec![PathBuf::from(SOURCE)],
+        signatures: Vec::new(),
         completed: Vec::new(),
         seen_in_file: HashMap::new(),
         total_bytes: 0,
@@ -110,12 +154,20 @@ pub fn parse_standalone(contents: &[u8]) -> Result<Config, ParseError> {
         message: "configuration must be valid UTF-8".into(),
     })?;
     ctx.parse_lines(SOURCE, text, 0, true)?;
-    validate(&ctx.cfg).map_err(|message| ParseError {
+    validate_parsed(&mut ctx.cfg, ctx.headset_poll_explicit).map_err(|message| ParseError {
         file: SOURCE.into(),
         line: 0,
         message,
     })?;
     Ok(ctx.cfg)
+}
+
+fn validate_parsed(cfg: &mut Config, headset_poll_explicit: bool) -> Result<(), String> {
+    if !headset_poll_explicit && cfg.headset_stale_after < DEFAULT_HEADSET_POLL {
+        // Keep the old auto cadence when a saved stale timeout needs it.
+        cfg.headset_poll = Duration::from_secs(15);
+    }
+    validate(cfg)
 }
 
 impl ParseContext {
@@ -145,12 +197,16 @@ impl ParseContext {
                 message: format!("config file count exceeds limit of {}", MAX_CONFIG_FILES),
             });
         }
-        let raw = std::fs::read(path).map_err(|e| ParseError {
+        let remaining = MAX_CONFIG_AGGREGATE_BYTES - self.total_bytes;
+        let raw = read_config_prefix(path, remaining).map_err(|e| ParseError {
             file: path.display().to_string(),
             line: 0,
             message: format!("cannot read configuration: {}", e),
         })?;
-        if self.total_bytes + raw.len() > MAX_CONFIG_AGGREGATE_BYTES {
+        if raw.len() > remaining {
+            if let Some(signature) = FileSignature::over_limit(path, remaining) {
+                self.signatures.push((path.to_path_buf(), signature));
+            }
             return Err(ParseError {
                 file: path.display().to_string(),
                 line: 0,
@@ -161,12 +217,19 @@ impl ParseContext {
             });
         }
         self.total_bytes += raw.len();
+        self.files.push(path.to_path_buf());
+        // WO-OPT01 (C1): the signature is produced from `raw`, the very bytes this
+        // parse is about to hand to the line parser, so "read bytes" and
+        // "signature" share one read. The watcher records applied state from
+        // this table, so no post-parse rehash of the disk is involved.
+        if let Some(signature) = FileSignature::of_bytes(path, &raw) {
+            self.signatures.push((path.to_path_buf(), signature));
+        }
         let text = std::str::from_utf8(&raw).map_err(|_| ParseError {
             file: path.display().to_string(),
             line: 0,
             message: "configuration must be valid UTF-8".into(),
         })?;
-        self.files.push(path.to_path_buf());
         self.stack.push(key.clone());
         let source = path.display().to_string();
         self.parse_lines(&source, text, depth, false)?;
@@ -338,6 +401,20 @@ impl ParseContext {
             if v.is_empty() {
                 return Err(format!("{} requires a value", key));
             }
+            // WO-U46H #17: `validate_config_string` runs per token, so the JOINED
+            // value was never measured: the widest legal directive (256 tokens of
+            // MAX_CONFIG_STRING_BYTES, plus the separators the join inserts) built
+            // a 1,048,831-byte value for a single setting. Cap the COMPLETE value
+            // at the documented per-byte limit - the same limit the processor-list
+            // joined value already carries (`config.rs:748`) - and reject on the
+            // summed token lengths, before the join allocates the value.
+            let total = v.iter().map(|token| token.len()).sum::<usize>() + v.len() - 1;
+            if total > MAX_CONFIG_STRING_BYTES {
+                return Err(format!(
+                    "{} exceeds limit of {} bytes",
+                    key, MAX_CONFIG_STRING_BYTES
+                ));
+            }
             Ok(v.join(" "))
         };
         let cfg = &mut self.cfg;
@@ -360,7 +437,15 @@ impl ParseContext {
                 if v.is_empty() {
                     return Err(format!("{} requires at least one module", key));
                 }
-                cfg.slots[i as usize] = v.iter().map(|s| s.to_uppercase()).collect();
+                let mut modules: Vec<_> = v
+                    .iter()
+                    .map(|module| module.to_uppercase())
+                    .filter(|module| !matches!(module.as_str(), "ALERTS" | "BOTTLENECK"))
+                    .collect();
+                if modules.is_empty() {
+                    modules.push("CLOCK".into());
+                }
+                cfg.slots[i as usize] = modules;
             }
             "ccd_source" => cfg.ccd_source = lower_one(v)?,
             "ccd_cache_processors" => {
@@ -431,16 +516,41 @@ impl ParseContext {
             "presentmon_exclude" => cfg.presentmon_exclude = v.to_vec(),
             "stutter_threshold_ms" => cfg.stutter_threshold_ms = floatv(v)?,
             "headset_enabled" => cfg.headset_enabled = boolv(v)?,
-            "headset_poll_ms" => cfg.headset_poll = ms_auto(v, Duration::from_secs(15))?,
+            "headset_poll_ms" => {
+                cfg.headset_poll = ms_auto(v, DEFAULT_HEADSET_POLL)?;
+                self.headset_poll_explicit = !v[0].eq_ignore_ascii_case("auto");
+            }
             "headset_query_timeout_ms" => {
                 cfg.headset_query_timeout = ms_auto(v, Duration::from_millis(1200))?;
             }
-            "headset_stale_ms" => cfg.headset_stale_after = ms_auto(v, Duration::from_secs(45))?,
-            "headset_warn_percent" => cfg.headset_warn_percent = checked_i32(key, intv(v)?)?,
-            "headset_critical_percent" => {
-                cfg.headset_critical_percent = checked_i32(key, intv(v)?)?
+            "headset_stale_ms" => {
+                cfg.headset_stale_after = ms_auto(v, DEFAULT_HEADSET_STALE_AFTER)?
             }
-            "headset_estimate_hours" => cfg.headset_estimate_hours = boolv(v)?,
+            // Older profiles can retain the removed alert/bottleneck controls.
+            "warning"
+            | "temperature_warning_enabled"
+            | "memory_warning_enabled"
+            | "headset_estimate_hours" => {
+                boolv(v)?;
+            }
+            "headset_warn_percent" | "headset_critical_percent" => {
+                intv(v)?;
+            }
+            "critical_alert_linger_ms" | "bottleneck_sustain_ms" => {
+                msv(v)?;
+            }
+            "cpu_temp_warning"
+            | "cpu_temp_critical"
+            | "gpu_temp_warning"
+            | "gpu_temp_critical"
+            | "memory_warning"
+            | "vmem_warning"
+            | "bottleneck_cpu_percent"
+            | "bottleneck_gpu_percent"
+            | "bottleneck_memory_percent"
+            | "bottleneck_disk_mbps" => {
+                floatv(v)?;
+            }
             "controller_enabled" => cfg.controller_enabled = boolv(v)?,
             "controller_index" => cfg.controller_index = checked_i32(key, intv(v)?)?,
             "controller_poll_ms" => cfg.controller_poll = ms_auto(v, Duration::from_secs(10))?,
@@ -467,18 +577,12 @@ impl ParseContext {
             }
             "disk_graph_ceiling_mbps" => cfg.disk_graph_ceiling_mbps = floatv(v)?,
             "fps_graph_ceiling" => cfg.fps_graph_ceiling = floatv(v)?,
-            "warning" => cfg.warning = boolv(v)?,
-            "temperature_warning_enabled" => cfg.temperature_warning_enabled = boolv(v)?,
             "cpu_temp_max_c" => cfg.cpu_temp_max_c = floatv(v)?,
             "gpu_temp_max_c" => cfg.gpu_temp_max_c = floatv(v)?,
-            "bottleneck_cpu_percent" => cfg.bottleneck_cpu_percent = floatv(v)?,
-            "bottleneck_gpu_percent" => cfg.bottleneck_gpu_percent = floatv(v)?,
-            "bottleneck_memory_percent" => cfg.bottleneck_memory_percent = floatv(v)?,
-            "bottleneck_disk_mbps" => cfg.bottleneck_disk_mbps = floatv(v)?,
-            "bottleneck_sustain_ms" => cfg.bottleneck_sustain = msv(v)?,
             "audio_enabled" => cfg.audio_enabled = boolv(v)?,
             "audio_poll_ms" => cfg.audio_poll = ms_auto(v, Duration::from_secs(1))?,
             "discord_enabled" => cfg.discord_enabled = boolv(v)?,
+            "discord_fulldash" => cfg.discord_fulldash = boolv(v)?,
             "discord_client_id" => cfg.discord_client_id = one(v)?,
             "discord_redirect_uri" => cfg.discord_redirect_uri = one(v)?,
             "discord_linger_ms" => cfg.discord_linger = msv(v)?,
@@ -493,14 +597,6 @@ impl ParseContext {
             "hang_failures_required" => cfg.hang_failures = checked_i32(key, intv(v)?)?,
             "hang_minimum_ms" => cfg.hang_minimum = msv(v)?,
             "hang_ignore" => cfg.hang_ignore = v.to_vec(),
-            "cpu_temp_warning" => cfg.cpu_temp_warning = floatv(v)?,
-            "cpu_temp_critical" => cfg.cpu_temp_critical = floatv(v)?,
-            "gpu_temp_warning" => cfg.gpu_temp_warning = floatv(v)?,
-            "gpu_temp_critical" => cfg.gpu_temp_critical = floatv(v)?,
-            "memory_warning_enabled" => cfg.memory_warning_enabled = boolv(v)?,
-            "memory_warning" => cfg.memory_warning = floatv(v)?,
-            "vmem_warning" => cfg.vmem_warning = floatv(v)?,
-            "critical_alert_linger_ms" => cfg.critical_alert_linger = msv(v)?,
             "log_level" => cfg.log_level = lower_one(v)?,
             "log_max_bytes" => {
                 let n = intv(v)?;
@@ -524,6 +620,15 @@ fn checked_i32(key: &str, value: i64) -> Result<i32, String> {
     i32::try_from(value).map_err(|_| format!("{key} must fit in a 32-bit integer"))
 }
 
+/// Read one extra byte to distinguish a file at the limit from an oversized file.
+pub(crate) fn read_config_prefix(path: &Path, limit: usize) -> std::io::Result<Vec<u8>> {
+    let mut raw = Vec::new();
+    std::fs::File::open(path)?
+        .take(limit as u64 + 1)
+        .read_to_end(&mut raw)?;
+    Ok(raw)
+}
+
 fn resolve_include_path(source: &Path, include: &str) -> Result<PathBuf, String> {
     validate_config_string("include path", include)?;
     if include.contains('$') || include.contains('%') {
@@ -536,7 +641,7 @@ fn resolve_include_path(source: &Path, include: &str) -> Result<PathBuf, String>
         }
     }
     let candidate = Path::new(include);
-    if candidate.is_absolute() || has_drive_prefix(include) {
+    if candidate.has_root() || has_drive_prefix(include) {
         return Err("include path must be relative".into());
     }
     let dir = source.parent().unwrap_or(Path::new("."));
@@ -705,6 +810,132 @@ mod tests {
         assert_eq!(cfg.discord_redirect_uri, "https://legacy.invalid/callback");
     }
 
+    /// WO-U46H #17: the joined value is capped, not only every token inside it.
+    /// The real bounds, recomputed from the parser's own consts: the widest legal
+    /// directive is `MAX_CONFIG_LIST_ITEMS` (256) tokens of
+    /// `MAX_CONFIG_STRING_BYTES` (4,096) bytes plus the `MAX_CONFIG_LIST_ITEMS - 1`
+    /// separators the join inserts = 1,048,831 bytes, which the shipped per-token
+    /// check accepted for `date_format`, `time_format`, `logitech_friendly_name`
+    /// and `presentmon_path`. The cap is `MAX_CONFIG_STRING_BYTES`, the unit the
+    /// processor-list joined value already carries (`config.rs:748`), and the
+    /// rejection happens on the summed token lengths, before the join allocates.
+    #[test]
+    fn joined_values_are_capped_at_the_documented_byte_limit() {
+        let limit = MAX_CONFIG_STRING_BYTES;
+        let read = |cfg: &Config, key: &str| -> String {
+            match key {
+                "date_format" => cfg.date_format.clone(),
+                "time_format" => cfg.time_format.clone(),
+                "logitech_friendly_name" => cfg.logitech_friendly_name.clone(),
+                "presentmon_path" => cfg.presentmon_path.clone(),
+                other => unreachable!("unmapped key {other}"),
+            }
+        };
+        for key in [
+            "date_format",
+            "time_format",
+            "logitech_friendly_name",
+            "presentmon_path",
+        ] {
+            // Exact limit as one token: accepted, and stored whole.
+            let exact = parse_standalone(format!("{key} {}\n", "a".repeat(limit)).as_bytes())
+                .unwrap_or_else(|error| panic!("{key} exact limit rejected: {error}"));
+            assert_eq!(read(&exact, key).len(), limit, "{key} exact limit");
+            // Exact limit spread over tokens: 2,047 + 1 + 2,048 = 4,096.
+            let joined = format!(
+                "{key} {} {}\n",
+                "b".repeat(limit / 2 - 1),
+                "c".repeat(limit / 2)
+            );
+            let exact = parse_standalone(joined.as_bytes())
+                .unwrap_or_else(|error| panic!("{key} exact joined limit rejected: {error}"));
+            assert_eq!(read(&exact, key).len(), limit, "{key} exact joined limit");
+            // Over the limit by one byte through the join: every token is legal
+            // per-token, so only the complete-value check can catch it.
+            let over = format!(
+                "{key} {} {}\n",
+                "b".repeat(limit / 2),
+                "c".repeat(limit / 2)
+            );
+            let error = reject(key, over);
+            assert_eq!(error.line, 1, "{key}");
+            assert_eq!(
+                error.message,
+                format!("{key} exceeds limit of {limit} bytes"),
+                "{key}: over-join must name the key and the limit"
+            );
+            // The widest shipped-legal token shape: 256 x 4,096 bytes.
+            let widest = format!(
+                "{key} {}\n",
+                vec!["a".repeat(limit); MAX_CONFIG_LIST_ITEMS].join(" ")
+            );
+            let error = reject(key, widest);
+            assert_eq!(
+                error.message,
+                format!("{key} exceeds limit of {limit} bytes"),
+                "{key}: the 1,048,831-byte value is refused, not built"
+            );
+        }
+        // Unicode length: the unit is bytes, so 2,048 two-byte runes land exactly
+        // on the limit and one more rune is over it.
+        let exact_unicode =
+            parse_standalone(format!("date_format {}\n", "\u{e9}".repeat(limit / 2)).as_bytes())
+                .unwrap();
+        assert_eq!(exact_unicode.date_format.chars().count(), limit / 2);
+        assert_eq!(exact_unicode.date_format.len(), limit);
+        let over_unicode = parse_standalone(
+            format!("date_format {}\n", "\u{e9}".repeat(limit / 2 + 1)).as_bytes(),
+        )
+        .unwrap_err();
+        assert!(
+            over_unicode.message.contains("exceeds limit of 4096 bytes"),
+            "{over_unicode}"
+        );
+        // Two multibyte tokens that each pass the per-token check, joined over it.
+        let joined_unicode = parse_standalone(
+            format!(
+                "date_format {} {}\n",
+                "\u{e9}".repeat(limit / 4),
+                "\u{e9}".repeat(limit / 4)
+            )
+            .as_bytes(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            joined_unicode.message,
+            "date_format exceeds limit of 4096 bytes".to_string(),
+            "the joined multibyte value is 4,097 bytes"
+        );
+        // The processor-list keys keep the same cap and now report the key, since
+        // the complete value is checked before the list is parsed.
+        let ccd = parse_standalone(
+            format!(
+                "ccd_cache_processors {} {}\n",
+                "0".repeat(limit / 2),
+                "1".repeat(limit / 2)
+            )
+            .as_bytes(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            ccd.message,
+            "ccd_cache_processors exceeds limit of 4096 bytes"
+        );
+        // A legal short multi-token value still joins, so the cap is not a ban.
+        let ok = parse_standalone(b"date_format dd MMM yyyy\ntime_format HH:mm:ss\n").unwrap();
+        assert_eq!(ok.date_format, "dd MMM yyyy");
+        assert_eq!(ok.time_format, "HH:mm:ss");
+    }
+
+    /// The parse error of a directive whose value is over the joined cap; a value
+    /// that parses is the defect this test is written for.
+    fn reject(key: &str, line: String) -> ParseError {
+        match parse_standalone(line.as_bytes()) {
+            Ok(_) => panic!("{key} accepted a value over the joined cap"),
+            Err(error) => error,
+        }
+    }
+
     #[test]
     fn duplicate_keys_rejected_with_line_diagnostics() {
         let err = parse_standalone(b"preview_scale 3\npreview_scale 4\n").unwrap_err();
@@ -713,12 +944,59 @@ mod tests {
     }
 
     #[test]
+    fn discord_fulldash_is_an_opt_in_boolean() {
+        assert!(
+            parse_standalone(b"discord_fulldash 1\n")
+                .unwrap()
+                .discord_fulldash
+        );
+        assert!(
+            !parse_standalone(b"discord_fulldash 0\n")
+                .unwrap()
+                .discord_fulldash
+        );
+        assert!(!parse_standalone(b"").unwrap().discord_fulldash);
+        assert!(parse_standalone(b"discord_fulldash 2\n").is_err());
+    }
+
+    #[test]
     fn auto_intervals_map_to_defaults() {
         let cfg =
-            parse_standalone(b"warning 0\ntelemetry_interval_ms auto\nrender_interval_ms 250\n")
-                .unwrap();
+            parse_standalone(b"telemetry_interval_ms auto\nrender_interval_ms 250\n").unwrap();
         assert_eq!(cfg.telemetry_interval, Duration::from_millis(300));
         assert_eq!(cfg.render_interval, Duration::from_millis(250));
+        assert_eq!(cfg.headset_poll, Duration::from_secs(300));
+        assert_eq!(cfg.headset_stale_after, Duration::from_secs(1200));
+
+        let cfg = parse_standalone(b"headset_poll_ms auto\nheadset_stale_ms auto\n").unwrap();
+        assert_eq!(cfg.headset_poll, Duration::from_secs(300));
+        assert_eq!(cfg.headset_stale_after, Duration::from_secs(1200));
+
+        let cfg = parse_standalone(b"headset_poll_ms 15000\nheadset_stale_ms 45000\n").unwrap();
+        assert_eq!(cfg.headset_poll, Duration::from_secs(15));
+        assert_eq!(cfg.headset_stale_after, Duration::from_secs(45));
+    }
+
+    #[test]
+    fn legacy_headset_stale_timeout_preserves_the_automatic_poll() {
+        for profile in [
+            b"headset_poll_ms AUTO\nheadset_stale_ms 30000\n".as_slice(),
+            b"headset_stale_ms 15000\nheadset_poll_ms auto\n".as_slice(),
+            b"headset_stale_ms 299999\n".as_slice(),
+        ] {
+            let parsed = parse_standalone(profile).unwrap();
+            assert_eq!(parsed.headset_poll, Duration::from_secs(15));
+        }
+        assert_eq!(
+            parse_standalone(b"headset_stale_ms 30000\n")
+                .unwrap()
+                .headset_stale_after,
+            Duration::from_secs(30)
+        );
+        assert!(parse_standalone(b"headset_poll_ms 300000\nheadset_stale_ms 30000\n").is_err());
+        assert!(parse_standalone(b"headset_poll_ms auto\nheadset_stale_ms 14999\n").is_err());
+        let parsed = parse_standalone(b"headset_poll_ms 4000\nheadset_stale_ms 5000\n").unwrap();
+        assert_eq!(parsed.headset_poll, Duration::from_secs(4));
     }
 
     #[test]
@@ -733,35 +1011,64 @@ mod tests {
         }
     }
 
+    /// WO-REMOVE-ALERTS: `render_interval_ms` keeps its own grammar and `25..5000` bound; the
+    /// retired rule that coupled a slow cadence to the temperature-warning switches is gone.
     #[test]
-    fn warning_render_interval_accepts_auto_and_rejects_slow_cadence() {
-        let cfg = parse_standalone(b"warning 1\nrender_interval_ms auto\n").unwrap();
+    fn render_interval_accepts_auto_and_its_own_bounds_without_any_warning_rule() {
+        let cfg = parse_standalone(b"render_interval_ms auto\n").unwrap();
         assert_eq!(cfg.render_interval, Duration::from_millis(100));
-        assert!(parse_standalone(b"warning 1\nrender_interval_ms 101\n").is_err());
-        assert!(parse_standalone(b"warning 0\nrender_interval_ms 5000\n").is_ok());
-        assert!(parse_standalone(
-            b"warning 1\ntemperature_warning_enabled 0\nrender_interval_ms 5000\n"
-        )
-        .is_ok());
+        for value in ["101", "5000"] {
+            assert!(
+                parse_standalone(format!("render_interval_ms {value}\n").as_bytes()).is_ok(),
+                "rejected {value} with no warning setting present"
+            );
+        }
+        for value in ["24", "5001"] {
+            assert!(
+                parse_standalone(format!("render_interval_ms {value}\n").as_bytes()).is_err(),
+                "accepted the out-of-bound {value}"
+            );
+        }
     }
 
     #[test]
-    fn parses_independent_warning_categories_and_legacy_thresholds() {
+    fn older_alert_settings_do_not_block_startup_or_change_active_settings() {
         let cfg = parse_standalone(
-            b"warning 0\ntemperature_warning_enabled off\nmemory_warning_enabled yes\nmemory_warning 0\nvmem_warning 75\n",
+            b"headset_poll_ms auto\nheadset_stale_ms auto\n\
+              headset_warn_percent 25\nheadset_critical_percent 0\nheadset_estimate_hours 1\n\
+              warning 1\ntemperature_warning_enabled 1\nmemory_warning_enabled 1\n\
+              cpu_temp_warning 85\ncpu_temp_critical 95\n\
+              gpu_temp_warning 80\ngpu_temp_critical 90\nmemory_warning 90\nvmem_warning 90\n\
+              critical_alert_linger_ms 1000\nbottleneck_sustain_ms 6000\n\
+              bottleneck_cpu_percent 85\nbottleneck_gpu_percent 95\n\
+              bottleneck_memory_percent 90\nbottleneck_disk_mbps 60\n\
+              render_interval_ms 250\nslot_0 HEADSET_BATTERY bottleneck CPU_TEMP\n\
+              slot_1 ALERTS BOTTLENECK\nslot_2 PROC_HANG FPS_1LOW\n",
         )
         .unwrap();
-        assert!(!cfg.warning);
-        assert!(!cfg.temperature_warning_enabled);
-        assert!(cfg.memory_warning_enabled);
-        assert_eq!(cfg.memory_warning, 0.0);
-        assert_eq!(cfg.vmem_warning, 75.0);
+        assert_eq!(cfg.headset_poll, Duration::from_secs(300));
+        assert_eq!(cfg.headset_stale_after, Duration::from_secs(1200));
+        assert_eq!(cfg.render_interval, Duration::from_millis(250));
+        assert_eq!(cfg.slots[0], ["HEADSET_BATTERY", "CPU_TEMP"]);
+        assert_eq!(cfg.slots[1], ["CLOCK"]);
+        assert_eq!(cfg.slots[2], ["PROC_HANG", "FPS_1LOW"]);
+        let error = parse_standalone(b"headset_warning_percent 25\n").unwrap_err();
+        assert!(error.message.contains("unknown key"));
+    }
 
-        for key in ["temperature_warning_enabled", "memory_warning_enabled"] {
-            let error = parse_standalone(format!("{key} maybe\n").as_bytes()).unwrap_err();
-            assert_eq!(error.line, 1);
-            assert!(error.message.contains(key));
+    #[test]
+    fn other_retired_and_unknown_module_tokens_are_rejected_in_slot_lists() {
+        for token in ["CPU_CACHE_TEMP", "cpu_freq_temp", "BOGUS_OPTION"] {
+            let error =
+                parse_standalone(format!("slot_3 {token} THERMALS\n").as_bytes()).unwrap_err();
+            assert!(
+                error.message.contains("unknown button option")
+                    && error.message.to_uppercase().contains(&token.to_uppercase()),
+                "{token}: {error}"
+            );
         }
+        assert!(parse_standalone(b"slot_3 THERMALS POWER_LIMIT\n").is_ok());
+        assert!(parse_standalone(b"slot_2 PROC_HANG FPS_1LOW\n").is_ok());
     }
 
     #[test]
@@ -844,18 +1151,18 @@ mod tests {
     #[test]
     fn parses_module_expansion_contract_and_keeps_old_configs_valid() {
         let cfg = parse_standalone(
-            b"warning 0\ncpu_temp_max_c 88\ngpu_temp_max_c 89\ndisk_graph_ceiling_mbps 2000\nfps_graph_ceiling 360\ncpu_fan_max_rpm 1800\nhwinfo_cpu_temp_sensor \"CPU Exact Case\"\nhwinfo_cpu_temp_reading \"CPU Package\"\nhwinfo_total_power_sensor System\nhwinfo_total_power_reading Total\nbottleneck_sustain_ms 0\nslot_0 cpu_load_graph system_battery bottleneck\n",
+            b"cpu_temp_max_c 88\ngpu_temp_max_c 89\ndisk_graph_ceiling_mbps 2000\nfps_graph_ceiling 360\ncpu_fan_max_rpm 1800\nhwinfo_cpu_temp_sensor \"CPU Exact Case\"\nhwinfo_cpu_temp_reading \"CPU Package\"\nhwinfo_total_power_sensor System\nhwinfo_total_power_reading Total\nslot_0 cpu_load_graph system_battery power_limit\n",
         )
         .unwrap();
-        assert!(!cfg.warning);
         assert_eq!(
             cfg.slots[0],
-            vec!["CPU_LOAD_GRAPH", "SYSTEM_BATTERY", "BOTTLENECK"]
+            vec!["CPU_LOAD_GRAPH", "SYSTEM_BATTERY", "POWER_LIMIT"]
         );
+        assert_eq!(cfg.cpu_temp_max_c, 88.0);
+        assert_eq!(cfg.gpu_temp_max_c, 89.0);
         assert_eq!(cfg.cpu_fan_max_rpm, 1800);
         assert_eq!(cfg.hwinfo_cpu_temp_sensor, "CPU Exact Case");
         assert_eq!(cfg.hwinfo_cpu_temp_reading, "CPU Package");
-        assert_eq!(cfg.bottleneck_sustain, Duration::ZERO);
         assert!(parse_standalone(b"preview_scale 2\nhang_button 3\n").is_ok());
         assert!(parse_standalone(b"hwinfo_cpu_temp_sensor CPU\n").is_err());
         assert!(parse_standalone(b"hwinfo_cpu_power_sensor CPU\n").is_err());
@@ -878,8 +1185,6 @@ mod tests {
         for key in [
             "preview_scale",
             "main_display",
-            "headset_warn_percent",
-            "headset_critical_percent",
             "controller_index",
             "network_probe_window",
             "discord_max_speakers",
@@ -912,6 +1217,12 @@ mod tests {
         std::fs::write(&main, "include C:\\Windows\\evil.txt\n").unwrap();
         let err = load(&main).unwrap_err();
         assert!(err.message.contains("relative"));
+        for include in [r"\override.txt", "/override.txt"] {
+            assert_eq!(
+                resolve_include_path(&main, include).unwrap_err(),
+                "include path must be relative"
+            );
+        }
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -939,6 +1250,31 @@ mod tests {
         assert_eq!(loaded.config.preview_scale, 5);
         assert_eq!(loaded.files.len(), 2);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn headset_compatibility_uses_the_last_poll_setting_across_includes() {
+        let dir = std::env::temp_dir().join(format!("lcdsirplus-headset-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("main.txt");
+        let included = dir.join("headset.txt");
+        std::fs::write(
+            &path,
+            "headset_poll_ms 300000\ninclude headset.txt\nheadset_stale_ms 30000\n",
+        )
+        .unwrap();
+        std::fs::write(&included, "headset_poll_ms auto\n").unwrap();
+        let auto = load(&path);
+        std::fs::write(&included, "headset_poll_ms 300000\n").unwrap();
+        let explicit = load(&path);
+        std::fs::remove_file(included).unwrap();
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+
+        let auto = auto.unwrap().config;
+        assert_eq!(auto.headset_poll, Duration::from_secs(15));
+        assert_eq!(auto.headset_stale_after, Duration::from_secs(30));
+        assert!(explicit.is_err());
     }
 
     #[test]

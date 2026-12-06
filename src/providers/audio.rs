@@ -1,5 +1,5 @@
 //! Windows default audio endpoint state via Core Audio COM:
-//! output volume/mute and default microphone mute.
+//! output volume and default microphone mute.
 
 #![cfg(windows)]
 
@@ -12,9 +12,8 @@ use windows::Win32::System::Com::{
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct AudioState {
-    pub volume_percent: f64,
-    pub mic_known: bool,
-    pub mic_muted: bool,
+    pub volume_percent: Option<f64>,
+    pub mic_muted: Option<bool>,
 }
 
 pub struct ComThread {
@@ -58,23 +57,17 @@ fn endpoint_volume(dataflow: EDataFlow) -> windows::core::Result<IAudioEndpointV
 
 pub fn read() -> Result<AudioState, String> {
     unsafe {
-        let output =
-            endpoint_volume(EDataFlow(0)).map_err(|e| format!("output endpoint: {}", e))?;
-        let volume = output
-            .GetMasterVolumeLevelScalar()
-            .map_err(|e| format!("volume: {}", e))?;
-        let _muted = output.GetMute().map_err(|e| format!("mute: {}", e))?;
-        let (mic_known, mic_muted) = match endpoint_volume(EDataFlow(1)) {
-            Ok(mic) => match mic.GetMute() {
-                Ok(m) => (true, m.as_bool()),
-                Err(_) => (false, false),
-            },
-            Err(_) => (false, false),
-        };
+        let volume =
+            endpoint_volume(EDataFlow(0)).and_then(|output| output.GetMasterVolumeLevelScalar());
+        let mute = endpoint_volume(EDataFlow(1)).and_then(|mic| mic.GetMute());
+        if let (Err(output), Err(input)) = (&volume, &mute) {
+            return Err(format!("output volume: {output}; microphone mute: {input}"));
+        }
         Ok(AudioState {
-            volume_percent: (f64::from(volume) * 100.0).clamp(0.0, 100.0),
-            mic_known,
-            mic_muted,
+            volume_percent: volume
+                .ok()
+                .map(|volume| (f64::from(volume) * 100.0).clamp(0.0, 100.0)),
+            mic_muted: mute.ok().map(|mute| mute.as_bool()),
         })
     }
 }

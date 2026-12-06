@@ -19,6 +19,7 @@ use windows::Win32::System::SystemInformation::{
     LOGICAL_PROCESSOR_RELATIONSHIP, NUMA_NODE_RELATIONSHIP, PROCESSOR_RELATIONSHIP,
     SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
 };
+use windows::Win32::System::Threading::GetActiveProcessorGroupCount;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct CcdTopology {
@@ -42,6 +43,9 @@ impl CcdTopology {
 
 /// Detect topology on the live machine.
 pub fn detect() -> CcdTopology {
+    if unsafe { GetActiveProcessorGroupCount() } != 1 {
+        return CcdTopology::single(0, "CCD split unavailable across processor groups");
+    }
     let mut masks = l3_domain_masks();
     let mut source = "L3 cache domains";
     if masks.len() < 2 {
@@ -53,7 +57,7 @@ pub fn detect() -> CcdTopology {
     }
     if masks.len() >= 2 {
         let mut sorted = masks.clone();
-        sorted.sort_by_key(|m| (group_of(*m), lowest_bit(*m)));
+        sorted.sort_by_key(|mask| mask.trailing_zeros());
         let (a, b) = (sorted[0], sorted[1]);
         let (cache, freq) = label_by_l3_size(a, b);
         return CcdTopology {
@@ -90,18 +94,6 @@ pub fn from_lists(cache: &[u32], freq: &[u32]) -> CcdTopology {
     }
 }
 
-fn group_of(mask: u64) -> u64 {
-    mask >> 32
-}
-
-fn lowest_bit(mask: u64) -> u32 {
-    if mask == 0 {
-        u32::MAX
-    } else {
-        mask.trailing_zeros()
-    }
-}
-
 fn l3_domain_masks() -> Vec<u64> {
     let records = query_information_ex(LOGICAL_PROCESSOR_RELATIONSHIP(2)); // RelationCache
     let mut out: Vec<u64> = Vec::new();
@@ -117,13 +109,12 @@ fn l3_domain_masks() -> Vec<u64> {
             return Vec::new();
         };
         let group = body + std::mem::offset_of!(CACHE_RELATIONSHIP, Anonymous);
-        let Some((group_mask, group_number)) = read_group_affinity(record, group) else {
+        let Some(mask) = read_single_group_mask(record, group) else {
             return Vec::new();
         };
         if level != 3 {
             continue;
         }
-        let mask = (group_mask as u64) | ((group_number as u64) << 32);
         if mask != 0 && !out.contains(&mask) {
             out.push(mask);
         }
@@ -140,10 +131,9 @@ fn numa_node_masks() -> Vec<u64> {
         }
         let body = std::mem::offset_of!(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, Anonymous);
         let group = body + std::mem::offset_of!(NUMA_NODE_RELATIONSHIP, Anonymous);
-        let Some((group_mask, group_number)) = read_group_affinity(record, group) else {
+        let Some(mask) = read_single_group_mask(record, group) else {
             return Vec::new();
         };
-        let mask = (group_mask as u64) | ((group_number as u64) << 32);
         if mask != 0 && !out.contains(&mask) {
             out.push(mask);
         }
@@ -171,10 +161,10 @@ fn all_lp_mask() -> u64 {
             else {
                 return 0;
             };
-            let Some((group_mask, group_number)) = read_group_affinity(record, offset) else {
+            let Some(group_mask) = read_single_group_mask(record, offset) else {
                 return 0;
             };
-            mask |= (group_mask as u64) | ((group_number as u64) << 32);
+            mask |= group_mask;
         }
     }
     mask
@@ -229,7 +219,7 @@ fn record_relationship(record: &[u8]) -> Option<LOGICAL_PROCESSOR_RELATIONSHIP> 
     Some(LOGICAL_PROCESSOR_RELATIONSHIP(read_i32(record, 0)?))
 }
 
-fn read_group_affinity(record: &[u8], offset: usize) -> Option<(usize, u16)> {
+fn read_single_group_mask(record: &[u8], offset: usize) -> Option<u64> {
     record.get(offset..offset.checked_add(std::mem::size_of::<GROUP_AFFINITY>())?)?;
     let mask = read_usize(
         record,
@@ -239,7 +229,7 @@ fn read_group_affinity(record: &[u8], offset: usize) -> Option<(usize, u16)> {
         record,
         offset.checked_add(std::mem::offset_of!(GROUP_AFFINITY, Group))?,
     )?;
-    Some((mask, group))
+    (group == 0).then_some(mask as u64)
 }
 
 fn read_bytes<const N: usize>(record: &[u8], offset: usize) -> Option<[u8; N]> {
@@ -361,10 +351,16 @@ mod tests {
     }
 
     #[test]
-    fn ordering_uses_lowest_bit_then_group() {
-        assert!(group_of(1u64 << 40) > group_of(1));
-        assert!(lowest_bit(0b1000) < lowest_bit(0b10000));
-        assert_eq!(lowest_bit(0), u32::MAX);
+    fn processor_group_is_not_encoded_in_the_mask() {
+        let mut record = [0; std::mem::size_of::<GROUP_AFFINITY>()];
+        let mask_at = std::mem::offset_of!(GROUP_AFFINITY, Mask);
+        let group_at = std::mem::offset_of!(GROUP_AFFINITY, Group);
+        let mask = (1u64 << 40) as usize;
+        record[mask_at..mask_at + std::mem::size_of::<usize>()]
+            .copy_from_slice(&mask.to_ne_bytes());
+        assert_eq!(read_single_group_mask(&record, 0), Some(mask as u64));
+        record[group_at..group_at + 2].copy_from_slice(&1u16.to_ne_bytes());
+        assert_eq!(read_single_group_mask(&record, 0), None);
     }
 
     #[test]

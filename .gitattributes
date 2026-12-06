@@ -1,0 +1,5 @@
+*.rs text eol=lf
+*.diff text eol=lf
+third_party/InnoSetup/LICENSE.txt -text
+third_party/PresentMon/LICENSE.txt -text
+third_party/PresentMon/THIRD_PARTY.txt -text

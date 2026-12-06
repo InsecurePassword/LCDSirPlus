@@ -32,19 +32,7 @@ unchanged files selected for publication.
 - Verify adjacent `PresentMon.exe` is 956768 bytes, SHA-256
   `9bec3083069f58f911e6a512f4806db51a27bd096103087bc1d05ef54c80a191`,
   and signed by `Intel Corporation`.
-- Use the same unchanged setup file for current-user and all-users lifecycle
-  checks.
-
-```powershell
-$setup = (Resolve-Path .\artifacts\release\LCDSirPlus-0.3.0-win-x64-setup.exe).Path
-$portable = (Resolve-Path .\artifacts\release\LCDSirPlus-0.3.0-win-x64-portable.zip).Path
-$setupSha = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash.ToLowerInvariant()
-$sourceIdentity = (& tar.exe -xOf $portable `
-  LCDSirPlus-0.3.0-win-x64-portable/SOURCE-COMMIT.txt).Trim()
-pwsh -NoProfile -File .\scripts\Package-Test.ps1 -Mode CurrentUserLifecycle `
-  -SetupPath $setup -ExpectedSetupSha256 $setupSha `
-  -ExpectedSourceIdentity $sourceIdentity -ConfirmSystemMutation
-```
+- Use the unchanged setup file for all installer lifecycle checks.
 
 From elevated PowerShell at the repository root on a disposable VM, run:
 
@@ -59,8 +47,7 @@ pwsh -NoProfile -File .\scripts\Package-Test.ps1 -Mode AllUsersQualification `
   -ExpectedSourceIdentity $sourceIdentity -ConfirmSystemMutation
 ```
 
-Keep both transcripts and confirm their setup checksum and source identity
-match.
+Keep the transcript with the setup checksum and source identity.
 
 ## Prepare the final portable executable
 
@@ -108,17 +95,26 @@ Use a standard Windows 11 x64 account.
    `& $exe --hardware-test --backend sdk --duration-secs 60`.
 6. In normal `auto` mode, confirm it selects SDK when validated exact
    `LCore.exe` is present, plus one clean HID-to-SDK and SDK-to-HID change.
+   On a disposable test system, confirm a quarantined SDK session can hand
+   off to direct HID once `LCore.exe` has exited and the normal HID ownership
+   checks allow the transfer. Confirm shutdown during a blocked SDK close
+   does not start another discovery or open.
 7. If step 1 stopped **Logitech LampArray Service**, restore its recorded prior
    state and confirm its startup type is unchanged.
-8. Check all four slot buttons, button 4 alert acknowledgement, tray and preview,
+8. Check all four slot buttons, button 4 normal slot cycling, tray and preview,
    orientation, inversion, unplug/replug recovery, and no duplicate display
    output.
+   Verify a visible hung target requires a new release and hold after a
+   direct-HID target change or replay. A release that has not yet passed
+   debounce cancels the hold. Use a disposable test target.
 9. Run for two hours, including sleep/wake when supported. Record CPU, memory,
    log rotation, frame continuity, and unavailable/stale states.
 
 Each hardware-test step normally lasts two seconds. A 60-second test therefore
 runs all ten steps and leaves the remainder on step 10's live dashboard. The
 two-hour check is a separate normal-dashboard soak, not a longer hardware test.
+A shorter run stops scheduling work at its deadline and reports an unfinished
+stage. A native operation already in progress can still finish afterward.
 
 ## Check PresentMon
 
@@ -164,6 +160,18 @@ If capture access is denied, record **Performance Log Users** membership and
 whether sign-out/sign-in fixed it. Elevation is a diagnosis only. Keep names,
 paths, and debug logs private.
 
+## Check thermal fallback
+
+Use a disposable Windows installation and record the PawnIO version and
+whether the account can access it. With `CPU_TEMP` selected, check `lhm_mode
+auto` with a working LHM web server, stop the server, and verify that the
+bundled collector starts and supplies a plausible CPU reading on supported
+hardware. Restart the server; HTTP should take over and the collector should
+exit. Set `lhm_mode off` and verify the collector works without any HTTP
+requests. Check missing and inaccessible PawnIO: the app should continue and
+leave the unavailable CPU reading blank or `N/A`, without publishing a zero.
+Safe mode and removing all LHM-consuming panes should stop the collector.
+
 ## Check Discord
 
 Use a dedicated application and test accounts. Never record the client secret or
@@ -173,8 +181,11 @@ credential bytes.
    secret fails before Discord use and the environment value is removed.
 2. Authorize two test accounts separately. Switch accounts and confirm only the
    active account's voice state appears.
-3. Check channel title, self/other speakers, speaking order, mute/deafen,
-   linger, leave/rejoin, Discord restart, LCDSirPlus restart, and refresh.
+ 3. Confirm the `Discord` row in `PROVIDER_STATUS` follows the connection across
+   mute/deafen, leave/rejoin, Discord restart, LCDSirPlus restart, and refresh.
+   The panel shows no speaker list and never switches to a speaker view: the
+   automatic full-screen takeover was removed, so speaking never replaces the
+   selected display. No replacement speaker pane exists.
 4. Revoke access and follow the manual's
    [disconnect instructions](INSTRUCTION-MANUAL.md#disconnect-discord). Confirm
    local credentials are removed and no private remote error text appears.
@@ -215,11 +226,46 @@ only disposable targets, but still require no valuable or unsaved work.
 
 ## Check installer and removal
 
-- Confirm current-user and all-users destinations and registration.
+- Confirm Setup cannot proceed without administrator approval. Confirm
+  `/CURRENTUSER` refuses fresh installation and is limited to repair of an
+  existing registered per-user copy.
+- Confirm same-account elevation creates exactly one `LCDSirPlus` task for the
+  signed-in administrator, with `HighestAvailable` and the `--thermal-sign-in`
+  action. At sign-in, verify no UAC prompt, an elevated thermal helper, a
+  normal-privilege dashboard connected to the G13, and current CPU temperature
+  without the LHM web server. In a disposable profile, reconfigure thermal
+  demand and confirm the same helper serves fresh samples after the collector
+  disconnects and reconnects, without sustained CPU usage when idle.
+  Also start the task on demand with the dashboard
+  closed. Verify that the tray icon appears in the signed-in desktop and that
+  exiting from the tray ends the helper and returns the task to Ready with
+  result `0`. With different-account approval, verify files can
+  install with startup unchecked, and the task is never transferred.
+- Confirm a fresh all-users installation refuses an alternate or unprotected
+  destination. Confirm a previously registered protected custom directory
+  under Program Files is upgraded in place and an unprotected registration is
+  refused.
 - Confirm default Start Menu/sign-in choices and optional desktop shortcut.
+- On one clean snapshot, start with PawnIO absent and confirm Setup installs the
+  official driver and reports a restart if required. On another snapshot with
+  PawnIO already registered, confirm Setup skips that installer and leaves its
+  version unchanged. Confirm LCDSirPlus uninstall leaves PawnIO available.
 - Confirm opposite-scope, legacy install, and foreign startup-task collisions
   are refused without changing existing data.
 - Confirm same-scope update and cached Modify repair restore installed files.
+- With both scopes installed on a disposable snapshot, repair the registered
+  per-user copy using `/CURRENTUSER`. Confirm cancelling administrator approval
+  changes nothing. After approval, confirm repair writes only to the per-user
+  installation and never creates an elevated task for it. Compare the
+  all-users registration, installed files, and startup-task XML before and after.
+- Upgrade an existing all-users installation launched by a different user,
+  from an elevated launch and from a normal desktop followed by UAC approval.
+  Confirm the registered folder, saved owner records, startup task XML and
+  user configuration are unchanged. Repeat with both owner records absent:
+  the program files should update without claiming a startup-task owner.
+- Confirm same-scope repair refuses a different directory. In a disposable
+  failure fixture, confirm a post-install maintenance or task failure returns
+  exit code 10 and does not claim failed task restoration was successful.
 - Confirm cancellation leaves the startup task and files intact.
 - Confirm uninstall removes installed files, shortcuts, and the owned task.
 - Confirm `%LOCALAPPDATA%\LCDSirPlus` settings, logs, and credentials are

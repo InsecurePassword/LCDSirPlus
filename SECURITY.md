@@ -2,8 +2,8 @@
 
 ## Supported versions
 
-LCDSirPlus 0.3.0 is the currently supported release. Older b7 builds are not
-supported 0.3.0 builds.
+LCDSirPlus 0.3.0 is unreleased and pending qualification. Older b7 builds are
+not supported 0.3.0 builds. Security reports for the development version are welcome.
 
 ## Report a vulnerability
 
@@ -81,13 +81,15 @@ No automatic retry or reset is performed, and safe mode disables these actions.
 See [connection recovery](docs/INSTRUCTION-MANUAL.md#g13-display-disappears-but-lcdsirplus-keeps-running)
 for failure handling and an explicit manual reset.
 
-Run LCDSirPlus as a standard Windows user. Keep `hang_enabled 0`; the
+The dashboard runs at normal privileges at sign-in. The optional installed
+task uses the owning administrator's highest privileges only for the thermal
+helper. Use it only with the Setup-managed copy in Program Files. Keep `hang_enabled 0`; the
 hung-window action can terminate a program and lose unsaved work, its physical
 behavior has not completed release testing, and there is no supported end-user
 test.
 
 Safe mode limits the dashboard to the clock, built-in CPU load, memory, preview,
-slot cycling, and alert acknowledgement. It disables optional dashboard data,
+and slot cycling. It disables optional dashboard data,
 Discord dashboard access, probes, startup changes, connection-recovery restarts,
 and the destructive action.
 The explicit Discord authorize and clear commands remain available.

@@ -1,0 +1,15 @@
+PawnIO 2.2.0, official signed Windows installer
+Copyright (C) 2026 namazso <admin@namazso.eu>
+
+The bundled vendor installer is unmodified. PawnIO is licensed under
+GPL-2.0-or-later with the interface exception described by the authors.
+See COPYING and the full license notice in the source README.
+
+Corresponding driver source (including build files and pinned submodules):
+https://github.com/namazso/PawnIO/tree/2.2.0
+
+Retrieve the tagged source and its pinned submodules together:
+git clone --branch 2.2.0 --recurse-submodules https://github.com/namazso/PawnIO.git
+
+Official project: https://pawnio.eu/
+Upstream installer: https://github.com/namazso/PawnIO.Setup/releases/tag/2.2.0

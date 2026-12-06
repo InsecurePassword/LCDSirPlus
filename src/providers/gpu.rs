@@ -44,6 +44,7 @@ pub fn candidates(selector: &str) -> &'static [&'static str] {
 pub struct Provider {
     selector: String,
     backend: Option<Backend>,
+    board_power_demand: bool,
 }
 
 impl Provider {
@@ -51,7 +52,12 @@ impl Provider {
         Self {
             selector: selector.to_string(),
             backend: None,
+            board_power_demand: false,
         }
+    }
+
+    pub fn set_board_power_demand(&mut self, demanded: bool) {
+        self.board_power_demand = demanded;
     }
 
     pub fn sample(&mut self, selector: &str) -> Result<Sample, String> {
@@ -63,7 +69,7 @@ impl Provider {
             return Err("native GPU telemetry disabled".into());
         }
         if let Some(backend) = &mut self.backend {
-            if let Ok(sample) = backend.sample() {
+            if let Ok(sample) = backend.sample(self.board_power_demand) {
                 return Ok(sample);
             }
             self.backend = None;
@@ -77,7 +83,7 @@ impl Provider {
                 _ => unreachable!(),
             };
             match opened {
-                Ok(mut backend) => match backend.sample() {
+                Ok(mut backend) => match backend.sample(self.board_power_demand) {
                     Ok(sample) => {
                         self.backend = Some(backend);
                         return Ok(sample);
@@ -97,9 +103,9 @@ enum Backend {
 }
 
 impl Backend {
-    fn sample(&mut self) -> Result<Sample, String> {
+    fn sample(&mut self, board_power_demand: bool) -> Result<Sample, String> {
         match self {
-            Backend::Nvapi(v) => v.sample(),
+            Backend::Nvapi(v) => v.sample(board_power_demand),
             Backend::Adlx(v) => v.sample(),
         }
     }
@@ -239,7 +245,7 @@ struct Nvapi {
     dynamic: NvDynamic,
     thermal: NvThermal,
     memory: NvMemory,
-    nvml: Option<Nvml>,
+    nvml: Option<Result<Nvml, String>>,
 }
 
 impl Nvapi {
@@ -271,7 +277,7 @@ impl Nvapi {
                     dynamic: nv_proc(query, 0x60de_d2ed, "GPU_GetDynamicPstatesInfoEx")?,
                     thermal: nv_proc(query, 0xe364_0a56, "GPU_GetThermalSettings")?,
                     memory: nv_proc(query, 0xc059_9498, "GPU_GetMemoryInfoEx")?,
-                    nvml: Nvml::open().ok(),
+                    nvml: None,
                 })
             })();
             if result.is_err() {
@@ -284,7 +290,7 @@ impl Nvapi {
         }
     }
 
-    fn sample(&mut self) -> Result<Sample, String> {
+    fn sample(&mut self, board_power_demand: bool) -> Result<Sample, String> {
         let handle = self.handles[0];
         let at = SystemTime::now();
         unsafe {
@@ -328,10 +334,12 @@ impl Nvapi {
             } else {
                 (None, None)
             };
-            let power = self
-                .nvml
-                .as_mut()
-                .and_then(|nvml| nvml.power_w(self.handles.len()).ok());
+            let power = board_power_source(&mut self.nvml, board_power_demand, || {
+                Nvml::open()
+                    .inspect(|_| crate::log_debug!("NVML board power provider initialized"))
+                    .inspect_err(|error| crate::log_debug!("NVML board power unavailable: {error}"))
+            })
+            .and_then(|nvml| nvml.power_w(self.handles.len()).ok());
             let sample = project("nvapi", utilization, temperature, used, total, power, at);
             if !has_telemetry(&sample) {
                 Err("NVAPI returned no supported telemetry metrics".into())
@@ -340,6 +348,19 @@ impl Nvapi {
             }
         }
     }
+}
+
+fn board_power_source<T>(
+    source: &mut Option<Result<T, String>>,
+    demanded: bool,
+    open: impl FnOnce() -> Result<T, String>,
+) -> Option<&mut T> {
+    if !demanded {
+        *source = None;
+        return None;
+    }
+    // Remember a failed open until the demand ends or the GPU provider is reopened.
+    source.get_or_insert_with(open).as_mut().ok()
 }
 
 impl Drop for Nvapi {
@@ -749,6 +770,33 @@ fn has_telemetry(sample: &Sample) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn board_power_opens_only_on_demand_and_releases_on_exit() {
+        let mut source = None;
+        assert!(
+            board_power_source(&mut source, false, || panic!("no panel needs power")).is_none()
+        );
+        assert_eq!(
+            board_power_source(&mut source, true, || Ok(7)),
+            Some(&mut 7)
+        );
+        assert_eq!(
+            board_power_source(&mut source, true, || panic!("reuse source")),
+            Some(&mut 7)
+        );
+        assert!(board_power_source(&mut source, false, || panic!("release only")).is_none());
+        assert!(source.is_none());
+        assert!(board_power_source(&mut source, true, || Err("unavailable".into())).is_none());
+        assert!(
+            board_power_source(&mut source, true, || panic!("do not retry every sample")).is_none()
+        );
+        board_power_source(&mut source, false, || panic!("reset failure"));
+        assert_eq!(
+            board_power_source(&mut source, true, || Ok(8)),
+            Some(&mut 8)
+        );
+    }
 
     #[test]
     fn arbitration_is_native_only_and_ordered() {

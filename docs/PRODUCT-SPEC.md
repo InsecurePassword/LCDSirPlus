@@ -16,8 +16,10 @@ LCD. It keeps useful system, game, device, network, and voice information visibl
 while another display is occupied. The preview provides the same dashboard
 without a G13.
 
-The product runs as a standard user. It installs no driver or service and opens
-no incoming network listener.
+The dashboard runs at normal privileges at sign-in. The optional installed
+task elevates the thermal helper for its owning administrator. Setup installs the
+official PawnIO driver only when absent. The dashboard opens no incoming
+network listener.
 
 ## User-visible layout
 
@@ -49,7 +51,7 @@ network telemetry/history are unchanged. The active legacy
 position. Later assignments win sequentially through includes; same-spelling
 duplicates within one file remain invalid.
 
-The button registry contains exactly 53 values in `src/config.rs` order. Their
+The button registry contains exactly 50 values in `src/config.rs` order. Their
 descriptions appear in the canonical [modules.md](../modules.md) quick reference
 and are mirrored exactly in the instruction manual/PDF. Graphs cover the trailing
 30 seconds. There is no layout editor or plug-in system.
@@ -59,19 +61,20 @@ and are mirrored exactly in the instruction manual/PDF. Graphs cover the trailin
 - Physical button 1 through 4 cycles its matching slot forward.
 - Preview left-click cycles forward; right-click cycles backward.
 - A changed slot list keeps the selected value when it still exists.
-- Button 4 acknowledges the highest active alert before ordinary cycling.
-- Safe mode keeps harmless cycling and acknowledgement available.
+- Button 4 cycles slot 4 like every other button; the retired acknowledgement
+  step owned no input.
+- Safe mode keeps harmless cycling available.
 
 The stored selection is not always the value rendered. Dynamic substitution in
 the shared slot resolver temporarily shows the next eligible configured value
 without changing slot state when:
 
 - selected `PROC_HANG` has no target;
-- selected `BOTTLENECK` reports current `NONE`;
 - `presentmon_deferred 1` and the selected PresentMon value is unavailable.
 
-The resolver skips inactive `PROC_HANG` and `BOTTLENECK`. PresentMon deferral
-also skips other unavailable PresentMon values. No eligible value shows `CLEAR`.
+The resolver skips inactive `PROC_HANG`. PresentMon deferral also skips other
+unavailable PresentMon values. `DISCORD` is never a temporary replacement.
+No eligible value shows `CLEAR`.
 With `presentmon_deferred 0`, the selected PresentMon pane remains visible with
 its native inactive message.
 
@@ -82,7 +85,9 @@ trusted Logitech LCD SDK when validated exact `LCore.exe` is present; otherwise,
 it attempts direct HID. Direct HID requires both exact `LCore.exe` and
 `logi_lamparray_service.AMD64.exe` to be absent and fails closed if process
 enumeration fails. Explicit physical modes do not switch to one another.
-LCDSirPlus never stops Logitech software.
+Device discovery and direct HID never stop Logitech software. Separate
+one-shot recovery can restart a verified, unresponsive Logitech Gaming
+Software process as described in the instruction manual.
 
 Hardware discovery scans at most 256 HID interfaces until the first exact G13
 match. It reports that candidate plus preceding rejection reasons, omits device
@@ -100,11 +105,11 @@ connections, system battery, and page-read pressure. XInput supplies controller
 battery. Installed NVIDIA or AMD drivers supply GPU load, video memory,
 temperature, and available power values.
 
-HWiNFO and LibreHardwareMonitor are optional for readings without a suitable
-Windows or driver source. Both remain user-managed. HWiNFO is read only through
-exact label pairs. LibreHardwareMonitor is local-only and uses exact or limited
-automatic sensor selection. LCDSirPlus does not read raw MSR, SMBus, EC, or
-Super-I/O registers.
+HWiNFO is optional and read only through user-configured exact label pairs.
+LibreHardwareMonitor prefers the desktop app's loopback server and falls back
+to the bundled collector when HTTP is off or unavailable. The collector
+requires an existing, accessible PawnIO driver. Both LibreHardwareMonitor
+paths use exact or limited automatic sensor selection.
 
 Headset battery support is limited to exact documented SteelSeries
 Arctis/GameBuds wireless USB receiver profiles. Bluetooth-only, wired, unknown,
@@ -155,23 +160,35 @@ Credentials are separated by immutable Discord user ID and protected for the
 current Windows account. The local Discord process, user, session,
 executable, signature, and publisher are checked before use. Authorization opens
 no browser or callback listener. LCDSirPlus reads voice state only and publishes
-no Rich Presence.
+no Rich Presence. The explicitly selected `DISCORD` slot shows compact voice
+activity. The opt-in `discord_fulldash` setting instead shows active speakers
+across the entire display and restores the dashboard when they stop. Without
+either display mode in use, the app does not demand voice monitoring.
 
-## Alerts and safe mode
+## No ordinary alerts, and safe mode
 
-Current CPU/GPU temperature, RAM/VRAM use, and headset battery can create alert
-episodes. Temperature and memory categories are independent and enabled by
-default. Stale or unavailable readings do not create an alert. Warning recovery
-is immediate; critical recovery uses `critical_alert_linger_ms`.
+LCDSirPlus displays readings; it does not judge them. The non-hang warning and
+alert subsystem and the bottleneck classifier were removed from the product, not
+disabled: no CPU/GPU temperature, RAM/VRAM, disk, or battery sample can create an
+alert episode, severity verdict, flash cycle, full-screen warning, sticky banner,
+or acknowledgement obligation, and no reading is classified as a bottleneck.
+Removing them also removed their exclusive cost: no provider is sampled, kept at
+full cadence, or woken for a deleted alarm, and no alarm state survives a
+configuration reload, because none exists.
 
-`warning 1` flashes selected temperature panes and suppresses full-screen
-temperature alerts. `warning 0` keeps those full-screen alerts. Memory and
-headset alerts are unchanged.
+Ordinary monitoring is unchanged. Every selected reading keeps its normal value,
+bar, graph, and explicit `N/A`/`STALE`/`UNAVAILABLE` state, including
+temperatures, THERMALS, headset/controller/system battery states, power, disk,
+network, FPS, audio, and stutter counts. `cpu_temp_max_c` and `gpu_temp_max_c`
+remain graph scales only.
+
+Ordinary readings do not intercept hung-window input or cover its panel. The
+opt-in Discord overlay does not count as displaying a hung-window target.
 
 Safe mode restricts the dashboard snapshot to Windows-local date/time, native
 CPU and RAM, the fixed layout shell, and the safe-mode health marker. It starts
 no optional data-source, Discord, probe, startup-change, hung-target, or
-termination work. Preview, slot cycling, and acknowledgement remain available.
+termination work. Preview and slot cycling remain available.
 
 ## Hung-window behavior
 
@@ -198,8 +215,8 @@ Diagnostics is offline, capped at 1 MiB, and built from a fixed allowlist. It
 reads no configuration and starts no hardware, optional source, network, Discord,
 or action work. Private content and identifiers are excluded.
 
-Setup supports current-user and all-users scope. Installed startup uses an owned
-per-user sign-in task. Portable startup uses only its exact current-user Run
+Setup requires elevation and installs for all users. Installed startup uses an
+owned, highest-privilege sign-in task. Portable startup uses only its exact current-user Run
 value. Update and repair preserve LocalAppData. Uninstall removes installed
 files, shortcuts, and the owned task while preserving configuration, logs, and
 credentials.
