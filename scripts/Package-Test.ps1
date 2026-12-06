@@ -499,8 +499,8 @@ function Test-InstallerStatic {
         throw 'installer must refuse relocation and report post-install task and file failures separately'
     }
     $preserveStartup = $postInstall.IndexOf('if PreserveMachineStartup then begin', [StringComparison]::Ordinal)
-    $startupChoice = $postInstall.IndexOf("if WizardIsTaskSelected('startup') then", [StringComparison]::Ordinal)
-    if ($prepareToInstall -notmatch 'not IsAdminInstallMode and RegKeyExists\(HKLM64, UninstallKey\)' -or
+    $startupChoice = $postInstall.IndexOf("RunTaskMutation('create'", [StringComparison]::Ordinal)
+    if ($prepareToInstall -notmatch 'if SameScopeExists then\s+PreserveMachineStartup := True' -or
         $iss -notmatch '(?m)^Root: HKA64;[^\r\n]+Check: ShouldWriteOwnerBinding\r?$' -or
         $postInstall -notmatch 'MetadataPrepared and not PreserveMachineStartup and not WriteOwnerMetadata' -or
         $preserveStartup -lt 0 -or $startupChoice -lt $preserveStartup) {
