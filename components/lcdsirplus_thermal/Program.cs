@@ -10,6 +10,7 @@ using LibreHardwareMonitor.PawnIo;
 
 internal static class Program
 {
+    [STAThread]
     private static int Main(string[] args)
     {
         if (args.Length == 1 && args[0] == "--sign-in")

@@ -176,10 +176,11 @@ streams. It uses an existing PawnIO installation and stops when HTTP recovers,
 sensor demand ends, or safe mode is entered. Both inputs use the same selector
 and range validation. Exact SensorIds come from `data.json`, not diagnostics.
 The sign-in task uses an elevated native launcher with a cleared environment
-to start the thermal broker. The broker waits for the interactive desktop shell
-and launches the dashboard with its verified same-account, unelevated token.
-Sensor requests use a local named pipe scoped
-to that account and interactive session.
+to start the thermal broker. The broker asks the interactive desktop shell,
+verified to be unelevated and owned by the same account, to open the dashboard
+using the shell's own token and profile. The broker exits with the installed
+dashboard. Sensor requests use a local named pipe scoped to that account and
+interactive session.
 Setup installs the pinned official PawnIO prerequisite if neither the driver
 service nor an uninstall registration is present. It leaves detected versions
 and their permissions alone and does not remove the shared driver at uninstall.

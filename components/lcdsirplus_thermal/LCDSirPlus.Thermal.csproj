@@ -8,6 +8,7 @@
     <DebugType>none</DebugType>
   </PropertyGroup>
   <ItemGroup>
+    <Reference Include="Microsoft.CSharp" />
     <Reference Include="System.Web.Extensions" />
     <PackageReference Include="LibreHardwareMonitorLib" Version="[0.9.6]" />
     <PackageReference Include="DiskInfoToolkit" Version="[1.1.2]" ExcludeAssets="compile" />
