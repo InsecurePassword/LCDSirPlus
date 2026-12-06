@@ -22,8 +22,8 @@ internal static class Program
         var computer = new Computer
         {
             IsCpuEnabled = true,
-            IsGpuEnabled = true,
-            IsMotherboardEnabled = args.Length == 1 && args[0] == "board"
+            IsGpuEnabled = Array.IndexOf(args, "gpu") >= 0,
+            IsMotherboardEnabled = Array.IndexOf(args, "board") >= 0
         };
         var serializer = new JavaScriptSerializer { MaxJsonLength = 65536 };
         try

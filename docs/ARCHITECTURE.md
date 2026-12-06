@@ -175,7 +175,8 @@ the bundled LibreHardwareMonitorLib collector through redirected standard
 streams. It uses an existing PawnIO installation and stops when HTTP recovers,
 sensor demand ends, or safe mode is entered. Both inputs use the same selector
 and range validation. Exact SensorIds come from `data.json`, not diagnostics.
-Total power is never
+The local collector skips GPU polling when native GPU temperature is current,
+unless an exact LHM GPU-power sensor was configured. Total power is never
 created by adding components; CPU plus GPU power is a separate subtotal.
 
 Discord account changes and pipe timeouts end the current connection. Credential

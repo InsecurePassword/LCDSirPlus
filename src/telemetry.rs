@@ -216,6 +216,7 @@ struct Worker {
     hwinfo_cpu_temp: Metric,
     lhm_cpu_temp: Metric,
     native_gpu_temp: Metric,
+    native_gpu_current: Arc<AtomicBool>,
     lhm_gpu_temp: Metric,
     gpu_backend: String,
     native_gpu_power: Option<Reading>,
@@ -895,6 +896,7 @@ impl Worker {
         self.hwinfo_cpu_temp = Metric::default();
         self.lhm_cpu_temp = Metric::default();
         self.native_gpu_temp = Metric::default();
+        self.native_gpu_current.store(true, Ordering::Relaxed);
         self.lhm_gpu_temp = Metric::default();
         self.gpu_backend.clear();
         self.native_gpu_power = None;
@@ -1493,6 +1495,10 @@ impl Worker {
             self.hwinfo_diagnostic = None;
             self.remove_provider("hwinfo");
         }
+        self.native_gpu_current.store(
+            self.native_gpu_temp.valid && !self.native_gpu_temp.stale,
+            Ordering::Relaxed,
+        );
         self.update.cpu_temp = prefer_cpu_temperature(self.hwinfo_cpu_temp, self.lhm_cpu_temp);
         self.update.gpu_temp = prefer_native_temperature(self.native_gpu_temp, self.lhm_gpu_temp);
         if enabled(cfg, "presentmon") {
@@ -1731,7 +1737,7 @@ fn spawn_lhm(
                     last_attempt = None;
                     retry_http = None;
                     if let Some(local) = &mut local {
-                        *local = lhm::LocalSampler::default();
+                        local.reset();
                     }
                 }
                 let url = lhm_url(&cfg);
@@ -1741,7 +1747,7 @@ fn spawn_lhm(
                 {
                     let now = Instant::now();
                     let settled_interval = (cfg.lhm_stale_after / 2).max(cfg.lhm_interval);
-                    let base = if cfg.lhm_mode == "on" {
+                    let base = if cfg.lhm_mode == "on" && retry_http.is_none() {
                         cfg.lhm_interval
                     } else {
                         settled_interval
@@ -1781,7 +1787,7 @@ fn spawn_lhm(
                         }
                         let result = if let Some(local) = &mut local {
                             if matches!(&remote, Ok(Some(_))) {
-                                *local = lhm::LocalSampler::default();
+                                local.reset();
                             }
                             lhm_fallback(remote, || local.sample(&cfg.lhm_sensors, &selectors))
                         } else {
@@ -1801,7 +1807,7 @@ fn spawn_lhm(
                     last_attempt = None;
                     retry_http = None;
                     if let Some(local) = &mut local {
-                        *local = lhm::LocalSampler::default();
+                        local.reset();
                     }
                     std::thread::park();
                     continue;
@@ -2161,6 +2167,7 @@ pub fn spawn(cfg: &Config, initial_consumers: u64) -> Telemetry {
     let generation = Arc::new(AtomicU64::new(1));
     let consumers = Arc::new(AtomicU64::new(initial_consumers));
     let shutdown = Arc::new(AtomicBool::new(false));
+    let native_gpu_current = Arc::new(AtomicBool::new(true));
     let (tx, rx) = latest_channel();
     let (slow_tx, slow_rx) = mpsc::sync_channel(8);
     let mut threads = vec![spawn_headset(
@@ -2178,7 +2185,7 @@ pub fn spawn(cfg: &Config, initial_consumers: u64) -> Telemetry {
         Arc::clone(&shutdown),
         slow_tx.clone(),
         lhm::sample_extended,
-        Some(lhm::LocalSampler::default()),
+        Some(lhm::LocalSampler::new(Arc::clone(&native_gpu_current))),
     ));
     threads.push(spawn_gpu(
         Arc::clone(&config),
@@ -2245,6 +2252,7 @@ pub fn spawn(cfg: &Config, initial_consumers: u64) -> Telemetry {
         hwinfo_cpu_temp: Metric::default(),
         lhm_cpu_temp: Metric::default(),
         native_gpu_temp: Metric::default(),
+        native_gpu_current,
         lhm_gpu_temp: Metric::default(),
         gpu_backend: String::new(),
         native_gpu_power: None,
@@ -2516,6 +2524,7 @@ mod tests {
             hwinfo_cpu_temp: Metric::default(),
             lhm_cpu_temp: Metric::default(),
             native_gpu_temp: Metric::default(),
+            native_gpu_current: Arc::new(AtomicBool::new(true)),
             lhm_gpu_temp: Metric::default(),
             gpu_backend: String::new(),
             native_gpu_power: None,
@@ -5514,6 +5523,7 @@ mod tests {
             hwinfo_cpu_temp: Metric::default(),
             lhm_cpu_temp: Metric::default(),
             native_gpu_temp: Metric::default(),
+            native_gpu_current: Arc::new(AtomicBool::new(true)),
             lhm_gpu_temp: Metric::default(),
             gpu_backend: String::new(),
             native_gpu_power: None,
@@ -6935,6 +6945,7 @@ mod tests {
             hwinfo_cpu_temp: Metric::default(),
             lhm_cpu_temp: Metric::default(),
             native_gpu_temp: Metric::default(),
+            native_gpu_current: Arc::new(AtomicBool::new(true)),
             lhm_gpu_temp: Metric::default(),
             gpu_backend: String::new(),
             native_gpu_power: None,

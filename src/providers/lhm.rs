@@ -8,7 +8,10 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     os::windows::process::CommandExt,
     process::{Child, Command, Stdio},
-    sync::{mpsc, Arc},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc,
+    },
     time::{Duration, Instant, SystemTime},
 };
 
@@ -410,19 +413,20 @@ fn select_payload(
     ))
 }
 
-#[derive(Default)]
 pub struct LocalSampler {
     session: Option<LocalSession>,
     retry: Option<(Instant, String)>,
+    native_gpu_current: Arc<AtomicBool>,
 }
 
 struct LocalSession {
     child: Child,
     responses: mpsc::Receiver<Vec<u8>>,
+    gpu: bool,
 }
 
 impl LocalSession {
-    fn start(board: bool) -> Result<Self, String> {
+    fn start(board: bool, gpu: bool) -> Result<Self, String> {
         let exe = std::env::current_exe().map_err(|_| "LHM local executable path unavailable")?;
         let dir = exe
             .parent()
@@ -438,12 +442,19 @@ impl LocalSession {
         if board {
             command.arg("board");
         }
+        if gpu {
+            command.arg("gpu");
+        }
         let mut child = command
             .spawn()
             .map_err(|_| "LHM local helper could not start")?;
         let output = child.stdout.take().expect("piped stdout");
         let (sender, responses) = mpsc::sync_channel(1);
-        let session = Self { child, responses };
+        let session = Self {
+            child,
+            responses,
+            gpu,
+        };
         std::thread::Builder::new()
             .name("lhm-local-output".into())
             .spawn(move || {
@@ -479,6 +490,19 @@ impl Drop for LocalSession {
 }
 
 impl LocalSampler {
+    pub fn new(native_gpu_current: Arc<AtomicBool>) -> Self {
+        Self {
+            session: None,
+            retry: None,
+            native_gpu_current,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.session = None;
+        self.retry = None;
+    }
+
     pub fn sample(
         &mut self,
         overrides: &std::collections::BTreeMap<String, String>,
@@ -504,7 +528,14 @@ impl LocalSampler {
         overrides: &std::collections::BTreeMap<String, String>,
         selectors: &ExtendedSelectors,
     ) -> Result<(ExtendedSample, SystemTime), String> {
-        if self.session.is_none() {
+        let gpu = !self.native_gpu_current.load(Ordering::Relaxed)
+            || !selectors.gpu_board_power.is_empty();
+        if !self
+            .session
+            .as_ref()
+            .is_some_and(|session| session.gpu == gpu)
+        {
+            self.session = None;
             let board = [
                 &selectors.vrm_temp,
                 &selectors.chipset_temp,
@@ -517,7 +548,7 @@ impl LocalSampler {
             ]
             .iter()
             .any(|id| !id.is_empty());
-            self.session = Some(LocalSession::start(board)?);
+            self.session = Some(LocalSession::start(board, gpu)?);
         }
         let session = self.session.as_mut().expect("started local helper");
         // A helper with no driver may already have exited after writing its error.
