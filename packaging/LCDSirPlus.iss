@@ -463,8 +463,8 @@ begin
     Path := Parent;
   end;
   for I := GetArrayLength(Directories) - 1 downto 0 do begin
-    { Keep each resolved ancestor in place, and open junctions themselves. }
-    Handle := OpenApprovalImage(Directories[I], $80, 1, 0, 3, $02200000, 0);
+    { Attribute-only access does not participate in Windows sharing checks. }
+    Handle := OpenApprovalImage(Directories[I], $81, 1, 0, 3, $02200000, 0);
     if Handle = $FFFFFFFF then
       Exit;
     SetArrayLength(Handles, GetArrayLength(Handles) + 1);

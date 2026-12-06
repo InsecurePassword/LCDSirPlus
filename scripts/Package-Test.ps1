@@ -339,6 +339,7 @@ function Test-InstallerStatic {
         'function PrepareToInstall',
         'function InitializeSetup',
         'function ApproveCurrentUserRepair',
+        'OpenApprovalImage(Directories[I], $81, 1, 0, 3, $02200000, 0)',
         'ShellExec(''runas'', ApprovalImage, ''--approve-current-user-repair''',
         'ReadTokenSid(Token, 25, Integrity)',
         'Integrity <> ''S-1-16-8192''',
