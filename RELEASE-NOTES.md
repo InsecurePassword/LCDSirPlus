@@ -9,6 +9,8 @@ Older b7 builds do not contain every delta below and are not final 0.3.0 builds.
 
 - Setup requires administrator approval. The original administrator can
   replace an older sign-in task with one `LCDSirPlus` task that runs elevated.
+- Setup includes official signed PawnIO and installs it only if it isn't
+  already detected. LCDSirPlus uninstall leaves the shared driver installed.
 
 - Setup and the portable ZIP include a local LibreHardwareMonitor collector.
   It uses an existing PawnIO installation when LHM's local web server is off

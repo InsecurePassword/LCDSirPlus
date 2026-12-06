@@ -494,7 +494,7 @@ function Test-InstallerStatic {
     $directoryCheck = $prepareToInstall.IndexOf('RemoveBackslashUnlessRoot(ExpandFileName(PreviousInstallDir))', [StringComparison]::Ordinal)
     if ($directoryCheck -lt 0 -or $sameScope -lt $directoryCheck -or
         $postInstall.IndexOf('PostInstallFailed := True;', [StringComparison]::Ordinal) -lt 0 -or
-        $postInstall.IndexOf('PostInstallFailed := False;', [StringComparison]::Ordinal) -lt 0 -or
+        $postInstall.IndexOf('FinishSetup;', [StringComparison]::Ordinal) -lt 0 -or
         $postInstall.Contains('The previous task and maintenance files were restored')) {
         throw 'installer must refuse relocation and report post-install task and file failures separately'
     }
@@ -542,7 +542,22 @@ function Test-InstallerStatic {
         @([regex]::Matches($postInstall, 'RollbackPreparedMetadata')).Count -ne 2) {
         throw 'post-install must not write uninstall registration values and must roll back cache/owner files with task failures'
     }
-    if ($iss -match '(?i)CurrentVersion\\Run|LibreHardwareMonitor\.exe|PawnIO.*\.(?:exe|sys)|SignTool=|GetDateTimeString|GetEnv\(|\[UninstallRun\]|/REPAIR') {
+    $pawnIO = Get-PawnIOManifest
+    $prerequisite = "prerequisites/$($pawnIO.file)"
+    $pawnFile = 'Source: "{#PayloadRoot}\prerequisites\{#PawnIOSetup}"; Flags: dontcopy noencryption notimestamp'
+    $pawnSetup = [regex]::Match($iss, '(?s)procedure FinishSetup;.*?(?=function PrepareToInstall)').Value
+    if ($iss -cnotmatch ('(?m)^#define PawnIOSetup "' + [regex]::Escape($pawnIO.file) + '"\r?$') -or
+        $iss -cnotmatch ('(?m)^#define PawnIOHash "' + $pawnIO.sha256 + '"\r?$') -or
+        $iss.IndexOf($pawnFile, [StringComparison]::Ordinal) -lt 0 -or
+        $pawnSetup -notmatch '(?s)if PawnIOInstalled then.*?else begin\s+ExtractTemporaryFile' -or
+        $pawnSetup -notmatch "(?s)GetSHA256OfFile\(Installer\).*?if not PawnIOInstalled then begin.*?Exec\(Installer, '-install -silent'.*?ExitCode = 3010.*?PawnIONeedsRestart := True" -or
+        $pawnSetup -notmatch '(?s)PawnIONeedsRestart := True.*?else if \(ExitCode <> 0\) or not PawnIOInstalled then\s+RaiseException.*?PostInstallFailed := False' -or
+        $iss -notmatch '(?s)function NeedRestart: Boolean;\s*begin\s*Result := PawnIONeedsRestart;' -or
+        $iss -notmatch 'SYSTEM\\CurrentControlSet\\Services\\PawnIO' -or
+        @([regex]::Matches($iss, 'RegKeyExists\(HKLM(?:32|64), ''Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\PawnIO''\)')).Count -ne 2) {
+        throw 'PawnIO must be pinned, installed only when absent, and propagate errors and reboot requests'
+    }
+    if ($iss -match '(?i)CurrentVersion\\Run|LibreHardwareMonitor\.exe|PawnIO.*\.sys|SignTool=|GetDateTimeString|GetEnv\(|\[UninstallRun\]|/REPAIR') {
         throw 'installer source contains a forbidden component, Run-key integration, script payload, or signing directive'
     }
     $buildSource = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'Build.ps1'), [Text.Encoding]::UTF8)
@@ -591,7 +606,7 @@ function Test-InstallerStatic {
         'LCDSirPlus.exe', 'lcdsirplus_discord.dll', 'PresentMon.exe', 'lcdsirplus.default.txt', 'lcdsirplus.layout', 'SOURCE-COMMIT.txt',
         'README.md', 'modules.md', 'RELEASE-NOTES.md', 'SECURITY.md', 'LICENSE', 'THIRD_PARTY_LICENSES.txt',
         'docs/CONFIGURATION.md', 'docs/INSTRUCTION-MANUAL.md',
-        'docs/LCDSirPlus-Instruction-Manual.pdf', 'licenses/PresentMon/LICENSE.txt',
+        'docs/LCDSirPlus-Instruction-Manual.pdf', 'licenses/PawnIO/COPYING', 'licenses/PawnIO/NOTICE.txt', 'licenses/PresentMon/LICENSE.txt',
         'licenses/PresentMon/THIRD_PARTY.txt'
     ) + @(Get-ThermalPayloadMembers)
     Assert-ExpectedInventory @($sourceFiles | ForEach-Object { [pscustomobject]@{ Path = $_ } }) $expectedFiles 'setup source'
@@ -605,12 +620,13 @@ function Test-InstallerStatic {
     if (-not [string]::IsNullOrWhiteSpace($PayloadRoot)) {
         $payload = Assert-SafeLocalDirectory -Path $PayloadRoot
         $entries = @(Get-SafeTreeFiles $payload | ForEach-Object { [pscustomobject]@{ Path = Get-RelativePackagePath -Root $payload -Path $_.FullName } })
-        Assert-ExpectedInventory $entries $expectedFiles 'staged setup'
+        Assert-ExpectedInventory $entries ($expectedFiles + $prerequisite) 'staged setup'
         if ([Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes((Join-Path $payload 'lcdsirplus.layout'))) -cne 'installed-v1') {
             throw 'installed layout marker is not exact'
         }
         [void](Assert-SourceIdentityMarker -Path (Join-Path $payload 'SOURCE-COMMIT.txt') -ExpectedIdentity $ExpectedIdentity)
         Assert-PresentMonPayload $payload
+        Assert-PawnIOInstaller (Join-Path $payload $prerequisite)
     }
     return $identity.Size
 }
@@ -822,6 +838,9 @@ function Assert-QualificationInstall {
     }
     foreach ($member in Get-ThermalPayloadMembers) {
         Assert-RegularSingleLinkFile (Join-Path $InstallRoot $member) | Out-Null
+    }
+    foreach ($notice in 'COPYING', 'NOTICE.txt') {
+        Assert-RegularSingleLinkFile (Join-Path $InstallRoot "licenses/PawnIO/$notice") | Out-Null
     }
     foreach ($forbidden in @('Install.ps1', 'Uninstall.ps1', 'Package.Common.ps1')) {
         if ([IO.File]::Exists((Join-Path $InstallRoot $forbidden))) { throw "installed payload contains legacy script $forbidden" }

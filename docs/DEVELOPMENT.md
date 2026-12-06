@@ -112,6 +112,11 @@ The script verifies official Inno Setup 6.7.3 against
 compiler, verify it, use it, and remove it. Compiler binaries are not included
 in the source ZIP.
 
+Run `scripts/Acquire-PawnIO.ps1` to download the pinned official prerequisite
+before packaging. The build verifies its SHA-256 and Authenticode signer and
+embeds it in Setup only. The source and licenses are linked in
+`third_party/PawnIO/NOTICE.txt`.
+
 ## Build release packages
 
 ```powershell

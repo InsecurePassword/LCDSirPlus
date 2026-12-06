@@ -228,6 +228,10 @@ only disposable targets, but still require no valuable or unsaved work.
 - Confirm all-users setup refuses an alternate or unprotected destination
   without changing files or tasks.
 - Confirm default Start Menu/sign-in choices and optional desktop shortcut.
+- On one clean snapshot, start with PawnIO absent and confirm Setup installs the
+  official driver and reports a restart if required. On another snapshot with
+  PawnIO already registered, confirm Setup skips that installer and leaves its
+  version unchanged. Confirm LCDSirPlus uninstall leaves PawnIO available.
 - Confirm opposite-scope, legacy install, and foreign startup-task collisions
   are refused without changing existing data.
 - Confirm same-scope update and cached Modify repair restore installed files.

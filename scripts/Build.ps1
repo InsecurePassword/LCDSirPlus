@@ -156,6 +156,7 @@ try {
     }
     & (Join-Path $PSScriptRoot 'Acquire-PresentMon.ps1') -VerifyOnly
     & (Join-Path $PSScriptRoot 'Acquire-InnoSetup.ps1') -VerifyOnly
+    & (Join-Path $PSScriptRoot 'Acquire-PawnIO.ps1') -VerifyOnly
 
     $env:CARGO_ENCODED_RUSTFLAGS = $remapFlags -join [char]0x1f
     Write-Host '== quality gate ==' -ForegroundColor Cyan
@@ -234,6 +235,16 @@ try {
             Copy-Item -LiteralPath (Join-Path $repo ('third_party\PresentMon\' + $license)) -Destination (Join-Path $innoPresentMonLicenses $license)
         }
         Copy-Allowlist -SourceRoot $portableRoot -Destination $innoPayload -Paths @(Get-ThermalPayloadMembers)
+        $pawnIO = Get-PawnIOManifest
+        $pawnIOPrerequisite = Join-Path $innoPayload "prerequisites/$($pawnIO.file)"
+        [void][IO.Directory]::CreateDirectory((Split-Path $pawnIOPrerequisite -Parent))
+        Copy-Item -LiteralPath (Join-Path $repo "third_party/PawnIO/cache/$($pawnIO.version)/$($pawnIO.file)") -Destination $pawnIOPrerequisite
+        Assert-PawnIOInstaller $pawnIOPrerequisite
+        $pawnIONotices = Join-Path $innoPayload 'licenses/PawnIO'
+        [void][IO.Directory]::CreateDirectory($pawnIONotices)
+        foreach ($notice in 'COPYING', 'NOTICE.txt') {
+            Copy-Item -LiteralPath (Join-Path $sourceRoot "third_party/PawnIO/$notice") -Destination $pawnIONotices
+        }
 
         [IO.File]::WriteAllText((Join-Path $sourceRoot 'SOURCE-COMMIT.txt'), $head + "`n", [Text.Encoding]::ASCII)
         Write-PackageManifest $sourceRoot

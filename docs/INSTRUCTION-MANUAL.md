@@ -92,6 +92,11 @@ Exit LCDSirPlus, then run `LCDSirPlus-0.3.0-win-x64-setup.exe`.
 The install also includes `SECURITY.md`, `RELEASE-NOTES.md`, and
 `modules.md` in the program folder.
 
+Setup checks for PawnIO and runs the bundled official signed installer only if
+it is missing. Existing versions are left alone. Restart Windows if Setup
+reports that PawnIO needs it. PawnIO is shared with other applications and is
+not removed by the LCDSirPlus uninstaller.
+
 The optional sign-in task runs `LCDSirPlus` with highest privileges for the
 signed-in administrator who approved Setup. If a different administrator
 supplies credentials for your standard-user account, clear the startup option
@@ -334,8 +339,9 @@ not the normal operating mode.
 ## Set up CPU temperature
 
 Packaged LCDSirPlus builds include a local LibreHardwareMonitor collector.
-It needs the official [PawnIO driver](https://pawnio.eu/) installed separately
-and accessible to the current Windows account. Some PawnIO configurations
+Setup installs the official [PawnIO driver](https://pawnio.eu/) when absent;
+portable users install the driver separately. The driver must be accessible
+to the current Windows account. Some PawnIO configurations
 restrict access to administrators. The collector inherits the dashboard's
 privileges, including when the optional installed startup task launches it.
 If access is unavailable, use the LibreHardwareMonitor desktop app with its

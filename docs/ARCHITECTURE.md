@@ -175,6 +175,9 @@ the bundled LibreHardwareMonitorLib collector through redirected standard
 streams. It uses an existing PawnIO installation and stops when HTTP recovers,
 sensor demand ends, or safe mode is entered. Both inputs use the same selector
 and range validation. Exact SensorIds come from `data.json`, not diagnostics.
+Setup installs the pinned official PawnIO prerequisite if neither the driver
+service nor an uninstall registration is present. It leaves detected versions
+and their permissions alone and does not remove the shared driver at uninstall.
 The local collector skips GPU polling when native GPU temperature is current,
 unless an exact LHM GPU-power sensor was configured. Total power is never
 created by adding components; CPU plus GPU power is a separate subtotal.

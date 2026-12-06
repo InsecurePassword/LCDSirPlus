@@ -155,9 +155,10 @@ cannot establish ownership.
 LCDSirPlus prefers a usable sensor response from the desktop LibreHardwareMonitor
 web server on loopback. If it is unavailable or turned off, packaged builds
 try the bundled `LibreHardwareMonitorLib` collector when a displayed module
-needs it. The collector needs a separately installed [PawnIO](https://pawnio.eu/)
-driver that grants the running account access. Setup installs no driver or
-service. Safe mode disables both LibreHardwareMonitor paths.
+needs it. The collector needs access to the [PawnIO](https://pawnio.eu/)
+driver. Setup installs PawnIO if it is missing and preserves any existing
+version. Portable users install the driver separately if needed. Safe mode
+disables both LibreHardwareMonitor paths.
 
 | Key | Default | Accepted value or constraint | What it controls |
 |---|---|---|---|

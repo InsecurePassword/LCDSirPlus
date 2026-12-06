@@ -17,8 +17,9 @@ while another display is occupied. The preview provides the same dashboard
 without a G13.
 
 The dashboard can run as a standard user. The optional installed sign-in task
-runs for its owning administrator at highest privileges. The product installs
-no driver or service and opens no incoming network listener.
+runs for its owning administrator at highest privileges. Setup installs the
+official PawnIO driver only when absent. The dashboard opens no incoming
+network listener.
 
 ## User-visible layout
 

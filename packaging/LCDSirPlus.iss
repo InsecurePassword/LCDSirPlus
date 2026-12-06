@@ -42,6 +42,8 @@
 #define OwnerMetadataName "LCDSirPlus-Owner.txt"
 #define OwnerMetadataHeader "LCDSirPlus installer owner v1"
 #define OwnerRecoveryKey "Software\LCDSirPlus\Installer\EEC8142F-9507-4D89-AF3F-D6BDD0804E5E"
+#define PawnIOSetup "PawnIO_setup.exe"
+#define PawnIOHash "1f519a22e47187f70a1379a48ca604981c4fcf694f4e65b734aaa74a9fba3032"
 
 [Setup]
 AppId={{#AppId}
@@ -89,6 +91,9 @@ Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription:
 Name: "startup"; Description: "Start LCDSirPlus as administrator when I sign in"; GroupDescription: "Startup (only the original administrator account can change it):"
 
 [Files]
+Source: "{#PayloadRoot}\prerequisites\{#PawnIOSetup}"; Flags: dontcopy noencryption notimestamp
+Source: "{#PayloadRoot}\licenses\PawnIO\NOTICE.txt"; DestDir: "{app}\licenses\PawnIO"; Flags: ignoreversion notimestamp
+Source: "{#PayloadRoot}\licenses\PawnIO\COPYING"; DestDir: "{app}\licenses\PawnIO"; Flags: ignoreversion notimestamp
 Source: "{#PayloadRoot}\LCDSirPlus.exe"; DestDir: "{app}"; Flags: ignoreversion notimestamp
 Source: "{#PayloadRoot}\lcdsirplus_discord.dll"; DestDir: "{app}"; Flags: ignoreversion notimestamp
 Source: "{#PayloadRoot}\PresentMon.exe"; DestDir: "{app}"; Flags: ignoreversion notimestamp
@@ -201,7 +206,7 @@ var
   PreviousInstallDir, CurrentUserSid, CurrentTaskName, PriorCacheCopy,
     PriorOwnerCopy, UninstallTaskSid, UninstallTaskName: String;
   HadPriorCache, HadPriorOwner, SourceIsCache, PostInstallFailed,
-    TaskOutcomeUncertain, PreserveMachineStartup: Boolean;
+    TaskOutcomeUncertain, PreserveMachineStartup, PawnIONeedsRestart: Boolean;
 
 procedure AddScriptLine(var Script: String; const Line: String);
 begin
@@ -935,6 +940,44 @@ begin
   RemoveDir(ExtractFileDir(CachePath));
 end;
 
+function NeedRestart: Boolean;
+begin
+  Result := PawnIONeedsRestart;
+end;
+
+function PawnIOInstalled: Boolean;
+begin
+  Result := RegKeyExists(HKLM64, 'SYSTEM\CurrentControlSet\Services\PawnIO') or
+    RegKeyExists(HKLM64, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\PawnIO') or
+    RegKeyExists(HKLM32, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\PawnIO');
+end;
+
+procedure FinishSetup;
+var
+  Installer: String;
+  ExitCode: Integer;
+begin
+  if PawnIOInstalled then
+    Log('PawnIO already detected; leaving the existing installation unchanged.')
+  else begin
+    ExtractTemporaryFile('{#PawnIOSetup}');
+    Installer := ExpandConstant('{tmp}\{#PawnIOSetup}');
+    if CompareText(GetSHA256OfFile(Installer), '{#PawnIOHash}') <> 0 then
+      RaiseException('LCDSirPlus files were installed, but the bundled PawnIO installer failed verification.');
+    if not PawnIOInstalled then begin
+      Log('PawnIO was not detected; running the bundled signed installer.');
+      if not Exec(Installer, '-install -silent', ExpandConstant('{tmp}'),
+          SW_HIDE, ewWaitUntilTerminated, ExitCode) then
+        RaiseException('LCDSirPlus files were installed, but Windows could not start the PawnIO installer.');
+      if ExitCode = 3010 then
+        PawnIONeedsRestart := True
+      else if (ExitCode <> 0) or not PawnIOInstalled then
+        RaiseException(Format('LCDSirPlus files were installed, but PawnIO installation could not be confirmed (exit code %d).', [ExitCode]));
+    end;
+  end;
+  PostInstallFailed := False;
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   QueryFailure, SameScopeExists, HasMetadata, HasOwner, VerifiedUser: Boolean;
@@ -1087,7 +1130,7 @@ begin
   end;
 
   if PreserveMachineStartup then begin
-    PostInstallFailed := False;
+    FinishSetup;
     Exit;
   end;
 
@@ -1115,7 +1158,7 @@ begin
       not WriteOwnerMetadata(CurrentUserSid, '') then begin
     RaiseException('Setup removed the LCDSirPlus startup task but could not finish updating the uninstall details. Retry setup.');
   end;
-  PostInstallFailed := False;
+  FinishSetup;
 end;
 
 function GetCustomSetupExitCode: Integer;

@@ -1,5 +1,24 @@
 Set-StrictMode -Version 2.0
 
+function Get-PawnIOManifest {
+    $path = Join-Path (Split-Path $PSScriptRoot -Parent) 'third_party/PawnIO/manifest.json'
+    [IO.File]::ReadAllText($path) | ConvertFrom-Json
+}
+
+function Assert-PawnIOInstaller([string]$Path) {
+    $manifest = Get-PawnIOManifest
+    $file = Assert-RegularSingleLinkFile $Path
+    if ($file.Size -ne $manifest.size -or
+        (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant() -cne $manifest.sha256) {
+        throw 'PawnIO installer does not match its pinned size and SHA-256'
+    }
+    $signature = Get-AuthenticodeSignature -LiteralPath $Path
+    if ($signature.Status -ne 'Valid' -or $null -eq $signature.TimeStamperCertificate -or
+        $signature.SignerCertificate.Thumbprint -cne $manifest.authenticodeThumbprint) {
+        throw 'PawnIO installer does not match its pinned timestamped Authenticode signer'
+    }
+}
+
 function Get-ThermalPayloadMembers {
     @(
         'thermal/BlackSharp.Core.dll'
