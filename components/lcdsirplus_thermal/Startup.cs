@@ -10,9 +10,10 @@ using Microsoft.Win32.SafeHandles;
 
 internal static class Startup
 {
-    private const int TokenLinkedToken = 19;
     private const int TokenElevation = 20;
+    private const uint QueryProcess = 0x1000;
     private const uint LaunchTokenAccess = 0x000b; // assign primary, duplicate, query
+    private const uint LogonWithProfile = 1;
     internal const PipeAccessRights ClientAccess = PipeAccessRights.ReadWrite | PipeAccessRights.Synchronize;
 
     internal static string PipeName()
@@ -29,16 +30,11 @@ internal static class Startup
             if (!new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator))
                 return 4;
 
-            var linked = IntPtr.Zero;
-            var primary = IntPtr.Zero;
+            var primary = WaitForDesktopToken(identity.User);
+            if (primary == IntPtr.Zero)
+                return 5;
             try
             {
-                // Use the administrator's paired, filtered token for the dashboard.
-                if (!GetTokenInformation(identity.Token, TokenLinkedToken, out linked, IntPtr.Size, out _)
-                    || !DuplicateTokenEx(linked, LaunchTokenAccess, IntPtr.Zero, 2, 1, out primary)
-                    || !GetTokenElevation(primary, TokenElevation, out var elevated, sizeof(int), out _)
-                    || elevated != 0)
-                    return 5;
                 var directory = Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, ".."));
                 var exe = Path.Combine(directory, "LCDSirPlus.exe");
                 var startup = new StartupInfo
@@ -46,8 +42,9 @@ internal static class Startup
                     Size = Marshal.SizeOf(typeof(StartupInfo)),
                     Desktop = @"winsta0\default"
                 };
-                if (!CreateProcessWithTokenW(primary, 0, exe, null, 0, IntPtr.Zero, directory, ref startup, out var child))
-                    return 6;
+                if (!CreateProcessWithTokenW(primary, LogonWithProfile, exe, null, 0, IntPtr.Zero,
+                    directory, ref startup, out var child))
+                    return Marshal.GetHRForLastWin32Error();
 
                 CloseHandle(child.Thread);
                 try
@@ -69,11 +66,59 @@ internal static class Startup
             }
             finally
             {
-                if (primary != IntPtr.Zero)
-                    CloseHandle(primary);
-                if (linked != IntPtr.Zero)
-                    CloseHandle(linked);
+                CloseHandle(primary);
             }
+        }
+    }
+
+    private static IntPtr WaitForDesktopToken(SecurityIdentifier user)
+    {
+        var timer = Stopwatch.StartNew();
+        do
+        {
+            var window = GetShellWindow();
+            if (window != IntPtr.Zero && GetWindowThreadProcessId(window, out var pid) != 0)
+            {
+                var token = DesktopToken(user, window, pid);
+                if (token != IntPtr.Zero)
+                    return token;
+            }
+            Thread.Sleep(250);
+        } while (timer.Elapsed < TimeSpan.FromSeconds(20));
+        return IntPtr.Zero;
+    }
+
+    private static IntPtr DesktopToken(SecurityIdentifier user, IntPtr window, uint pid)
+    {
+        var process = OpenProcess(QueryProcess, false, pid);
+        if (process == IntPtr.Zero)
+            return IntPtr.Zero;
+        try
+        {
+            if (!OpenProcessToken(process, LaunchTokenAccess, out var token))
+                return IntPtr.Zero;
+            var verified = false;
+            try
+            {
+                using (var desktop = new WindowsIdentity(token))
+                {
+                    verified = user.Equals(desktop.User)
+                        && GetTokenElevation(token, TokenElevation, out var elevated, sizeof(int), out _)
+                        && elevated == 0
+                        && GetShellWindow() == window
+                        && GetWindowThreadProcessId(window, out var confirmedPid) != 0 && confirmedPid == pid;
+                }
+                return verified ? token : IntPtr.Zero;
+            }
+            finally
+            {
+                if (!verified)
+                    CloseHandle(token);
+            }
+        }
+        finally
+        {
+            CloseHandle(process);
         }
     }
 
@@ -181,15 +226,20 @@ internal static class Startup
     [DllImport("kernel32.dll")]
     private static extern IntPtr LocalFree(IntPtr memory);
 
-    [DllImport("advapi32.dll", SetLastError = true)]
-    private static extern bool GetTokenInformation(IntPtr token, int type, out IntPtr result, int size, out int needed);
-
     [DllImport("advapi32.dll", EntryPoint = "GetTokenInformation", SetLastError = true)]
     private static extern bool GetTokenElevation(IntPtr token, int type, out int result, int size, out int needed);
 
     [DllImport("advapi32.dll", SetLastError = true)]
-    private static extern bool DuplicateTokenEx(IntPtr source, uint access, IntPtr attributes,
-        int impersonationLevel, int tokenType, out IntPtr token);
+    private static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetShellWindow();
+
+    [DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(IntPtr window, out uint pid);
 
     [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern bool CreateProcessWithTokenW(IntPtr token, uint logon, string application,
