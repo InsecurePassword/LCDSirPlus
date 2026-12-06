@@ -62,9 +62,7 @@ DefaultDirName={autopf}\LCDSirPlus
 DefaultGroupName=LCDSirPlus
 DisableProgramGroupPage=auto
 AllowNoIcons=yes
-PrivilegesRequired=lowest
-PrivilegesRequiredOverridesAllowed=dialog
-UsePreviousPrivileges=yes
+PrivilegesRequired=admin
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0.22000
@@ -88,7 +86,7 @@ WizardStyle=modern
 [Tasks]
 Name: "startmenu"; Description: "Create Start Menu shortcuts"; GroupDescription: "Shortcuts:"
 Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Shortcuts:"; Flags: unchecked
-Name: "startup"; Description: "Start LCDSirPlus when I sign in"; GroupDescription: "Startup (only the original account can change it on an all-users upgrade):"
+Name: "startup"; Description: "Start LCDSirPlus as administrator when I sign in"; GroupDescription: "Startup (only the original administrator account can change it):"
 
 [Files]
 Source: "{#PayloadRoot}\LCDSirPlus.exe"; DestDir: "{app}"; Flags: ignoreversion notimestamp
@@ -362,10 +360,7 @@ end;
 
 function ScopeRoot: Integer;
 begin
-  if IsAdminInstallMode then
-    Result := HKLM64
-  else
-    Result := HKCU;
+  Result := HKLM64;
 end;
 
 function GetOwnerBinding(const Param: String): String;
@@ -400,15 +395,8 @@ begin
 end;
 
 function GetModifyPath(const Param: String): String;
-var
-  ScopeSwitch: String;
 begin
-  if IsAdminInstallMode then
-    ScopeSwitch := '/ALLUSERS'
-  else
-    ScopeSwitch := '/CURRENTUSER';
-  Result := '"' + ExpandConstant('{app}\installer\LCDSirPlus-Setup.exe') +
-    '" ' + ScopeSwitch;
+  Result := '"' + ExpandConstant('{app}\installer\LCDSirPlus-Setup.exe') + '"';
 end;
 
 function OwnerMetadataPath(const InstallDir: String): String;
@@ -541,7 +529,7 @@ begin
   AddScriptLine(Script, 'Set sidPattern = New RegExp');
   AddScriptLine(Script, 'sidPattern.Pattern = "^S-1-[0-9]+(-[0-9]+)+$"');
   AddScriptLine(Script, 'isUninstall = (Mode = "validate-uninstall" Or Mode = "uninstall-delete")');
-  AddScriptLine(Script, 'If isUninstall Then');
+  AddScriptLine(Script, 'If isUninstall Or Mode = "validate-setup" Or Mode = "setup-delete" Then');
   AddScriptLine(Script, '  If ExpectedSid = "" Or ExpectedTaskName = "" Then WScript.Quit 25');
   AddScriptLine(Script, '  If Not sidPattern.Test(ExpectedSid) Then WScript.Quit 25');
   AddScriptLine(Script, '  currentSid = ExpectedSid');
@@ -617,7 +605,10 @@ begin
   AddScriptLine(Script, '  If candidate.Triggers.Count <> 1 Then Exit Function');
   AddScriptLine(Script, '  Set candidateTrigger = candidate.Triggers.Item(1)');
   AddScriptLine(Script, '  If Err.Number <> 0 Or candidateTrigger.Type <> 9 Then Err.Clear: Exit Function');
-  AddScriptLine(Script, '  If candidate.Principal.LogonType <> 3 Or candidate.Principal.RunLevel <> 0 Then Exit Function');
+  AddScriptLine(Script, '  If candidate.Principal.LogonType <> 3 Then Exit Function');
+  AddScriptLine(Script, '  If candidate.Principal.RunLevel <> 0 Then');
+  AddScriptLine(Script, '    If Not registered Or candidate.Principal.RunLevel <> 1 Then Exit Function');
+  AddScriptLine(Script, '  End If');
   AddScriptLine(Script, '  Set xml = CreateObject("Msxml2.DOMDocument.6.0")');
   AddScriptLine(Script, '  xml.async = False');
   AddScriptLine(Script, '  If Not xml.loadXML(candidate.XmlText) Then Exit Function');
@@ -699,7 +690,7 @@ begin
   AddScriptLine(Script, '  definition.RegistrationInfo.Description = ProductDescription');
   AddScriptLine(Script, '  definition.Principal.UserId = currentSid');
   AddScriptLine(Script, '  definition.Principal.LogonType = 3');
-  AddScriptLine(Script, '  definition.Principal.RunLevel = 0');
+  AddScriptLine(Script, '  definition.Principal.RunLevel = 1');
   AddScriptLine(Script, '  definition.Settings.Enabled = True');
   AddScriptLine(Script, '  definition.Settings.AllowDemandStart = True');
   AddScriptLine(Script, '  definition.Settings.DisallowStartIfOnBatteries = False');
@@ -737,7 +728,7 @@ begin
   AddScriptLine(Script, '  PreviousPath = ""');
   AddScriptLine(Script, '  If errorCode = 0 Then errorCode = ReadTask(TaskName, existing)');
   AddScriptLine(Script, '  If errorCode = 0 Then');
-  AddScriptLine(Script, '    If IsOwned(existing.Definition, False) Then WScript.Quit 0');
+  AddScriptLine(Script, '    If IsOwned(existing.Definition, False) And existing.Definition.Principal.RunLevel = 1 Then WScript.Quit 0');
   AddScriptLine(Script, '  End If');
   AddScriptLine(Script, '  removed = RemoveTask(TaskName, createdXml)');
   AddScriptLine(Script, '  rollbackOk = RestorePrior()');
@@ -953,13 +944,8 @@ begin
   Result := '';
   PreviousInstallDir := '';
   PreserveMachineStartup := False;
-  if not IsAdminInstallMode and RegKeyExists(HKLM64, UninstallKey) then begin
-    Result := 'LCDSirPlus is already installed for all users. No files or startup task were changed. ' +
-      'Run setup in all-users mode to upgrade the existing installation.';
-    Exit;
-  end;
   AppDir := ExpandConstant('{app}');
-  if IsAdminInstallMode and not TrustedMachineInstallFolder(AppDir) then begin
+  if not TrustedMachineInstallFolder(AppDir) then begin
     Result := 'All-users setup requires the protected LCDSirPlus folder directly under Program Files. ' +
       'No installed files or startup task were changed.';
     Exit;
@@ -989,9 +975,8 @@ begin
     end;
     HasMetadata := ReadOwnerMetadata(PreviousInstallDir, SavedOwnerSid, TaskName);
     HasOwner := ReadOwnerBinding(ScopeRoot, PreviousInstallDir, OwnerSid);
-    if IsAdminInstallMode then
-      PreserveMachineStartup := (not HasMetadata and not HasOwner) or
-        (HasMetadata and HasOwner and (CompareText(SavedOwnerSid, OwnerSid) <> 0));
+    PreserveMachineStartup := (not HasMetadata and not HasOwner) or
+      (HasMetadata and HasOwner and (CompareText(SavedOwnerSid, OwnerSid) <> 0));
     if HasOwner then
       SavedOwnerSid := OwnerSid
     else if not HasMetadata then
@@ -1008,7 +993,7 @@ begin
     else
       VerifiedUser := False;
     if not VerifiedUser then begin
-      if IsAdminInstallMode and SameScopeExists then
+      if SameScopeExists then
         PreserveMachineStartup := True
       else begin
         Result := 'Setup could not verify the Windows account for this installation. ' +
@@ -1018,10 +1003,10 @@ begin
     end;
   end;
 
-  if IsAdminInstallMode and not SameScopeExists then begin
+  if not SameScopeExists then begin
     if OriginalUserHasRegistration(QueryFailure) then begin
       Result := '''LCDSirPlus 0.3.0'' is already installed for this Windows account. ' +
-        'That installation and its startup task were left unchanged. Uninstall ''LCDSirPlus 0.3.0'' from Settings > Apps > Installed apps, then run LCDSirPlus Setup again and choose the other installation option.';
+        'That installation and its startup task were left unchanged. Uninstall ''LCDSirPlus 0.3.0'' from Settings > Apps > Installed apps, then run LCDSirPlus Setup again.';
       Exit;
     end;
     if QueryFailure then begin
@@ -1040,8 +1025,15 @@ begin
         WizardSelectTasks('!startup');
     end;
   end
+  else if WizardIsTaskSelected('startup') and
+      not RunTaskMutation('verify-identity', CurrentUserSid, CurrentTaskName,
+        False, OwnerSid, TaskName, Failure) then begin
+    Result := 'Administrator startup requires approval from the same Windows account that is signed in. ' +
+      'Clear the startup option to install without a startup task, or sign in with the administrator account that should own it.';
+    Exit;
+  end
   else if not RunTaskMutation('validate-setup', CurrentUserSid, CurrentTaskName,
-      True, OwnerSid, TaskName, Failure) then begin
+      False, OwnerSid, TaskName, Failure) then begin
     Result := 'Setup could not safely update the ''LCDSirPlus startup task'' in Task Scheduler > Task Scheduler Library: ' +
       Failure + '. The existing task and installed files were left unchanged. Do not delete the task unless you have verified that it belongs to LCDSirPlus. Correct the Windows error, then run LCDSirPlus Setup again.';
     Exit;
@@ -1099,12 +1091,16 @@ begin
     Exit;
   end;
 
-  if WizardIsTaskSelected('startup') then
+  if WizardIsTaskSelected('startup') and not TrustedMachineInstallFolder(ExpandConstant('{app}')) then begin
+    MetadataPrepared := False;
+    Failure := 'the installed executable or its directory does not have protected ownership and permissions';
+  end
+  else if WizardIsTaskSelected('startup') then
     MetadataPrepared := RunTaskMutation('create', CurrentUserSid,
-      CurrentTaskName, True, OwnerSid, TaskName, Failure)
+      CurrentTaskName, False, OwnerSid, TaskName, Failure)
   else
     MetadataPrepared := RunTaskMutation('setup-delete', CurrentUserSid,
-      CurrentTaskName, True, OwnerSid, TaskName, Failure);
+      CurrentTaskName, False, OwnerSid, TaskName, Failure);
   if not MetadataPrepared then begin
     MetadataRolledBack := RollbackPreparedMetadata;
     if MetadataRolledBack then
@@ -1137,7 +1133,7 @@ begin
   PreviousInstallDir := '';
   UninstallTaskSid := '';
   UninstallTaskName := '';
-  if IsAdminInstallMode and not TrustedMachineInstallFolder(ExpandConstant('{app}')) then begin
+  if not TrustedMachineInstallFolder(ExpandConstant('{app}')) then begin
     SuppressibleMsgBox('LCDSirPlus could not verify the all-users installation folder. The startup task and installed files were left unchanged.',
       mbError, MB_OK, IDOK);
     Result := False;

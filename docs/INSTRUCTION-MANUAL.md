@@ -79,25 +79,24 @@ every file's checksum and size. PresentMon has its own Intel signature.
 
 ## Install or run portable
 
-### Install for the current user or all users
+### Install for all users
 
 Exit LCDSirPlus, then run `LCDSirPlus-0.3.0-win-x64-setup.exe`.
 
-- Current-user program files go to
-  `%LOCALAPPDATA%\Programs\LCDSirPlus`.
-- All-users program files go to the protected `%ProgramFiles%\LCDSirPlus`
-  folder after approval. A different folder or an unprotected existing copy
-  is refused.
+- Approve the Windows administrator prompt. Setup installs to the protected
+  `%ProgramFiles%\LCDSirPlus` folder.
 - Start Menu shortcuts for LCDSirPlus, this manual, and the security guide are
-  selected by default, as is **Start LCDSirPlus when I sign in**.
+  selected by default, as is **Start LCDSirPlus as administrator when I sign in**.
 - The desktop shortcut is optional.
 
 The install also includes `SECURITY.md`, `RELEASE-NOTES.md`, and
 `modules.md` in the program folder.
 
-An all-users install makes program files available to every user. The selected
-sign-in startup task belongs only to the Windows account that ran setup. Setup
-does not automatically add a startup task for other users.
+The optional sign-in task runs `LCDSirPlus` with highest privileges for the
+signed-in administrator who approved Setup. If a different administrator
+supplies credentials for your standard-user account, clear the startup option
+and launch LCDSirPlus from Start. Setup never assigns your startup task
+to the approving account.
 
 The first installed start creates this user-owned file only if it is missing:
 
@@ -337,7 +336,8 @@ not the normal operating mode.
 Packaged LCDSirPlus builds include a local LibreHardwareMonitor collector.
 It needs the official [PawnIO driver](https://pawnio.eu/) installed separately
 and accessible to the current Windows account. Some PawnIO configurations
-restrict access to administrators; the collector does not request elevation.
+restrict access to administrators. The collector inherits the dashboard's
+privileges, including when the optional installed startup task launches it.
 If access is unavailable, use the LibreHardwareMonitor desktop app with its
 loopback web server, or configure [HWiNFO](https://www.hwinfo.com/).
 
@@ -776,19 +776,18 @@ validate the replacement config before updating. Follow **Migrate settings
 before upgrading** in the [Configuration Reference](CONFIGURATION.md#migrate-settings-before-upgrading).
 
 When an update is published, exit LCDSirPlus, verify the new setup checksum,
-and run setup. Setup reuses the registered all-users mode if there is no
-current-user registration. If both are present and setup asks, choose
-**Install for all users**. Windows may ask for administrator approval. Any
+and run setup. Windows requires administrator approval. Any
 administrator can upgrade the protected shared files in place. If setup cannot
 verify the original startup-task owner as the account running setup, it leaves
 the saved ownership details and startup task unchanged, even if the task option
 is selected. When the owner upgrades or repairs with startup selected, Setup
-replaces verified older tasks with one task named `LCDSirPlus`. Running the same
+replaces verified older tasks with one task named `LCDSirPlus` that runs with
+highest privileges. Running the same
 setup repairs installed files. Setup does not move
 an existing installation. If setup reports a maintenance or startup-task error after copying
 files, correct the reported problem and run setup again in the same folder.
-Remove an opposite-scope installation owned by the
-same account before changing scope.
+Uninstall an older current-user installation before installing the all-users
+package for that account.
 
 Uninstall from Windows **Installed apps**. The uninstaller removes program
 files, shortcuts, and its owned sign-in task. It preserves
@@ -800,8 +799,8 @@ separately.
 
 Uninstall uses the owner recovery record if the uninstall details are missing.
 If uninstall still refuses, sign in to the account that installed LCDSirPlus.
-Run a verified copy of the updated setup, choose the original installation
-scope, and repair into the existing folder. Setup checks the registered folder
+Run a verified copy of the updated setup and repair into the existing folder.
+Setup checks the registered folder
 and verifies any matching startup task before recreating the details. Then
 retry uninstall, if needed.
 
@@ -820,8 +819,9 @@ restore the record after verifying all three of these:
    `whoami /user` from that account to confirm its SID.
 3. In the Task Scheduler Library, check `LCDSirPlus`. Older installers used
    `LCDSirPlus_EEC8142F-9507-4D89-AF3F-D6BDD0804E5E_Startup_<SID>` instead. An
-   owned task must have exactly one trigger and one action: run at that account's sign-in
-   with ordinary privileges, start the registered `LCDSirPlus.exe` with no
+    owned task must have exactly one trigger and one action: run at that account's
+    sign-in with highest privileges (older versions used ordinary privileges),
+    start the registered `LCDSirPlus.exe` with no
    arguments, and use its installation folder as the working directory. In the
    task XML, confirm `Source` is `LCDSirPlus {EEC8142F-9507-4D89-AF3F-D6BDD0804E5E}`
    and `Description` is `LCDSirPlus interactive startup task`. Stop if a task with
@@ -831,8 +831,8 @@ Save `installer\LCDSirPlus-Owner.txt` under that installation folder as three
 ASCII lines with Windows line endings and a final newline:
 `LCDSirPlus installer owner v1` on the first line, the verified SID on the second,
 and the exact verified task name on the third. Leave the third line empty only
-if you confirmed the named task is absent. Rerun verified setup in the original
-scope so it can check the task and create the recovery record. If you cannot
+if you confirmed the named task is absent. Rerun verified setup so it can check
+the task and create the recovery record. If you cannot
 verify the original account or task, stop and ask the administrator who installed
 it. Do not remove tasks or guess at ownership.
 

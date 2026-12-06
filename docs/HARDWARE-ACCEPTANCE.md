@@ -32,19 +32,7 @@ unchanged files selected for publication.
 - Verify adjacent `PresentMon.exe` is 956768 bytes, SHA-256
   `9bec3083069f58f911e6a512f4806db51a27bd096103087bc1d05ef54c80a191`,
   and signed by `Intel Corporation`.
-- Use the same unchanged setup file for current-user and all-users lifecycle
-  checks.
-
-```powershell
-$setup = (Resolve-Path .\artifacts\release\LCDSirPlus-0.3.0-win-x64-setup.exe).Path
-$portable = (Resolve-Path .\artifacts\release\LCDSirPlus-0.3.0-win-x64-portable.zip).Path
-$setupSha = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash.ToLowerInvariant()
-$sourceIdentity = (& tar.exe -xOf $portable `
-  LCDSirPlus-0.3.0-win-x64-portable/SOURCE-COMMIT.txt).Trim()
-pwsh -NoProfile -File .\scripts\Package-Test.ps1 -Mode CurrentUserLifecycle `
-  -SetupPath $setup -ExpectedSetupSha256 $setupSha `
-  -ExpectedSourceIdentity $sourceIdentity -ConfirmSystemMutation
-```
+- Use the unchanged setup file for all installer lifecycle checks.
 
 From elevated PowerShell at the repository root on a disposable VM, run:
 
@@ -59,8 +47,7 @@ pwsh -NoProfile -File .\scripts\Package-Test.ps1 -Mode AllUsersQualification `
   -ExpectedSourceIdentity $sourceIdentity -ConfirmSystemMutation
 ```
 
-Keep both transcripts and confirm their setup checksum and source identity
-match.
+Keep the transcript with the setup checksum and source identity.
 
 ## Prepare the final portable executable
 
@@ -232,11 +219,12 @@ only disposable targets, but still require no valuable or unsaved work.
 
 ## Check installer and removal
 
-- Confirm current-user and all-users destinations and registration.
-- From a normal Windows desktop, check all-users setup after both consent
-  elevation and approval with a different administrator account. Confirm that
-  the original desktop user, rather than the approving account, owns the
-  startup task. Repeat with startup unchecked.
+- Confirm Setup cannot proceed without administrator approval, including with
+  the retired `/CURRENTUSER` switch.
+- Confirm same-account elevation creates exactly one `LCDSirPlus` task for the
+  signed-in administrator, with `HighestAvailable`, and verify the dashboard
+  runs elevated at sign-in. With different-account approval, verify files can
+  install with startup unchecked, and the task is never transferred.
 - Confirm all-users setup refuses an alternate or unprotected destination
   without changing files or tasks.
 - Confirm default Start Menu/sign-in choices and optional desktop shortcut.

@@ -363,8 +363,10 @@ and source ZIPs plus the Inno Setup EXE. ZIP members use explicit allowlists and
 sorted checksum/size manifests. The source ZIP must match the paired build's raw
 source manifest. The setup is built twice and must match.
 
-The installer supports current-user and all-users scope. The protected
-all-users installation can be upgraded in place by any administrator. An
+Setup always runs elevated and installs to the protected all-users directory.
+Only the verified owner, using their own administrator token, can register
+`LCDSirPlus` with highest privileges. A protected installation can be upgraded
+in place by any administrator. An
 upgrade preserves the saved owner and sign-in task when the account is
 different or cannot be verified. Setup verifies the task's complete definition
 before change or removal. The owner record is replaced atomically; it keeps the task

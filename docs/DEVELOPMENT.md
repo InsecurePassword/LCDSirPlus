@@ -162,7 +162,8 @@ documents, including the acceptance ledger, remain source-only.
 
 ## Qualify installer lifecycle
 
-System-changing checks require an explicit switch and a disposable environment:
+System-changing checks require an explicit switch and elevated PowerShell on a
+disposable VM:
 
 ```powershell
 $setup = (Resolve-Path .\artifacts\release\LCDSirPlus-0.3.0-win-x64-setup.exe).Path
@@ -170,20 +171,20 @@ $setupSha = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash.ToLowerInv
 $portable = (Resolve-Path .\artifacts\release\LCDSirPlus-0.3.0-win-x64-portable.zip).Path
 $sourceIdentity = (& tar.exe -xOf $portable `
   LCDSirPlus-0.3.0-win-x64-portable/SOURCE-COMMIT.txt).Trim()
-pwsh -NoProfile -File .\scripts\Package-Test.ps1 -Mode CurrentUserLifecycle `
+pwsh -NoProfile -File .\scripts\Package-Test.ps1 -Mode AllUsersQualification `
   -SetupPath $setup -ExpectedSetupSha256 $setupSha `
   -ExpectedSourceIdentity $sourceIdentity -ConfirmSystemMutation
 ```
 
-Run `AllUsersQualification` from elevated PowerShell on a disposable VM with
-the same setup checksum and source identity. Keep both transcripts. The checks
+Keep the transcript with the setup checksum and source identity. The checks
 cover install scope, startup-task ownership, repair, collision refusal,
 uninstall, and LocalAppData preservation. Interactive cancellation,
 over-the-shoulder approval, and second-account coexistence still need explicit
 manual checks where automation cannot reproduce them.
 For the all-users path, start setup from a normal desktop, test both the
-owner's UAC consent and an administrator approving for another account, and
-check the original user's startup task. Repeat without startup selected.
+owner's UAC consent and an administrator approving for another account.
+Verify that only same-account approval creates a highest-privilege task,
+and repeat without startup selected.
 All-users qualification requires an unused `%ProgramFiles%\LCDSirPlus` on
 the disposable system. Setup checks directory ownership, write permissions,
 and links before accepting that location.

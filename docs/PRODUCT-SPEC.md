@@ -16,8 +16,9 @@ LCD. It keeps useful system, game, device, network, and voice information visibl
 while another display is occupied. The preview provides the same dashboard
 without a G13.
 
-The product runs as a standard user. It installs no driver or service and opens
-no incoming network listener.
+The dashboard can run as a standard user. The optional installed sign-in task
+runs for its owning administrator at highest privileges. The product installs
+no driver or service and opens no incoming network listener.
 
 ## User-visible layout
 
@@ -213,8 +214,8 @@ Diagnostics is offline, capped at 1 MiB, and built from a fixed allowlist. It
 reads no configuration and starts no hardware, optional source, network, Discord,
 or action work. Private content and identifiers are excluded.
 
-Setup supports current-user and all-users scope. Installed startup uses an owned
-per-user sign-in task. Portable startup uses only its exact current-user Run
+Setup requires elevation and installs for all users. Installed startup uses an
+owned, highest-privilege sign-in task. Portable startup uses only its exact current-user Run
 value. Update and repair preserve LocalAppData. Uninstall removes installed
 files, shortcuts, and the owned task while preserving configuration, logs, and
 credentials.
