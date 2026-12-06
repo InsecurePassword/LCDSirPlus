@@ -942,6 +942,8 @@ struct ScriptedDevice {
 /// F-2 scenario: session 1 fails the frame submit; every later call succeeds.
 #[cfg(test)]
 const SCRIPT_SUBMIT_LOSS: &str = "scripted-submit-loss";
+#[cfg(test)]
+const SCRIPT_HANG_REPLAY: &str = "scripted-hang-replay";
 /// F-2 scenario: session 1 writes a frame, then the button poll fails; every
 /// later call succeeds.
 #[cfg(test)]
@@ -1001,7 +1003,10 @@ impl ScriptedDevice {
     }
 
     fn submit(&self, frame: &crate::render::Frame) -> Result<Vec<u8>, LossError> {
-        if self.scenario == SCRIPT_SUBMIT_LOSS && self.session == 1 {
+        if self.session == 1
+            && (self.scenario == SCRIPT_SUBMIT_LOSS
+                || (self.scenario == SCRIPT_HANG_REPLAY && self.poll_count.get() > 0))
+        {
             self.record("submit-fail", Vec::new());
             return Err(LossError::new(
                 LossCause::TransferIncomplete { code: 991 },
@@ -1027,6 +1032,15 @@ impl ScriptedDevice {
     }
 
     fn poll(&self, _timeout: Duration) -> Result<Option<[bool; 4]>, LossError> {
+        if self.scenario == SCRIPT_HANG_REPLAY {
+            let count = self.poll_count.get() + 1;
+            self.poll_count.set(count);
+            return Ok(match (self.session, count) {
+                (_, 1) => Some([false; 4]),
+                (2, 2) => Some([true, false, false, false]),
+                _ => None,
+            });
+        }
         if self.scenario == SCRIPT_OWNER_LOSS {
             let count = self.poll_count.get() + 1;
             self.poll_count.set(count);
@@ -1367,6 +1381,8 @@ fn physical_worker(
                         };
                         let previous_hang = current.as_ref().and_then(|frame| frame.hang.as_ref());
                         let hang_changed = previous_hang != queued.hang.as_ref();
+                        let new_presentation =
+                            hang_changed || (last_sent.is_none() && queued.hang.is_some());
                         if previous_hang.is_some() && hang_changed {
                             commands.invalidate_presentation();
                         }
@@ -1378,7 +1394,7 @@ fn physical_worker(
                             ) {
                                 Ok(sent) => {
                                     last_sent = Some(sent);
-                                    if hang_changed {
+                                    if new_presentation {
                                         let flushed = queued.hang.is_none()
                                             || (!commands.is_shutdown()
                                                 && !commands.reconnect.load(Ordering::Acquire)
@@ -2071,6 +2087,8 @@ mod tests {
     fn open_scripted(_kind: BackendKind, friendly_name: &str) -> Result<PhysicalDevice, LossError> {
         let scenario = if friendly_name == SCRIPT_SUBMIT_LOSS {
             SCRIPT_SUBMIT_LOSS
+        } else if friendly_name == SCRIPT_HANG_REPLAY {
+            SCRIPT_HANG_REPLAY
         } else if friendly_name == SCRIPT_POLL_LOSS {
             SCRIPT_POLL_LOSS
         } else if friendly_name == SCRIPT_OWNER_LOSS {
@@ -2705,6 +2723,74 @@ mod tests {
             script_events(SCRIPT_SUBMIT_LOSS).len(),
             want_events.len() + 1,
             "the shutdown close ran on the live session"
+        );
+    }
+
+    #[test]
+    fn replaying_the_same_hang_target_after_a_failed_write_rearms_input() {
+        let (commands, wake) = command_queue();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let target = crate::model::HungTarget {
+            pid: 31,
+            ..Default::default()
+        };
+        commands.submit_tagged(&pixels(0), Some((0, target.clone())));
+        let worker_commands = Arc::clone(&commands);
+        let thread = std::thread::spawn(move || {
+            let step = Duration::from_millis(1);
+            physical_worker(
+                BackendKind::Hid,
+                &worker_commands,
+                &wake,
+                &tx,
+                step,
+                step,
+                step,
+                Duration::ZERO,
+                "normal".into(),
+                false,
+                SCRIPT_HANG_REPLAY.into(),
+                open_scripted,
+                probe_never,
+            );
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut authorized = None;
+        while let Ok(message) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        {
+            match message {
+                Message::PhysicalHealthy(_) => {
+                    commands.submit_tagged(&pixels(1), Some((0, target.clone())));
+                }
+                Message::Buttons { events, .. } => {
+                    if let Some(press) = events.iter().find(|event| event.down) {
+                        authorized = Some(commands.presented.lock().unwrap().authorizes(
+                            press.index,
+                            &target,
+                            press.at,
+                        ));
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+        }
+        commands.shutdown();
+        thread.join().unwrap();
+        let events = script_events(SCRIPT_HANG_REPLAY);
+        assert!(events
+            .iter()
+            .any(|event| event.0 == "submit-fail" && event.1 == 1));
+        assert!(events
+            .iter()
+            .any(|event| event.0 == "write" && event.1 == 2));
+        assert_eq!(
+            authorized,
+            Some(true),
+            "the fresh press on the replayed target was rejected"
         );
     }
 
