@@ -222,8 +222,10 @@ only disposable targets, but still require no valuable or unsaved work.
 - Confirm Setup cannot proceed without administrator approval, including with
   the retired `/CURRENTUSER` switch.
 - Confirm same-account elevation creates exactly one `LCDSirPlus` task for the
-  signed-in administrator, with `HighestAvailable`, and verify the dashboard
-  runs elevated at sign-in. With different-account approval, verify files can
+  signed-in administrator, with `HighestAvailable` and the `--thermal-sign-in`
+  action. At sign-in, verify no UAC prompt, an elevated thermal helper, a
+  normal-privilege dashboard connected to the G13, and current CPU temperature
+  without the LHM web server. With different-account approval, verify files can
   install with startup unchecked, and the task is never transferred.
 - Confirm all-users setup refuses an alternate or unprotected destination
   without changing files or tasks.

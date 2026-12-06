@@ -7,8 +7,9 @@ Older b7 builds do not contain every delta below and are not final 0.3.0 builds.
 
 ## Deltas
 
-- Setup requires administrator approval. The original administrator can
-  replace an older sign-in task with one `LCDSirPlus` task that runs elevated.
+- Setup requires administrator approval. One `LCDSirPlus` sign-in task runs
+  the thermal helper elevated and launches the dashboard at normal privileges
+  without an additional UAC prompt.
 - Setup includes official signed PawnIO and installs it only if it isn't
   already detected. LCDSirPlus uninstall leaves the shared driver installed.
 

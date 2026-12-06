@@ -86,7 +86,7 @@ Exit LCDSirPlus, then run `LCDSirPlus-0.3.0-win-x64-setup.exe`.
 - Approve the Windows administrator prompt. Setup installs to the protected
   `%ProgramFiles%\LCDSirPlus` folder.
 - Start Menu shortcuts for LCDSirPlus, this manual, and the security guide are
-  selected by default, as is **Start LCDSirPlus as administrator when I sign in**.
+  selected by default, as is **Start LCDSirPlus when I sign in (administrator thermal helper)**.
 - The desktop shortcut is optional.
 
 The install also includes `SECURITY.md`, `RELEASE-NOTES.md`, and
@@ -97,8 +97,9 @@ it is missing. Existing versions are left alone. Restart Windows if Setup
 reports that PawnIO needs it. PawnIO is shared with other applications and is
 not removed by the LCDSirPlus uninstaller.
 
-The optional sign-in task runs `LCDSirPlus` with highest privileges for the
-signed-in administrator who approved Setup. If a different administrator
+The optional sign-in task starts the thermal helper with highest privileges
+and launches the dashboard with the signed-in administrator's normal Windows
+token. There is no separate UAC prompt at each sign-in. If a different administrator
 supplies credentials for your standard-user account, clear the startup option
 and launch LCDSirPlus from Start. Setup never assigns your startup task
 to the approving account.
@@ -342,8 +343,9 @@ Packaged LCDSirPlus builds include a local LibreHardwareMonitor collector.
 Setup installs the official [PawnIO driver](https://pawnio.eu/) when absent;
 portable users install the driver separately. The driver must be accessible
 to the current Windows account. Some PawnIO configurations
-restrict access to administrators. The collector inherits the dashboard's
-privileges, including when the optional installed startup task launches it.
+restrict access to administrators. The installed sign-in task provides an
+elevated thermal helper while leaving the dashboard at normal privileges for
+Logitech G13 access.
 If access is unavailable, use the LibreHardwareMonitor desktop app with its
 loopback web server, or configure [HWiNFO](https://www.hwinfo.com/).
 
@@ -827,8 +829,8 @@ restore the record after verifying all three of these:
    `LCDSirPlus_EEC8142F-9507-4D89-AF3F-D6BDD0804E5E_Startup_<SID>` instead. An
     owned task must have exactly one trigger and one action: run at that account's
     sign-in with highest privileges (older versions used ordinary privileges),
-    start the registered `LCDSirPlus.exe` with no
-   arguments, and use its installation folder as the working directory. In the
+    start the registered `LCDSirPlus.exe` with `--thermal-sign-in` (older versions
+    used no arguments), and use its installation folder as the working directory. In the
    task XML, confirm `Source` is `LCDSirPlus {EEC8142F-9507-4D89-AF3F-D6BDD0804E5E}`
    and `Description` is `LCDSirPlus interactive startup task`. Stop if a task with
    that name differs.

@@ -175,6 +175,10 @@ the bundled LibreHardwareMonitorLib collector through redirected standard
 streams. It uses an existing PawnIO installation and stops when HTTP recovers,
 sensor demand ends, or safe mode is entered. Both inputs use the same selector
 and range validation. Exact SensorIds come from `data.json`, not diagnostics.
+The sign-in task uses an elevated native launcher with a cleared environment
+to start the thermal broker. The broker launches the dashboard using the
+administrator's filtered token. Sensor requests use a local named pipe scoped
+to that account and interactive session.
 Setup installs the pinned official PawnIO prerequisite if neither the driver
 service nor an uninstall registration is present. It leaves detected versions
 and their permissions alone and does not remove the shared driver at uninstall.
@@ -368,7 +372,7 @@ source manifest. The setup is built twice and must match.
 
 Setup always runs elevated and installs to the protected all-users directory.
 Only the verified owner, using their own administrator token, can register
-`LCDSirPlus` with highest privileges. A protected installation can be upgraded
+the elevated `LCDSirPlus` thermal startup task. A protected installation can be upgraded
 in place by any administrator. An
 upgrade preserves the saved owner and sign-in task when the account is
 different or cannot be verified. Setup verifies the task's complete definition

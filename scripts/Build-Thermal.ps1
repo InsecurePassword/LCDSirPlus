@@ -17,7 +17,7 @@ $builds = @(foreach ($label in 'thermal-a', 'thermal-b') {
     $stage = Join-Path $work $label
     if (Test-Path -LiteralPath $stage) { throw "Thermal build directory already exists: $stage" }
     [void][IO.Directory]::CreateDirectory($stage)
-    foreach ($file in 'LCDSirPlus.Thermal.csproj', 'Program.cs', 'packages.lock.json') {
+    foreach ($file in 'LCDSirPlus.Thermal.csproj', 'Program.cs', 'Startup.cs', 'packages.lock.json') {
         [IO.File]::Copy((Join-Path $component $file), (Join-Path $stage $file))
     }
     $bin = Join-Path $stage 'out'

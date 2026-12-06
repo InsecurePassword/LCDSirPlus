@@ -315,6 +315,9 @@ fn run_discord_clear_token(
 }
 
 fn main() {
+    if std::env::args_os().skip(1).eq(["--thermal-sign-in"]) {
+        std::process::exit(providers::lhm::start_sign_in());
+    }
     let cli = match parse_args() {
         Ok(cli) => cli,
         Err(e) => {

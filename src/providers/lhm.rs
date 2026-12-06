@@ -17,6 +17,38 @@ use std::{
 
 use crate::json::Json;
 
+pub fn start_sign_in() -> i32 {
+    use windows::Win32::System::SystemInformation::GetWindowsDirectoryW;
+
+    let Ok(exe) = std::env::current_exe() else {
+        return 1;
+    };
+    let Some(root) = exe.parent() else {
+        return 1;
+    };
+    let mut windows = [0u16; 260];
+    let size = unsafe { GetWindowsDirectoryW(Some(&mut windows)) } as usize;
+    if size == 0 || size >= windows.len() {
+        return 1;
+    }
+    let system_root = String::from_utf16_lossy(&windows[..size]);
+    let directory = root.join("thermal");
+    // Do not let per-user environment variables configure the elevated CLR.
+    Command::new(directory.join("LCDSirPlus.Thermal.exe"))
+        .arg("--sign-in")
+        .current_dir(&directory)
+        .env_clear()
+        .env("SystemRoot", &system_root)
+        .env("WINDIR", system_root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .ok()
+        .and_then(|status| status.code())
+        .unwrap_or(1)
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Sensor {
     pub id: String,

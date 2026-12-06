@@ -16,8 +16,8 @@ LCD. It keeps useful system, game, device, network, and voice information visibl
 while another display is occupied. The preview provides the same dashboard
 without a G13.
 
-The dashboard can run as a standard user. The optional installed sign-in task
-runs for its owning administrator at highest privileges. Setup installs the
+The dashboard runs at normal privileges at sign-in. The optional installed
+task elevates the thermal helper for its owning administrator. Setup installs the
 official PawnIO driver only when absent. The dashboard opens no incoming
 network listener.
 

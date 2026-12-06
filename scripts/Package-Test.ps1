@@ -291,7 +291,7 @@ function Test-InstallerStatic {
         'Encryption=no',
         'Name: "startmenu"; Description: "Create Start Menu shortcuts"',
         'Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Shortcuts:"; Flags: unchecked',
-        'Name: "startup"; Description: "Start LCDSirPlus as administrator when I sign in"',
+        'Name: "startup"; Description: "Start LCDSirPlus when I sign in (administrator thermal helper)"',
         'Source: "{#PayloadRoot}\RELEASE-NOTES.md"; DestDir: "{app}"; Flags: ignoreversion notimestamp',
         'Source: "{#PayloadRoot}\SECURITY.md"; DestDir: "{app}"; Flags: ignoreversion notimestamp',
         'Name: "{autoprograms}\LCDSirPlus\Instruction Manual"; Filename: "{app}\docs\LCDSirPlus-Instruction-Manual.pdf"; Tasks: startmenu',
@@ -304,7 +304,9 @@ function Test-InstallerStatic {
         'candidate.Principal.LogonType <> 3',
         'If Not registered Or candidate.Principal.RunLevel <> 1 Then Exit Function',
         'definition.Principal.RunLevel = 1',
-        'existing.Definition.Principal.RunLevel = 1 Then WScript.Quit 0',
+        'Const StartupArguments = "--thermal-sign-in"',
+        'action.Arguments = StartupArguments',
+        'existing.Definition.Principal.RunLevel = 1 And existing.Definition.Actions.Item(1).Arguments = StartupArguments Then WScript.Quit 0',
         'ResolveAccountSid(triggerNodes.Item(0).Text)',
         'csvSidPattern.Execute(sidText)',
         'sidPattern.Test(CStr(Identity))',
@@ -776,7 +778,8 @@ function Get-InstallerOwnerMetadata {
     if (-not $text.StartsWith($prefix, [StringComparison]::Ordinal)) { throw 'installer owner metadata header mismatch' }
     $lines = $text.Substring($prefix.Length).Split("`r`n", [StringSplitOptions]::None)
     if ($lines.Count -ne 3 -or $lines[0] -cnotmatch '^S-1-[0-9]+(?:-[0-9]+)+$' -or
-        ($lines[1] -cne '' -and $lines[1] -cne ($startupTaskPrefix + $lines[0])) -or $lines[2] -cne '') {
+        ($lines[1] -cne '' -and $lines[1] -cne $startupTaskName -and $lines[1] -cne ($startupTaskPrefix + $lines[0])) -or
+        $lines[2] -cne '') {
         throw 'installer owner metadata contract mismatch'
     }
     return [pscustomobject]@{ OwnerSid = $lines[0]; TaskName = $lines[1] }
@@ -805,8 +808,8 @@ function Assert-StartupTaskContract {
     if ($runLevels.Count -gt 1) { throw 'task run level XML inventory mismatch' }
     if ($source.InnerText -cne $taskIdentity -or $description.InnerText -cne $taskDescription -or
         $command.InnerText -cne (Join-Path $InstallRoot 'LCDSirPlus.exe') -or
-        $working.InnerText -cne $InstallRoot -or $arguments.Count -gt 1 -or
-        ($arguments.Count -eq 1 -and $arguments[0].InnerText -cne '') -or
+        $working.InnerText -cne $InstallRoot -or $arguments.Count -ne 1 -or
+        $arguments[0].InnerText -cne '--thermal-sign-in' -or
         $logonType.InnerText -cne 'InteractiveToken' -or
         ($runLevels.Count -ne 1 -or $runLevels[0].InnerText -cne 'HighestAvailable') -or
         (Get-IdentitySid $principalUser.InnerText) -cne $ExpectedSid -or

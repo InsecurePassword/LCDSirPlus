@@ -81,9 +81,9 @@ No automatic retry or reset is performed, and safe mode disables these actions.
 See [connection recovery](docs/INSTRUCTION-MANUAL.md#g13-display-disappears-but-lcdsirplus-keeps-running)
 for failure handling and an explicit manual reset.
 
-Manual and portable launches can run as a standard Windows user. The optional
-installed sign-in task runs with the owning administrator's highest privileges.
-Use it only with the Setup-managed copy in Program Files. Keep `hang_enabled 0`; the
+The dashboard runs at normal privileges at sign-in. The optional installed
+task uses the owning administrator's highest privileges only for the thermal
+helper. Use it only with the Setup-managed copy in Program Files. Keep `hang_enabled 0`; the
 hung-window action can terminate a program and lose unsaved work, its physical
 behavior has not completed release testing, and there is no supported end-user
 test.

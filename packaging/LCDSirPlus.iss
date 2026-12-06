@@ -88,7 +88,7 @@ WizardStyle=modern
 [Tasks]
 Name: "startmenu"; Description: "Create Start Menu shortcuts"; GroupDescription: "Shortcuts:"
 Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Shortcuts:"; Flags: unchecked
-Name: "startup"; Description: "Start LCDSirPlus as administrator when I sign in"; GroupDescription: "Startup (only the original administrator account can change it):"
+Name: "startup"; Description: "Start LCDSirPlus when I sign in (administrator thermal helper)"; GroupDescription: "Startup (only the original administrator account can change it):"
 
 [Files]
 Source: "{#PayloadRoot}\prerequisites\{#PawnIOSetup}"; Flags: dontcopy noencryption notimestamp
@@ -557,6 +557,7 @@ begin
   AddScriptLine(Script, 'ExpectedSid = currentSid');
   AddScriptLine(Script, 'If Mode = "verify-identity" Then WScript.Quit 0');
   AddScriptLine(Script, 'Set fso = CreateObject("Scripting.FileSystemObject")');
+  AddScriptLine(Script, 'Const StartupArguments = "--thermal-sign-in"');
   AddScriptLine(Script, 'Function SameText(LeftValue, RightValue)');
   AddScriptLine(Script, '  SameText = (StrComp(CStr(LeftValue), CStr(RightValue), 1) = 0)');
   AddScriptLine(Script, 'End Function');
@@ -584,7 +585,7 @@ begin
   AddScriptLine(Script, '  On Error GoTo 0');
   AddScriptLine(Script, 'End Function');
   AddScriptLine(Script, 'Function IsOwned(candidate, allowUnmarked)');
-  AddScriptLine(Script, '  Dim candidateAction, candidateTrigger, ownedPath, xml, principalNodes, triggerNodes, registered, taskSource, actionPath, workDir');
+  AddScriptLine(Script, '  Dim candidateAction, candidateTrigger, ownedPath, xml, principalNodes, triggerNodes, registered, taskSource, actionPath, workDir, isHelper');
   AddScriptLine(Script, '  On Error Resume Next');
   AddScriptLine(Script, '  IsOwned = False');
   AddScriptLine(Script, '  taskSource = CStr(candidate.RegistrationInfo.Source)');
@@ -596,14 +597,14 @@ begin
   AddScriptLine(Script, '  If candidate.Actions.Count <> 1 Then Exit Function');
   AddScriptLine(Script, '  Set candidateAction = candidate.Actions.Item(1)');
   AddScriptLine(Script, '  If Err.Number <> 0 Or candidateAction.Type <> 0 Then Err.Clear: Exit Function');
-  AddScriptLine(Script, '  If CStr(candidateAction.Arguments) <> "" Then Exit Function');
   AddScriptLine(Script, '  actionPath = CStr(candidateAction.Path)');
   AddScriptLine(Script, '  workDir = CStr(candidateAction.WorkingDirectory)');
   AddScriptLine(Script, '  If Err.Number <> 0 Then Exit Function');
   AddScriptLine(Script, '  If Not registered And Left(actionPath, 1) = Chr(34) And Right(actionPath, 1) = Chr(34) Then actionPath = Mid(actionPath, 2, Len(actionPath) - 2)');
   AddScriptLine(Script, '  ownedPath = SameText(actionPath, ExpectedPath) Or (PreviousPath <> "" And SameText(actionPath, PreviousPath))');
   AddScriptLine(Script, '  If Not registered Then ownedPath = ownedPath Or SameText(actionPath, LegacyPath)');
-  AddScriptLine(Script, '  If Not ownedPath Then Exit Function');
+  AddScriptLine(Script, '  isHelper = registered And SameText(actionPath, ExpectedPath) And CStr(candidateAction.Arguments) = StartupArguments');
+  AddScriptLine(Script, '  If Not isHelper And (Not ownedPath Or CStr(candidateAction.Arguments) <> "") Then Exit Function');
   AddScriptLine(Script, '  If Not SameText(workDir, fso.GetParentFolderName(actionPath)) Then');
   AddScriptLine(Script, '    If registered Or workDir <> "" Then Exit Function');
   AddScriptLine(Script, '  End If');
@@ -705,7 +706,7 @@ begin
   AddScriptLine(Script, '  trigger.UserId = currentSid');
   AddScriptLine(Script, '  Set action = definition.Actions.Create(0)');
   AddScriptLine(Script, '  action.Path = ExpectedPath');
-  AddScriptLine(Script, '  action.Arguments = ""');
+  AddScriptLine(Script, '  action.Arguments = StartupArguments');
   AddScriptLine(Script, '  action.WorkingDirectory = fso.GetParentFolderName(ExpectedPath)');
   AddScriptLine(Script, 'End If');
   AddScriptLine(Script, 'removed = True');
@@ -733,7 +734,7 @@ begin
   AddScriptLine(Script, '  PreviousPath = ""');
   AddScriptLine(Script, '  If errorCode = 0 Then errorCode = ReadTask(TaskName, existing)');
   AddScriptLine(Script, '  If errorCode = 0 Then');
-  AddScriptLine(Script, '    If IsOwned(existing.Definition, False) And existing.Definition.Principal.RunLevel = 1 Then WScript.Quit 0');
+  AddScriptLine(Script, '    If IsOwned(existing.Definition, False) And existing.Definition.Principal.RunLevel = 1 And existing.Definition.Actions.Item(1).Arguments = StartupArguments Then WScript.Quit 0');
   AddScriptLine(Script, '  End If');
   AddScriptLine(Script, '  removed = RemoveTask(TaskName, createdXml)');
   AddScriptLine(Script, '  rollbackOk = RestorePrior()');
