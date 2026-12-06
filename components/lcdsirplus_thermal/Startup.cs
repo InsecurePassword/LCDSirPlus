@@ -204,11 +204,21 @@ internal static class Startup
 
     private static void Serve(NamedPipeServerStream pipe)
     {
-        while (true)
+        try
         {
-            try
+            while (true)
             {
-                pipe.WaitForConnection();
+                try
+                {
+                    pipe.WaitForConnection();
+                }
+                catch (IOException error) when (error.HResult == unchecked((int)0x800700e8))
+                {
+                    // A client can close before WaitForConnection records the connection.
+                    if (!DisconnectNamedPipe(pipe.SafePipeHandle))
+                        throw;
+                    continue;
+                }
                 try
                 {
                     var flags = pipe.ReadByte();
@@ -218,20 +228,20 @@ internal static class Startup
                             Program.Sample(pipe, writer, flags);
                     }
                 }
+                catch (IOException) when (!pipe.IsConnected)
+                {
+                    // The client can cancel demand while a sample is in flight.
+                }
                 finally
                 {
-                    if (pipe.IsConnected)
-                        pipe.Disconnect();
+                    // A peer close clears IsConnected, but the server must still disconnect to rearm.
+                    pipe.Disconnect();
                 }
             }
-            catch (IOException)
-            {
-                // Dropping demand closes the client while a sample may still be in flight.
-            }
-            catch (ObjectDisposedException)
-            {
-                return;
-            }
+        }
+        catch (ObjectDisposedException)
+        {
+            // Dashboard exit closes the server.
         }
     }
 
@@ -250,6 +260,9 @@ internal static class Startup
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern SafePipeHandle CreateNamedPipeW(string name, uint openMode, uint pipeMode,
         uint instances, uint outBuffer, uint inBuffer, uint timeout, ref SecurityAttributes attributes);
+
+    [DllImport("kernel32.dll")]
+    private static extern bool DisconnectNamedPipe(SafePipeHandle pipe);
 
     [DllImport("kernel32.dll")]
     private static extern IntPtr LocalFree(IntPtr memory);

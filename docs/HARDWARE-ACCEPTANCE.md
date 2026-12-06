@@ -225,7 +225,10 @@ only disposable targets, but still require no valuable or unsaved work.
   signed-in administrator, with `HighestAvailable` and the `--thermal-sign-in`
   action. At sign-in, verify no UAC prompt, an elevated thermal helper, a
   normal-privilege dashboard connected to the G13, and current CPU temperature
-  without the LHM web server. Also start the task on demand with the dashboard
+  without the LHM web server. In a disposable profile, reconfigure thermal
+  demand and confirm the same helper serves fresh samples after the collector
+  disconnects and reconnects, without sustained CPU usage when idle.
+  Also start the task on demand with the dashboard
   closed. Verify that the tray icon appears in the signed-in desktop and that
   exiting from the tray ends the helper and returns the task to Ready with
   result `0`. With different-account approval, verify files can
