@@ -794,8 +794,15 @@ highest privileges. Running the same
 setup repairs installed files. Setup does not move
 an existing installation. If setup reports a maintenance or startup-task error after copying
 files, correct the reported problem and run setup again in the same folder.
-Uninstall an older current-user installation before installing the all-users
-package for that account.
+For an older all-users installation registered in another protected folder under
+`%ProgramFiles%`, Setup uses that registered folder for repair and does not move it.
+To repair an older current-user installation, run the verified new Setup with
+`/CURRENTUSER` from that account's normal desktop. The repaired installation's
+**Modify** action selects this mode for future repairs. Setup requests
+administrator approval, then repairs the registered user copy without elevated
+file writes. It leaves PawnIO and the all-users startup task alone. Install a new
+all-users copy only after uninstalling the older current-user installation for
+that account.
 
 Uninstall from Windows **Installed apps**. The uninstaller removes program
 files, shortcuts, and its owned sign-in task. It preserves

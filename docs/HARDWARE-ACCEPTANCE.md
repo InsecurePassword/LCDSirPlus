@@ -95,11 +95,18 @@ Use a standard Windows 11 x64 account.
    `& $exe --hardware-test --backend sdk --duration-secs 60`.
 6. In normal `auto` mode, confirm it selects SDK when validated exact
    `LCore.exe` is present, plus one clean HID-to-SDK and SDK-to-HID change.
+   On a disposable test system, confirm a quarantined SDK session can hand
+   off to direct HID once `LCore.exe` has exited and the normal HID ownership
+   checks allow the transfer. Confirm shutdown during a blocked SDK close
+   does not start another discovery or open.
 7. If step 1 stopped **Logitech LampArray Service**, restore its recorded prior
    state and confirm its startup type is unchanged.
 8. Check all four slot buttons, button 4 normal slot cycling, tray and preview,
    orientation, inversion, unplug/replug recovery, and no duplicate display
    output.
+   Verify a visible hung target requires a new release and hold after a
+   direct-HID target change or replay. A release that has not yet passed
+   debounce cancels the hold. Use a disposable test target.
 9. Run for two hours, including sleep/wake when supported. Record CPU, memory,
    log rotation, frame continuity, and unavailable/stale states.
 
@@ -219,8 +226,9 @@ only disposable targets, but still require no valuable or unsaved work.
 
 ## Check installer and removal
 
-- Confirm Setup cannot proceed without administrator approval, including with
-  the retired `/CURRENTUSER` switch.
+- Confirm Setup cannot proceed without administrator approval. Confirm
+  `/CURRENTUSER` refuses fresh installation and is limited to repair of an
+  existing registered per-user copy.
 - Confirm same-account elevation creates exactly one `LCDSirPlus` task for the
   signed-in administrator, with `HighestAvailable` and the `--thermal-sign-in`
   action. At sign-in, verify no UAC prompt, an elevated thermal helper, a
@@ -233,8 +241,10 @@ only disposable targets, but still require no valuable or unsaved work.
   exiting from the tray ends the helper and returns the task to Ready with
   result `0`. With different-account approval, verify files can
   install with startup unchecked, and the task is never transferred.
-- Confirm all-users setup refuses an alternate or unprotected destination
-  without changing files or tasks.
+- Confirm a fresh all-users installation refuses an alternate or unprotected
+  destination. Confirm a previously registered protected custom directory
+  under Program Files is upgraded in place and an unprotected registration is
+  refused.
 - Confirm default Start Menu/sign-in choices and optional desktop shortcut.
 - On one clean snapshot, start with PawnIO absent and confirm Setup installs the
   official driver and reports a restart if required. On another snapshot with
@@ -243,6 +253,11 @@ only disposable targets, but still require no valuable or unsaved work.
 - Confirm opposite-scope, legacy install, and foreign startup-task collisions
   are refused without changing existing data.
 - Confirm same-scope update and cached Modify repair restore installed files.
+- With both scopes installed on a disposable snapshot, repair the registered
+  per-user copy using `/CURRENTUSER`. Confirm cancelling administrator approval
+  changes nothing. After approval, confirm repair writes only to the per-user
+  installation and never creates an elevated task for it. Compare the
+  all-users registration, installed files, and startup-task XML before and after.
 - Upgrade an existing all-users installation launched by a different user,
   from an elevated launch and from a normal desktop followed by UAC approval.
   Confirm the registered folder, saved owner records, startup task XML and

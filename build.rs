@@ -30,6 +30,10 @@ fn main() {
     println!("cargo:rerun-if-changed={CONFIG}");
 
     if std::env::var_os("CARGO_CFG_TARGET_OS").as_deref() == Some("windows".as_ref()) {
+        if std::env::var_os("CARGO_CFG_TARGET_ENV").as_deref() == Some("msvc".as_ref()) {
+            // Setup may run the approval-only entry point from a temporary folder.
+            println!("cargo:rustc-link-arg-bin=LCDSirPlus=/DEPENDENTLOADFLAG:0x800");
+        }
         winres::WindowsResource::new()
             .set_icon_with_id(ICON, "1")
             .compile()

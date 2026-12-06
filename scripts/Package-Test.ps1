@@ -279,8 +279,9 @@ function Test-InstallerStatic {
         '#define AppVersion "0.3.0"',
         'AppVersion={#AppVersion}',
         'AppModifyPath={code:GetModifyPath}',
-        'DefaultDirName={autopf}\LCDSirPlus',
+        'DefaultDirName={code:GetDefaultDirName}',
         'PrivilegesRequired=admin',
+        'PrivilegesRequiredOverridesAllowed=commandline',
         'ArchitecturesAllowed=x64compatible',
         'ArchitecturesInstallIn64BitMode=x64compatible',
         'AppMutex=Local\LCDSirPlus.Runtime',
@@ -336,6 +337,22 @@ function Test-InstallerStatic {
         'function WriteOwnerMetadata',
         'RunTaskMutation(''validate-setup''',
         'function PrepareToInstall',
+        'function InitializeSetup',
+        'function ApproveCurrentUserRepair',
+        'ShellExec(''runas'', ApprovalImage, ''--approve-current-user-repair''',
+        'ReadTokenSid(Token, 25, Integrity)',
+        'Integrity <> ''S-1-16-8192''',
+        'HasSetupSwitch(''/CURRENTUSER'')',
+        'ReadRegisteredInstallDir(HKCU64',
+        'function TrustedCurrentUserInstallFolder',
+        'PowerShellHex(RemoveBackslashUnlessRoot(ExpandFileName(AppDir)))',
+        'ShouldSkipPage',
+        'the default folder or the registered protected folder under Program Files',
+        '[Text.Encoding]::BigEndianUnicode.GetString($bytes)',
+        'foreach ($part in $app.Substring($prefix.Length).Split([char]92))',
+        '[IO.File]::GetAttributes($cursor.FullName)',
+        '$hexPath',
+        'while ($cursor.FullName.TrimEnd',
         'INSTALL-MANIFEST.txt',
         'Automatic migration is not supported.',
         'OriginalUserHasRegistration',
@@ -357,8 +374,21 @@ function Test-InstallerStatic {
     foreach ($text in $required) {
         if ($iss.IndexOf($text, [StringComparison]::Ordinal) -lt 0) { throw "installer source contract missing: $text" }
     }
-    if ($iss -match '(?mi)^\s*(PrivilegesRequiredOverridesAllowed|UsePreviousPrivileges)\s*=') {
-        throw 'setup must require elevation without a per-user privilege override'
+    if ($iss -notmatch '(?mi)^\s*PrivilegesRequiredOverridesAllowed=commandline\s*$') {
+        throw 'setup must allow only the explicit command-line current-user repair override'
+    }
+    $repairApproval = [regex]::Match($iss,
+        '(?s)function ApproveCurrentUserRepair: Boolean;.*?(?=function InitializeSetup)').Value
+    if ($iss -notmatch '(?m)^Name: "startup";[^\r\n]+; Check: IsAdminInstallMode\s*$' -or
+        $repairApproval -notmatch "(?s)ExtractTemporaryFile\('LCDSirPlus\.exe'\).*?LockApprovalDirectories\(ExtractFileDir\(ApprovalImage\), DirectoryHandles\).*?OpenApprovalImage\(ApprovalImage,\s*\`$80000000,\s*1,.*?\(Attributes and \`$400\).*?GetSHA256OfFile\(ApprovalImage\).*?ShellExec\('runas', ApprovalImage, '--approve-current-user-repair'.*?ApprovalExitCode = 0.*?CloseHandle\(Handle\).*?CloseHandle\(DirectoryHandles\[I\]\)") {
+        throw 'legacy repair must verify and lock its approval-only payload; only administrative scope gets startup'
+    }
+    if ($iss.IndexOf("QuoteWindowsArg(RemoveBackslashUnlessRoot(ExpandFileName(AppDir)))", [StringComparison]::Ordinal) -ge 0) {
+        throw 'installer must not splice the selected path into PowerShell command text'
+    }
+    if ($iss -notmatch '(?s)if LegacyCurrentUserRepair then begin.*?if not SameScopeExists.*?TrustedCurrentUserInstallFolder' -or
+        $iss -notmatch '(?s)if LegacyCurrentUserRepair then\s+Log\(.*?else if PreserveMachineStartup') {
+        throw 'legacy repair must be registry-bound and avoid machine lifecycle mutation'
     }
     if ($iss -notmatch "(?s)WizardIsTaskSelected\('startup'\) and\s+not RunTaskMutation\('verify-identity', CurrentUserSid, CurrentTaskName,\s+False," -or
         $iss -notmatch "(?s)TrustedMachineInstallFolder\(ExpandConstant\('\{app\}'\)\).*?RunTaskMutation\('create', CurrentUserSid,\s+CurrentTaskName, False,") {
@@ -551,7 +581,7 @@ function Test-InstallerStatic {
     if ($iss -cnotmatch ('(?m)^#define PawnIOSetup "' + [regex]::Escape($pawnIO.file) + '"\r?$') -or
         $iss -cnotmatch ('(?m)^#define PawnIOHash "' + $pawnIO.sha256 + '"\r?$') -or
         $iss.IndexOf($pawnFile, [StringComparison]::Ordinal) -lt 0 -or
-        $prepareToInstall -notmatch 'if Result = '''' then\s+Result := EnsurePawnIO;' -or
+        $prepareToInstall -notmatch "if \(Result = ''\) and not LegacyCurrentUserRepair then\s+Result := EnsurePawnIO;" -or
         $pawnSetup -notmatch '(?s)if PawnIOInstalled then begin.*?Exit;\s+end;\s+try\s+ExtractTemporaryFile' -or
         $pawnSetup -notmatch "(?s)GetSHA256OfFile\(Installer\).*?if PawnIOInstalled then\s+Exit;.*?Exec\(Installer, '-install -silent'.*?ExitCode = 3010.*?PawnIONeedsRestart := True" -or
         $pawnSetup -notmatch '(?s)PawnIONeedsRestart := True.*?else if \(ExitCode <> 0\) or not PawnIOInstalled then\s+Result := Format' -or

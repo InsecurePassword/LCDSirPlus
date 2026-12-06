@@ -314,7 +314,37 @@ fn run_discord_clear_token(
     }
 }
 
+fn legacy_repair_approved() -> bool {
+    use windows::Win32::Foundation::{BOOL, HANDLE};
+    use windows::Win32::Security::{
+        CheckTokenMembership, CreateWellKnownSid, WinBuiltinAdministratorsSid, PSID,
+        SECURITY_MAX_SID_SIZE,
+    };
+
+    let mut storage = [0u32; SECURITY_MAX_SID_SIZE as usize / size_of::<u32>()];
+    let mut length = SECURITY_MAX_SID_SIZE;
+    let sid = PSID(storage.as_mut_ptr().cast());
+    let mut member = BOOL::default();
+    unsafe {
+        CreateWellKnownSid(
+            WinBuiltinAdministratorsSid,
+            PSID::default(),
+            sid,
+            &mut length,
+        )
+        .and_then(|()| CheckTokenMembership(HANDLE::default(), sid, &mut member))
+        .is_ok()
+            && member.as_bool()
+    }
+}
+
 fn main() {
+    if std::env::args_os()
+        .skip(1)
+        .eq(["--approve-current-user-repair"])
+    {
+        std::process::exit(i32::from(!legacy_repair_approved()));
+    }
     if std::env::args_os().skip(1).eq(["--thermal-sign-in"]) {
         std::process::exit(providers::lhm::start_sign_in());
     }

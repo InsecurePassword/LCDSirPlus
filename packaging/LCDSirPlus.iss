@@ -44,6 +44,7 @@
 #define OwnerRecoveryKey "Software\LCDSirPlus\Installer\EEC8142F-9507-4D89-AF3F-D6BDD0804E5E"
 #define PawnIOSetup "PawnIO_setup.exe"
 #define PawnIOHash "1f519a22e47187f70a1379a48ca604981c4fcf694f4e65b734aaa74a9fba3032"
+#define ApprovalImageHash GetSHA256OfFile(AddBackslash(PayloadRoot) + "LCDSirPlus.exe")
 
 [Setup]
 AppId={{#AppId}
@@ -60,11 +61,12 @@ VersionInfoCompany=LCDSirPlus contributors
 VersionInfoDescription=LCDSirPlus Setup
 VersionInfoProductName=LCDSirPlus
 VersionInfoProductVersion=0.3.0
-DefaultDirName={autopf}\LCDSirPlus
+DefaultDirName={code:GetDefaultDirName}
 DefaultGroupName=LCDSirPlus
 DisableProgramGroupPage=auto
 AllowNoIcons=yes
 PrivilegesRequired=admin
+PrivilegesRequiredOverridesAllowed=commandline
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0.22000
@@ -88,7 +90,7 @@ WizardStyle=modern
 [Tasks]
 Name: "startmenu"; Description: "Create Start Menu shortcuts"; GroupDescription: "Shortcuts:"
 Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Shortcuts:"; Flags: unchecked
-Name: "startup"; Description: "Start LCDSirPlus when I sign in (administrator thermal helper)"; GroupDescription: "Startup (only the original administrator account can change it):"
+Name: "startup"; Description: "Start LCDSirPlus when I sign in (administrator thermal helper)"; GroupDescription: "Startup (only the original administrator account can change it):"; Check: IsAdminInstallMode
 
 [Files]
 Source: "{#PayloadRoot}\prerequisites\{#PawnIOSetup}"; Flags: dontcopy noencryption notimestamp
@@ -149,12 +151,14 @@ const
   UninstallKey = '{#UninstallKey}';
   MoveFileReplaceExisting = 1;
   MoveFileWriteThrough = 8;
+  HexDigits = '0123456789ABCDEF';
 
 function MoveFileEx(ExistingFileName, NewFileName: String;
   Flags: Cardinal): Boolean;
   external 'MoveFileExW@kernel32.dll stdcall';
 
 type
+  TApprovalHandles = array of Cardinal;
   { The pinned Inno Setup 6.7.3 installer process is x86, even when installing
     in 64-bit mode. Pointers in its TOKEN_USER ABI are four bytes. }
   TTokenUserBuffer = record
@@ -201,12 +205,18 @@ function CopySidString(Destination: String; Source: Cardinal; Capacity: Integer)
   external 'lstrcpynW@kernel32.dll stdcall';
 function LocalFree(Memory: Cardinal): Cardinal;
   external 'LocalFree@kernel32.dll stdcall';
+function OpenApprovalImage(Path: String; Access, Share, Security, Creation,
+    Flags, Template: Cardinal): Cardinal;
+  external 'CreateFileW@kernel32.dll stdcall';
+function ApprovalImageAttributes(Path: String): Cardinal;
+  external 'GetFileAttributesW@kernel32.dll stdcall';
 
 var
   PreviousInstallDir, CurrentUserSid, CurrentTaskName, PriorCacheCopy,
     PriorOwnerCopy, UninstallTaskSid, UninstallTaskName: String;
   HadPriorCache, HadPriorOwner, SourceIsCache, PostInstallFailed,
-    TaskOutcomeUncertain, PreserveMachineStartup, PawnIONeedsRestart: Boolean;
+    TaskOutcomeUncertain, PreserveMachineStartup, PawnIONeedsRestart,
+    LegacyCurrentUserRepair: Boolean;
 
 procedure AddScriptLine(var Script: String; const Line: String);
 begin
@@ -256,6 +266,31 @@ begin
   for J := 1 to Backslashes * 2 do
     Result := Result + '\';
   Result := Result + '"';
+end;
+
+function PowerShellHex(const Value: String): String;
+var
+  I, WordValue: Integer;
+begin
+  Result := '';
+  for I := 1 to Length(Value) do begin
+    WordValue := Ord(Value[I]);
+    Result := Result + Copy(HexDigits, (WordValue shr 12) + 1, 1) +
+      Copy(HexDigits, ((WordValue shr 8) and $f) + 1, 1) +
+      Copy(HexDigits, ((WordValue shr 4) and $f) + 1, 1) +
+      Copy(HexDigits, (WordValue and $f) + 1, 1);
+  end;
+end;
+
+function HasSetupSwitch(const Name: String): Boolean;
+var
+  I: Integer;
+begin
+  Result := True;
+  for I := 1 to ParamCount do
+    if CompareText(ParamStr(I), Name) = 0 then
+      Exit;
+  Result := False;
 end;
 
 function IsSidValue(const Value: String): Boolean;
@@ -312,13 +347,36 @@ begin
   end;
 end;
 
-function ReadSetupOwnerSid(var Sid: String): Boolean;
+function ReadTokenSid(Token, InfoClass: Cardinal; var Sid: String): Boolean;
 var
-  Process, Token, Text: Cardinal;
-  Pid, AfterPid, Required: Cardinal;
-  Window: HWND;
+  Text, Required: Cardinal;
   Count: Integer;
   User: TTokenUserBuffer;
+begin
+  Result := False;
+  Sid := '';
+  if not GetTokenInformation(Token, InfoClass, User, SizeOf(User), Required) or
+      not ConvertSidToStringSid(User.Sid, Text) then
+    Exit;
+  try
+    Count := SidStringLength(Text);
+    if (Count < 7) or (Count > 184) then
+      Exit;
+    SetLength(Sid, Count + 1);
+    if CopySidString(Sid, Text, Count + 1) = 0 then
+      Exit;
+    SetLength(Sid, Count);
+    Result := IsSidValue(Sid);
+  finally
+    LocalFree(Text);
+  end;
+end;
+
+function ReadSetupOwnerSid(var Sid: String): Boolean;
+var
+  Process, Token, Pid, AfterPid: Cardinal;
+  Window: HWND;
+  Integrity: String;
 begin
   Result := False;
   Sid := '';
@@ -336,24 +394,13 @@ begin
     if not OpenOwnerToken(Process, Token) then
       Exit;
     try
-      if not GetTokenInformation(Token, 1, User, SizeOf(User), Required) or
-          not ConvertSidToStringSid(User.Sid, Text) then
+      if LegacyCurrentUserRepair and
+          (not ReadTokenSid(Token, 25, Integrity) or (Integrity <> 'S-1-16-8192')) then
         Exit;
-      try
-        Count := SidStringLength(Text);
-        if (Count < 7) or (Count > 184) then
-          Exit;
-        SetLength(Sid, Count + 1);
-        if CopySidString(Sid, Text, Count + 1) = 0 then
-          Exit;
-        SetLength(Sid, Count);
-        Result := IsSidValue(Sid);
-        if IsAdmin then
-          Result := Result and (GetShellWindow = Window) and
-            (GetWindowThreadProcessId(Window, AfterPid) <> 0) and (AfterPid = Pid);
-      finally
-        LocalFree(Text);
-      end;
+      Result := ReadTokenSid(Token, 1, Sid);
+      if IsAdmin then
+        Result := Result and (GetShellWindow = Window) and
+          (GetWindowThreadProcessId(Window, AfterPid) <> 0) and (AfterPid = Pid);
     finally
       CloseHandle(Token);
     end;
@@ -365,7 +412,131 @@ end;
 
 function ScopeRoot: Integer;
 begin
-  Result := HKLM64;
+  if LegacyCurrentUserRepair then
+    Result := HKCU64
+  else
+    Result := HKLM64;
+end;
+
+function ReadRegisteredInstallDir(Root: Integer; var InstallDir: String): Boolean;
+var
+  DisplayName: String;
+begin
+  InstallDir := '';
+  Result := RegQueryStringValue(Root, UninstallKey, 'DisplayName', DisplayName) and
+    ((CompareText(DisplayName, '{#AppName}') = 0) or
+     (CompareText(Copy(DisplayName, 1, Length('{#AppName} ')), '{#AppName} ') = 0)) and
+    RegQueryStringValue(Root, UninstallKey, 'InstallLocation', InstallDir) and
+    (Trim(InstallDir) <> '');
+end;
+
+function GetDefaultDirName(const Param: String): String;
+var
+  RegisteredDir: String;
+begin
+  if (IsAdminInstallMode and ReadRegisteredInstallDir(HKLM64, RegisteredDir)) or
+      (not IsAdminInstallMode and ReadRegisteredInstallDir(HKCU64, RegisteredDir)) then
+    Result := RegisteredDir
+  else
+    Result := ExpandConstant('{autopf}\LCDSirPlus');
+end;
+
+function LockApprovalDirectories(const Folder: String; var Handles: TApprovalHandles): Boolean;
+var
+  Directories: TArrayOfString;
+  Path, Parent, Drive: String;
+  I: Integer;
+  Handle, Attributes: Cardinal;
+begin
+  Result := False;
+  Path := RemoveBackslashUnlessRoot(ExpandFileName(Folder));
+  Drive := ExtractFileDrive(Path);
+  if (Length(Drive) <> 2) or (Copy(Drive, 2, 1) <> ':') or
+      (CompareText(Drive, ExtractFileDrive(ExpandConstant('{localappdata}'))) <> 0) then
+    Exit;
+  while CompareText(Path, AddBackslash(Drive)) <> 0 do begin
+    SetArrayLength(Directories, GetArrayLength(Directories) + 1);
+    Directories[GetArrayLength(Directories) - 1] := Path;
+    Parent := ExtractFileDir(Path);
+    if (Parent = '') or (CompareText(Parent, Path) = 0) then
+      Exit;
+    Path := Parent;
+  end;
+  for I := GetArrayLength(Directories) - 1 downto 0 do begin
+    { Keep each resolved ancestor in place, and open junctions themselves. }
+    Handle := OpenApprovalImage(Directories[I], $80, 1, 0, 3, $02200000, 0);
+    if Handle = $FFFFFFFF then
+      Exit;
+    SetArrayLength(Handles, GetArrayLength(Handles) + 1);
+    Handles[GetArrayLength(Handles) - 1] := Handle;
+    Attributes := ApprovalImageAttributes(Directories[I]);
+    if (Attributes = $FFFFFFFF) or ((Attributes and $400) <> 0) or
+        ((Attributes and $10) = 0) then
+      Exit;
+  end;
+  Result := True;
+end;
+
+function ApproveCurrentUserRepair: Boolean;
+var
+  ApprovalImage: String;
+  DirectoryHandles: TApprovalHandles;
+  Handle, Attributes: Cardinal;
+  ApprovalExitCode, I: Integer;
+begin
+  Result := False;
+  ExtractTemporaryFile('LCDSirPlus.exe');
+  ApprovalImage := ExpandConstant('{tmp}\LCDSirPlus.exe');
+  try
+    if not LockApprovalDirectories(ExtractFileDir(ApprovalImage), DirectoryHandles) then
+      Exit;
+    { Retain a read-only handle without write or delete sharing until the child exits. }
+    Handle := OpenApprovalImage(ApprovalImage, $80000000, 1, 0, 3, $00200000, 0);
+    if Handle = $FFFFFFFF then
+      Exit;
+    try
+      Attributes := ApprovalImageAttributes(ApprovalImage);
+      if (Attributes = $FFFFFFFF) or ((Attributes and $400) <> 0) or
+          (CompareText(GetSHA256OfFile(ApprovalImage), '{#ApprovalImageHash}') <> 0) then
+        Exit;
+      Result := ShellExec('runas', ApprovalImage, '--approve-current-user-repair',
+        ExpandConstant('{sys}'), SW_HIDE, ewWaitUntilTerminated, ApprovalExitCode) and
+        (ApprovalExitCode = 0);
+    finally
+      CloseHandle(Handle);
+    end;
+  finally
+    for I := GetArrayLength(DirectoryHandles) - 1 downto 0 do
+      CloseHandle(DirectoryHandles[I]);
+  end;
+end;
+
+function InitializeSetup: Boolean;
+var
+  LegacyDir: String;
+begin
+  LegacyCurrentUserRepair := not IsAdminInstallMode;
+  if LegacyCurrentUserRepair then begin
+    if not HasSetupSwitch('/CURRENTUSER') or HasSetupSwitch('/ALLUSERS') or IsAdmin or
+        not ReadSetupOwnerSid(CurrentUserSid) or
+        not ReadRegisteredInstallDir(HKCU64, LegacyDir) then begin
+      SuppressibleMsgBox('Current-user setup can only repair a registered per-user copy from that account''s normal desktop.',
+        mbError, MB_OK, IDOK);
+      Result := False;
+      Exit;
+    end;
+    PreviousInstallDir := LegacyDir;
+    if not ApproveCurrentUserRepair then begin
+      Result := False;
+      Exit;
+    end;
+  end;
+  Result := True;
+end;
+
+function ShouldSkipPage(PageID: Integer): Boolean;
+begin
+  Result := LegacyCurrentUserRepair and (PageID = wpSelectTasks);
 end;
 
 function GetOwnerBinding(const Param: String): String;
@@ -402,6 +573,8 @@ end;
 function GetModifyPath(const Param: String): String;
 begin
   Result := '"' + ExpandConstant('{app}\installer\LCDSirPlus-Setup.exe') + '"';
+  if LegacyCurrentUserRepair then
+    Result := Result + ' /CURRENTUSER';
 end;
 
 function OwnerMetadataPath(const InstallDir: String): String;
@@ -464,13 +637,17 @@ end;
 
 function TrustedMachineInstallFolder(const AppDir: String): Boolean;
 var
-  Code: String;
+  Code, RegisteredDir: String;
   ExitCode: Integer;
 begin
   Result := False;
   if CompareText(RemoveBackslashUnlessRoot(ExpandFileName(AppDir)),
-      ExpandConstant('{commonpf64}\LCDSirPlus')) <> 0 then
-    Exit;
+      ExpandConstant('{commonpf64}\LCDSirPlus')) <> 0 then begin
+    if not ReadRegisteredInstallDir(HKLM64, RegisteredDir) or
+        (CompareText(RemoveBackslashUnlessRoot(ExpandFileName(AppDir)),
+          RemoveBackslashUnlessRoot(ExpandFileName(RegisteredDir))) <> 0) then
+      Exit;
+  end;
   { The command is static and resolves the machine Program Files directory
     itself. Never run maintenance code from a folder a standard user can edit. }
   Code :=
@@ -494,13 +671,69 @@ begin
     'if ([int]$ace.FileSystemRights -band $mask) { throw ''untrusted write access'' } } };' +
     'Assert-Protected (Get-Item -LiteralPath $drive -Force) 0x500d0150 $true;' +
     'Assert-Protected (Get-Item -LiteralPath $pf -Force) 0x500d0156 $false;' +
-    '$app=Join-Path $pf ''LCDSirPlus'';' +
-    'try { $item=Get-Item -LiteralPath $app -Force } catch [Management.Automation.ItemNotFoundException] { exit 0 };' +
-    'if (-not $item.PSIsContainer) { exit 1 };' +
-    '$todo=[Collections.Generic.Stack[IO.FileSystemInfo]]::new(); $todo.Push($item); $count=0;' +
+    '$hex=''' + PowerShellHex(RemoveBackslashUnlessRoot(ExpandFileName(AppDir))) + ''';' +
+    '$bytes=New-Object byte[] ($hex.Length / 2);' +
+    'for ($i=0; $i -lt $bytes.Length; $i++) { $bytes[$i]=[Convert]::ToByte($hex.Substring($i * 2, 2), 16) };' +
+    '$app=[IO.Path]::GetFullPath([Text.Encoding]::BigEndianUnicode.GetString($bytes));' +
+    '$prefix=$pf.TrimEnd([char]92) + [char]92;' +
+    'if (-not $app.StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase)) { exit 1 };' +
+    '$cursor=[IO.DirectoryInfo]::new($pf);' +
+    'foreach ($part in $app.Substring($prefix.Length).Split([char]92)) {' +
+    '$cursor=[IO.DirectoryInfo]::new([IO.Path]::Combine($cursor.FullName,$part));' +
+    'try { $attrs=[IO.File]::GetAttributes($cursor.FullName) } ' +
+    'catch [IO.FileNotFoundException] { exit 0 } catch [IO.DirectoryNotFoundException] { exit 0 };' +
+    'if (-not ($attrs -band [IO.FileAttributes]::Directory)) { exit 1 };' +
+    'Assert-Protected $cursor 0x500d0156 $false };' +
+    '$todo=[Collections.Generic.Stack[IO.FileSystemInfo]]::new(); $todo.Push($cursor); $count=0;' +
     'while ($todo.Count) {' +
     '$item=$todo.Pop(); if ((++$count) -gt 256) { exit 1 };' +
     'Assert-Protected $item 0x500d0156 $false;' +
+    'if (-not $item.PSIsContainer -and $item.LinkType -eq ''HardLink'') { exit 1 };' +
+    'if ($item.PSIsContainer) { Get-ChildItem -LiteralPath $item.FullName -Force | Select-Object -First 257 | ' +
+    'ForEach-Object { $todo.Push($_) } } }; exit 0 } catch { exit 1 }';
+  Result := Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+    '-NoProfile -NonInteractive -Command ' + QuoteWindowsArg(Code),
+    ExpandConstant('{sys}'), SW_HIDE, ewWaitUntilTerminated, ExitCode) and (ExitCode = 0);
+end;
+
+function TrustedCurrentUserInstallFolder(const AppDir, UserSid: String): Boolean;
+var
+  Code: String;
+  ExitCode: Integer;
+begin
+  Result := False;
+  Code :=
+    '$ErrorActionPreference=''Stop''; try {' +
+    '$env:PSModulePath=[IO.Path]::Combine($PSHOME,''Modules'');' +
+    '$hexPath=''' + PowerShellHex(RemoveBackslashUnlessRoot(ExpandFileName(AppDir))) + ''';' +
+    '$hexSid=''' + PowerShellHex(UserSid) + ''';' +
+    'function Decode($hex) { $bytes=New-Object byte[] ($hex.Length / 2); ' +
+    'for ($i=0; $i -lt $bytes.Length; $i++) { $bytes[$i]=[Convert]::ToByte($hex.Substring($i * 2, 2), 16) }; ' +
+    '[Text.Encoding]::BigEndianUnicode.GetString($bytes) };' +
+    '$app=Decode $hexPath; $expected=Decode $hexSid;' +
+    '$root=[Environment]::GetFolderPath(''LocalApplicationData'');' +
+    'if (-not $root -or ' +
+    '([IO.Path]::GetFullPath($app)).StartsWith($root.TrimEnd([char]92) + [char]92,[StringComparison]::OrdinalIgnoreCase) -eq $false) { exit 1 };' +
+    '$cursor=[IO.DirectoryInfo]::new($app); while (-not $cursor.Exists) { ' +
+    '$cursor=$cursor.Parent; if ($null -eq $cursor) { exit 1 } };' +
+    'function Assert-UserOwned($item) {' +
+    'if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw ''linked path'' };' +
+    '$trusted=@($expected,''S-1-5-18'',''S-1-5-32-544'');' +
+    '$acl=Get-Acl -LiteralPath $item.FullName; ' +
+    'if ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin $trusted -or ' +
+    '$null -eq ([Security.AccessControl.RawSecurityDescriptor]::new($acl.Sddl)).DiscretionaryAcl) { throw ''untrusted owner or ACL'' };' +
+    'foreach ($ace in $acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])) {' +
+    'if ($ace.AccessControlType -ne ''Allow'') { continue };' +
+    'if (($ace.PropagationFlags -band ''InheritOnly'') -and $ace.IdentityReference.Value -eq ''S-1-3-0'') { continue };' +
+    'if ($ace.IdentityReference.Value -notin $trusted -and ' +
+    '([int]$ace.FileSystemRights -band 0x500d0156)) { throw ''untrusted write access'' } } };' +
+    'if ([IO.File]::GetAttributes($root) -band [IO.FileAttributes]::ReparsePoint) { exit 1 };' +
+    'while ($cursor.FullName.TrimEnd([char]92) -ine $root.TrimEnd([char]92)) {' +
+    '$parent=$cursor.Parent; if ($null -eq $parent) { exit 1 }; Assert-UserOwned $cursor; $cursor=$parent };' +
+    'try { $item=Get-Item -LiteralPath $app -Force } catch [Management.Automation.ItemNotFoundException] { exit 1 };' +
+    'if (-not $item.PSIsContainer) { exit 1 };' +
+    '$todo=[Collections.Generic.Stack[IO.FileSystemInfo]]::new(); $todo.Push($item); $count=0;' +
+    'while ($todo.Count) { $item=$todo.Pop(); if ((++$count) -gt 256) { exit 1 }; Assert-UserOwned $item;' +
     'if (-not $item.PSIsContainer -and $item.LinkType -eq ''HardLink'') { exit 1 };' +
     'if ($item.PSIsContainer) { Get-ChildItem -LiteralPath $item.FullName -Force | Select-Object -First 257 | ' +
     'ForEach-Object { $todo.Push($_) } } }; exit 0 } catch { exit 1 }';
@@ -994,15 +1227,35 @@ begin
   Result := '';
   PreviousInstallDir := '';
   PreserveMachineStartup := False;
+  SameScopeExists := RegKeyExists(ScopeRoot, UninstallKey);
+  if SameScopeExists then begin
+    if not ReadRegisteredInstallDir(ScopeRoot, PreviousInstallDir) then begin
+      Result := 'Windows has an incomplete ''LCDSirPlus 0.3.0'' entry in Settings > Apps > Installed apps. ' +
+        'No installed files or startup task were changed. Uninstall ''LCDSirPlus 0.3.0'' from that screen, then run LCDSirPlus Setup again.';
+      Exit;
+    end;
+  end;
   AppDir := ExpandConstant('{app}');
-  if not TrustedMachineInstallFolder(AppDir) then begin
-    Result := 'All-users setup requires the protected LCDSirPlus folder directly under Program Files. ' +
+  if LegacyCurrentUserRepair then begin
+    if not SameScopeExists or
+        (CompareText(RemoveBackslashUnlessRoot(ExpandFileName(PreviousInstallDir)),
+          RemoveBackslashUnlessRoot(ExpandFileName(AppDir))) <> 0) or
+        not TrustedCurrentUserInstallFolder(AppDir, CurrentUserSid) then begin
+      Result := 'Setup could not verify the registered current-user installation folder. ' +
+        'No files, task, or registration were changed.';
+      Exit;
+    end;
+    PreserveMachineStartup := True;
+  end
+  else if not TrustedMachineInstallFolder(AppDir) then begin
+    Result := 'All-users setup requires the default folder or the registered protected folder under Program Files. ' +
       'No installed files or startup task were changed.';
     Exit;
   end;
-  if FileExists(AddBackslash(AppDir) + 'INSTALL-MANIFEST.txt') or
+  if (not LegacyCurrentUserRepair) and
+      (FileExists(AddBackslash(AppDir) + 'INSTALL-MANIFEST.txt') or
       FileExists(AddBackslash(AppDir) + 'Install.ps1') or
-      FileExists(AddBackslash(AppDir) + 'Uninstall.ps1') then begin
+      FileExists(AddBackslash(AppDir) + 'Uninstall.ps1')) then begin
     Result := 'A previous LCDSirPlus installation exists at ' + AppDir + '. ' +
       'No files or startup task were changed. Cancel setup and run powershell.exe -NoProfile -File "' +
       AddBackslash(AppDir) + 'Uninstall.ps1" -InstallRoot "' + AppDir +
@@ -1010,14 +1263,7 @@ begin
     Exit;
   end;
 
-  SameScopeExists := RegKeyExists(ScopeRoot, UninstallKey);
   if SameScopeExists then begin
-    if not RegQueryStringValue(ScopeRoot, UninstallKey, 'InstallLocation',
-        PreviousInstallDir) or (Trim(PreviousInstallDir) = '') then begin
-      Result := 'Windows has an incomplete ''LCDSirPlus 0.3.0'' entry in Settings > Apps > Installed apps. ' +
-        'No installed files or startup task were changed. Uninstall ''LCDSirPlus 0.3.0'' from that screen, then run LCDSirPlus Setup again.';
-      Exit;
-    end;
     if CompareText(RemoveBackslashUnlessRoot(ExpandFileName(PreviousInstallDir)),
         RemoveBackslashUnlessRoot(ExpandFileName(AppDir))) <> 0 then begin
       Result := 'To repair LCDSirPlus, use the existing installation folder: ' + PreviousInstallDir + '.';
@@ -1032,8 +1278,12 @@ begin
     else if not HasMetadata then
       SavedOwnerSid := '';
   end;
+  if LegacyCurrentUserRepair then
+    PreserveMachineStartup := True;
 
-  if not PreserveMachineStartup then begin
+  if LegacyCurrentUserRepair then
+    CurrentTaskName := ''
+  else if not PreserveMachineStartup then begin
     VerifiedUser := ReadSetupOwnerSid(CurrentUserSid);
     CurrentTaskName := '{#StartupTaskName}';
     if VerifiedUser and ((SavedOwnerSid = '') or
@@ -1053,7 +1303,7 @@ begin
     end;
   end;
 
-  if not SameScopeExists then begin
+  if (not LegacyCurrentUserRepair) and (not SameScopeExists) then begin
     if OriginalUserHasRegistration(QueryFailure) then begin
       Result := '''LCDSirPlus 0.3.0'' is already installed for this Windows account. ' +
         'That installation and its startup task were left unchanged. Uninstall ''LCDSirPlus 0.3.0'' from Settings > Apps > Installed apps, then run LCDSirPlus Setup again.';
@@ -1066,7 +1316,9 @@ begin
     end;
   end;
 
-  if PreserveMachineStartup then begin
+  if LegacyCurrentUserRepair then
+    Log('Repairing the registered current-user installation without machine registration, PawnIO, or task changes.')
+  else if PreserveMachineStartup then begin
     Log('Upgrading all-users program files without changing the saved startup task or owner records.');
     if RegQueryStringValue(HKLM64, UninstallKey, 'Inno Setup: Selected Tasks', PreviousTasks) then begin
       if Pos(',startup,', ',' + Lowercase(PreviousTasks) + ',') <> 0 then
@@ -1105,7 +1357,7 @@ begin
   else if not PreserveMachineStartup and HadPriorOwner and
       not CopyFile(OwnerPath, PriorOwnerCopy, False) then
     Result := 'Setup could not preserve the existing uninstall details before updating the ''LCDSirPlus startup task''. No startup task was changed. Close setup and retry.';
-  if Result = '' then
+  if (Result = '') and not LegacyCurrentUserRepair then
     Result := EnsurePawnIO;
 end;
 
@@ -1185,7 +1437,20 @@ begin
   PreviousInstallDir := '';
   UninstallTaskSid := '';
   UninstallTaskName := '';
-  if not TrustedMachineInstallFolder(ExpandConstant('{app}')) then begin
+  LegacyCurrentUserRepair := not IsAdminInstallMode;
+  if LegacyCurrentUserRepair then begin
+    if IsAdmin or not ReadRegisteredInstallDir(HKCU64, PreviousInstallDir) or
+        (CompareText(RemoveBackslashUnlessRoot(ExpandFileName(PreviousInstallDir)),
+          RemoveBackslashUnlessRoot(ExpandFileName(ExpandConstant('{app}')))) <> 0) or
+        not ReadSetupOwnerSid(CurrentUserSid) or
+        not TrustedCurrentUserInstallFolder(ExpandConstant('{app}'), CurrentUserSid) then begin
+      SuppressibleMsgBox('LCDSirPlus could not verify the registered current-user installation folder. The startup task and installed files were left unchanged.',
+        mbError, MB_OK, IDOK);
+      Result := False;
+      Exit;
+    end;
+  end
+  else if not TrustedMachineInstallFolder(ExpandConstant('{app}')) then begin
     SuppressibleMsgBox('LCDSirPlus could not verify the all-users installation folder. The startup task and installed files were left unchanged.',
       mbError, MB_OK, IDOK);
     Result := False;
