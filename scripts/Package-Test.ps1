@@ -265,7 +265,8 @@ function Test-InstallerStatic {
     $required = @(
         '#define AppId "{EEC8142F-9507-4D89-AF3F-D6BDD0804E5E}"',
         '#define UninstallKey "Software\Microsoft\Windows\CurrentVersion\Uninstall\{EEC8142F-9507-4D89-AF3F-D6BDD0804E5E}_is1"',
-        '#define StartupTaskPrefix "LCDSirPlus_EEC8142F-9507-4D89-AF3F-D6BDD0804E5E_Startup_"',
+        '#define StartupTaskName "LCDSirPlus"',
+        '#define LegacyStartupTaskPrefix "LCDSirPlus_EEC8142F-9507-4D89-AF3F-D6BDD0804E5E_Startup_"',
         '#define TaskIdentity "LCDSirPlus {EEC8142F-9507-4D89-AF3F-D6BDD0804E5E}"',
         '#define TaskDescription "LCDSirPlus interactive startup task"',
         '#define OwnerMetadataName "LCDSirPlus-Owner.txt"',
@@ -299,7 +300,7 @@ function Test-InstallerStatic {
         'Name: "{autoprograms}\LCDSirPlus\Security"; Filename: "{app}\SECURITY.md"; Tasks: startmenu',
         'ExecAsOriginalUser',
         'Const TaskNotFound = -2147024894',
-        'Function IsOwned(candidate)',
+        'Function IsOwned(candidate, allowUnmarked)',
         'candidate.Actions.Count <> 1',
         'candidate.Triggers.Count <> 1',
         'candidate.Principal.LogonType <> 3 Or candidate.Principal.RunLevel <> 0',
@@ -315,15 +316,18 @@ function Test-InstallerStatic {
         'PreviousPath',
         'function QuoteWindowsArg',
         'NUL, CR, and LF are not allowed in helper arguments.',
-        'If WScript.Arguments.Count <> 9 Then WScript.Quit 26',
+        'If WScript.Arguments.Count <> 11 Then WScript.Quit 26',
         'ExpectedPath = WScript.Arguments(1)',
         'ProductDescription = WScript.Arguments(7)',
-        'TaskPrefix = WScript.Arguments(8)',
+        'TaskName = WScript.Arguments(8)',
+        'TaskPrefix = WScript.Arguments(9)',
+        'LegacyPath = WScript.Arguments(10)',
         'RunTaskMutation(''verify-identity''',
         'function GetCustomSetupExitCode',
-        'RegisterTaskDefinition TaskName, definition, 6',
+        'RegisterTaskDefinition(TaskName, definition, 2, currentSid, Empty, 3)',
         'Function RestorePrior()',
-        'priorXml = existing.Xml',
+        'prior = Snapshot(TaskName, Not isUninstall)',
+        'legacyPrior = Snapshot(LegacyTaskName, False)',
         'function ReadOwnerMetadata',
         'function ReadOwnerBinding',
         'function WriteOwnerMetadata',
@@ -372,7 +376,8 @@ function Test-InstallerStatic {
     foreach ($text in @(
         "'installer\{#OwnerMetadataName}'",
         "Prefix := '{#OwnerMetadataHeader}' + #13#10",
-        "CompareText(TaskName, '{#StartupTaskPrefix}' + OwnerSid)",
+        "CompareText(TaskName, '{#StartupTaskName}')",
+        "CompareText(TaskName, '{#LegacyStartupTaskPrefix}' + OwnerSid)",
         "PendingPath := Destination + '.new'",
         'SaveStringToFile(PendingPath',
         'MoveFileEx(PendingPath, Destination',
@@ -418,6 +423,13 @@ function Test-InstallerStatic {
         }
     }
     $generatedTaskVbs = ($generatedTaskVbsLines -join "`r`n") + "`r`n"
+    $legacyCheck = $generatedTaskVbs.IndexOf('legacyPrior = Snapshot(LegacyTaskName, False)', [StringComparison]::Ordinal)
+    $plainDelete = $generatedTaskVbs.IndexOf('RemoveTask(TaskName, prior(0))', [StringComparison]::Ordinal)
+    $legacyDelete = $generatedTaskVbs.IndexOf('RemoveTask(LegacyTaskName, legacyPrior(0))', [StringComparison]::Ordinal)
+    $newTask = $generatedTaskVbs.IndexOf('RegisterTaskDefinition(TaskName, definition, 2,', [StringComparison]::Ordinal)
+    if ($legacyCheck -lt 0 -or $plainDelete -le $legacyCheck -or $legacyDelete -le $plainDelete -or $newTask -le $legacyDelete) {
+        throw 'setup must verify both task names and remove the owned tasks before creating the replacement'
+    }
     foreach ($dynamicLiteral in @(
         'LCDSirPlus interactive startup task',
         'LCDSirPlus {EEC8142F-9507-4D89-AF3F-D6BDD0804E5E}',
@@ -440,16 +452,17 @@ function Test-InstallerStatic {
     }
 
     $runTaskMutation = [regex]::Match($iss, '(?s)function RunTaskMutation.*?(?=function OriginalUserHasRegistration)').Value
-    if (@([regex]::Matches($runTaskMutation, 'QuoteWindowsArg\(')).Count -ne 10 -or
+    if (@([regex]::Matches($runTaskMutation, 'QuoteWindowsArg\(')).Count -ne 12 -or
         @([regex]::Matches($runTaskMutation, '(?:ExecAsOriginalUser|Exec)\([^;]+?Parameters,')).Count -ne 2) {
-        throw 'task helper does not quote the script and all nine dynamic arguments for both execution contexts'
+        throw 'task helper does not quote the script and all eleven dynamic arguments for both execution contexts'
     }
-    $cleanupNew = [regex]::Match($generatedTaskVbs, '(?s)Function CleanupNew\(\).*?End Function').Value
+    $removeTask = [regex]::Match($generatedTaskVbs, '(?s)Function RemoveTask\(.*?End Function').Value
     foreach ($text in @(
         'deleteError = Err.Number',
-        'queryError = Err.Number',
-        'CleanupNew = (deleteError = 0 And queryError = TaskNotFound)')) {
-        if ($cleanupNew.IndexOf($text, [StringComparison]::Ordinal) -lt 0) { throw "CleanupNew fault seam missing: $text" }
+        'queryError = ReadTask(name, task)',
+        'actualXml <> expectedXml',
+        'RemoveTask = (deleteError = 0 And queryError = TaskNotFound)')) {
+        if ($removeTask.IndexOf($text, [StringComparison]::Ordinal) -lt 0) { throw "task removal verification missing: $text" }
     }
     foreach ($fault in @(
         @{ Delete = 0; Query = -2147024894; Expected = $true },
@@ -457,7 +470,7 @@ function Test-InstallerStatic {
         @{ Delete = 0; Query = 0; Expected = $false },
         @{ Delete = 0; Query = -2147467259; Expected = $false })) {
         $actual = $fault.Delete -eq 0 -and $fault.Query -eq -2147024894
-        if ($actual -ne $fault.Expected) { throw 'CleanupNew delete/query fault seam truth table failed' }
+        if ($actual -ne $fault.Expected) { throw 'task removal delete/query fault seam truth table failed' }
     }
     $initializeUninstall = [regex]::Match($iss,
         '(?s)function InitializeUninstall: Boolean;.*?(?=procedure CurUninstallStepChanged)',
@@ -602,7 +615,8 @@ function Test-InstallerStatic {
 $innoUninstallSubkey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{EEC8142F-9507-4D89-AF3F-D6BDD0804E5E}_is1'
 $startupTaskPrefix = 'LCDSirPlus_EEC8142F-9507-4D89-AF3F-D6BDD0804E5E_Startup_'
 $currentUserSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-$startupTaskName = $startupTaskPrefix + $currentUserSid
+$startupTaskName = 'LCDSirPlus'
+$legacyStartupTaskName = $startupTaskPrefix + $currentUserSid
 $taskIdentity = 'LCDSirPlus {EEC8142F-9507-4D89-AF3F-D6BDD0804E5E}'
 $taskDescription = 'LCDSirPlus interactive startup task'
 
@@ -870,11 +884,9 @@ function Invoke-InstallerLifecycleQualification {
         throw 'qualification requires no existing LCDSirPlus registration in either scope'
     }
     if ($null -ne (Get-StartupTaskXml -AllowMissing)) { throw 'qualification requires the LCDSirPlus startup task name to be unused' }
-    $legacyTaskXml = Get-ScheduledTaskXmlText -Name '\LCDSirPlus' -AllowMissing
-    $legacyTaskHash = if ($null -eq $legacyTaskXml) { $null } else {
-        [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($legacyTaskXml))).ToLowerInvariant()
+    if ($null -ne (Get-ScheduledTaskXmlText -Name $legacyStartupTaskName -AllowMissing)) {
+        throw 'qualification requires the legacy startup task name to be unused'
     }
-    Write-Host "Legacy task before: present=$($null -ne $legacyTaskXml) sha256=$legacyTaskHash"
 
     $id = [Guid]::NewGuid().ToString('N')
     $userData = Join-Path $env:LOCALAPPDATA 'LCDSirPlus'
@@ -919,6 +931,8 @@ function Invoke-InstallerLifecycleQualification {
     $oppositeRoot = $null
     $oppositeRootCreated = $false
     $originalTaskXml = $null
+    $plainFixtureXml = $null
+    $legacyFixtureXml = $null
     $qualificationFailure = $null
     try {
         [IO.Directory]::CreateDirectory($sentinelDir) | Out-Null
@@ -984,9 +998,27 @@ function Invoke-InstallerLifecycleQualification {
         $taskRoot.DeleteTask($startupTaskName, 0)
         $foreignTaskCreated = $false
 
+        # Seed both names with disabled tasks; Setup should leave one enabled, owned task.
+        $definition.Settings.Enabled = $false
+        $definition.RegistrationInfo.Source = $taskIdentity
+        $definition.RegistrationInfo.Description = $taskDescription
+        $definition.Principal.UserId = $currentUserSid
+        $foreignTrigger.UserId = $currentUserSid
+        $foreignAction.Path = Join-Path $installRoot 'LCDSirPlus.exe'
+        $foreignAction.WorkingDirectory = $installRoot
+        $legacyFixtureXml = $taskRoot.RegisterTaskDefinition($legacyStartupTaskName, $definition, 2, $currentUserSid, $null, 3).Xml
+        $definition.RegistrationInfo.Source = ''
+        $definition.RegistrationInfo.Description = ''
+        $foreignAction.WorkingDirectory = ''
+        $plainFixtureXml = $taskRoot.RegisterTaskDefinition($startupTaskName, $definition, 2, $currentUserSid, $null, 3).Xml
+
         if ((Invoke-QualificationProcess $Setup (Add-QualificationLog $setupArguments $logRoot 'install') 'qualification install') -ne 0) { throw 'qualification install failed' }
         $registration = Get-UninstallRegistration -Machine:$Machine
         Assert-QualificationInstall -InstallRoot $installRoot -Setup $Setup -Registration $registration -ScopeSwitch $scopeSwitch -ExpectedIdentity $ExpectedIdentity -Machine:$Machine
+        if (-not $taskRoot.GetTask($startupTaskName).Enabled -or
+            $null -ne (Get-ScheduledTaskXmlText -Name $legacyStartupTaskName -AllowMissing)) {
+            throw 'setup did not replace both previous tasks with one enabled LCDSirPlus task'
+        }
         Assert-QualificationSentinel $sentinelPath $sentinelBytes $sentinelIdentity
         $originalTaskXml = $taskRoot.GetTask($startupTaskName).Xml
         $tamperedTask = [xml]$originalTaskXml
@@ -1157,10 +1189,21 @@ function Invoke-InstallerLifecycleQualification {
                     $source = Get-OnlyXmlNode $remainingTask "/*[local-name()='Task']/*[local-name()='RegistrationInfo']/*[local-name()='Source']" 'cleanup foreign task source'
                     if ($source.InnerText -cne 'LCDSirPlus qualification foreign fixture') { throw 'foreign fixture task ownership is uncertain' }
                 }
-                else { Assert-StartupTaskContract -InstallRoot $installRoot -ExpectedSid $currentUserSid }
+                elseif ($null -eq $plainFixtureXml -or (Get-ScheduledTaskXmlText -Name $startupTaskName) -cne $plainFixtureXml) {
+                    Assert-StartupTaskContract -InstallRoot $installRoot -ExpectedSid $currentUserSid
+                }
                 $service = New-Object -ComObject 'Schedule.Service'
                 $service.Connect()
                 $service.GetFolder('\').DeleteTask($startupTaskName, 0)
+            }
+        }
+        Invoke-BestEffortCleanup 'legacy scheduled task fixture' {
+            $remainingLegacy = Get-ScheduledTaskXmlText -Name $legacyStartupTaskName -AllowMissing
+            if ($null -ne $remainingLegacy) {
+                if ($null -eq $legacyFixtureXml -or $remainingLegacy -cne $legacyFixtureXml) { throw 'legacy fixture ownership is uncertain' }
+                $service = New-Object -ComObject 'Schedule.Service'
+                $service.Connect()
+                $service.GetFolder('\').DeleteTask($legacyStartupTaskName, 0)
             }
         }
         Invoke-BestEffortCleanup 'qualification LocalAppData' {
@@ -1220,10 +1263,9 @@ function Invoke-InstallerLifecycleQualification {
             Assert-MetadataEqual $userDataBefore @(Get-UserDataMetadata $userData) 'pre-existing canonical user data'
         }
         elseif ([IO.Directory]::Exists($userData) -or [IO.File]::Exists($userData)) { throw 'harness-created canonical user-data root remains' }
-        $legacyAfter = Get-ScheduledTaskXmlText -Name '\LCDSirPlus' -AllowMissing
-        if (($null -eq $legacyTaskXml) -ne ($null -eq $legacyAfter) -or
-            ($null -ne $legacyTaskXml -and $legacyAfter -cne $legacyTaskXml)) { throw 'legacy LCDSirPlus task changed' }
-        Write-Host "Legacy task after: present=$($null -ne $legacyAfter) sha256=$legacyTaskHash"
+        if ($null -ne (Get-ScheduledTaskXmlText -Name $legacyStartupTaskName -AllowMissing)) {
+            throw 'legacy LCDSirPlus task fixture was not removed'
+        }
         Write-Host "User-data metadata preserved: entries=$($userDataBefore.Count) preExistingRoot=$userDataExisted"
     }
     catch { $verificationFailure = $_ }
@@ -1241,7 +1283,8 @@ function Test-LifecycleCleanupStatic {
     $lifecycle = [regex]::Match($source, '(?s)function Invoke-InstallerLifecycleQualification.*?(?=function Test-LifecycleCleanupStatic)').Value
     if ([string]::IsNullOrWhiteSpace($lifecycle)) { throw 'lifecycle function could not be isolated' }
     foreach ($required in @(
-        "Get-ScheduledTaskXmlText -Name '\LCDSirPlus'",
+        'Get-ScheduledTaskXmlText -Name $legacyStartupTaskName -AllowMissing',
+        '$remainingLegacy -cne $legacyFixtureXml',
         "('.qualification-' + `$id)",
         'Assert-QualificationSentinel $sentinelPath $sentinelBytes $sentinelIdentity',
         'Assert-QualificationInstall -InstallRoot $installRoot -Setup $Setup',

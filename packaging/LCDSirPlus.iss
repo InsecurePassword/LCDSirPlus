@@ -34,7 +34,8 @@
 #define AppName "LCDSirPlus"
 #define AppVersion "0.3.0"
 #define AppId "{EEC8142F-9507-4D89-AF3F-D6BDD0804E5E}"
-#define StartupTaskPrefix "LCDSirPlus_EEC8142F-9507-4D89-AF3F-D6BDD0804E5E_Startup_"
+#define StartupTaskName "LCDSirPlus"
+#define LegacyStartupTaskPrefix "LCDSirPlus_EEC8142F-9507-4D89-AF3F-D6BDD0804E5E_Startup_"
 #define TaskIdentity "LCDSirPlus {EEC8142F-9507-4D89-AF3F-D6BDD0804E5E}"
 #define TaskDescription "LCDSirPlus interactive startup task"
 #define UninstallKey "Software\Microsoft\Windows\CurrentVersion\Uninstall\{EEC8142F-9507-4D89-AF3F-D6BDD0804E5E}_is1"
@@ -429,7 +430,8 @@ begin
       not IsSidValue(OwnerSid) then
     Exit;
   Result := (TaskName = '') or
-    (CompareText(TaskName, '{#StartupTaskPrefix}' + OwnerSid) = 0);
+    (CompareText(TaskName, '{#StartupTaskName}') = 0) or
+    (CompareText(TaskName, '{#LegacyStartupTaskPrefix}' + OwnerSid) = 0);
 end;
 
 function WriteOwnerMetadata(const OwnerSid, TaskName: String): Boolean;
@@ -505,10 +507,10 @@ begin
   Script := '';
   AddScriptLine(Script, 'Option Explicit');
   AddScriptLine(Script, 'Const TaskNotFound = -2147024894');
-  AddScriptLine(Script, 'Dim service, root, existing, definition, trigger, action, found, errorCode, fso, shell, whoami, sidText, sidPattern, csvSidPattern, sidMatch');
+  AddScriptLine(Script, 'Dim service, root, existing, definition, trigger, action, errorCode, fso, shell, whoami, sidText, sidPattern, csvSidPattern, sidMatch');
   AddScriptLine(Script, 'Dim Mode, ExpectedPath, PreviousPath, ExpectedSid, ExpectedTaskName, WhoamiPath, TaskName, ProductIdentity, ProductDescription, TaskPrefix, currentSid');
-  AddScriptLine(Script, 'Dim priorXml, priorUser, priorLogon, rollbackOk');
-  AddScriptLine(Script, 'If WScript.Arguments.Count <> 9 Then WScript.Quit 26');
+  AddScriptLine(Script, 'Dim LegacyPath, LegacyTaskName, isUninstall, prior, legacyPrior, created, createdXml, removed, rollbackOk');
+  AddScriptLine(Script, 'If WScript.Arguments.Count <> 11 Then WScript.Quit 26');
   AddScriptLine(Script, 'Mode = WScript.Arguments(0)');
   AddScriptLine(Script, 'ExpectedPath = WScript.Arguments(1)');
   AddScriptLine(Script, 'PreviousPath = WScript.Arguments(2)');
@@ -517,10 +519,13 @@ begin
   AddScriptLine(Script, 'WhoamiPath = WScript.Arguments(5)');
   AddScriptLine(Script, 'ProductIdentity = WScript.Arguments(6)');
   AddScriptLine(Script, 'ProductDescription = WScript.Arguments(7)');
-  AddScriptLine(Script, 'TaskPrefix = WScript.Arguments(8)');
+  AddScriptLine(Script, 'TaskName = WScript.Arguments(8)');
+  AddScriptLine(Script, 'TaskPrefix = WScript.Arguments(9)');
+  AddScriptLine(Script, 'LegacyPath = WScript.Arguments(10)');
   AddScriptLine(Script, 'Set sidPattern = New RegExp');
   AddScriptLine(Script, 'sidPattern.Pattern = "^S-1-[0-9]+(-[0-9]+)+$"');
-  AddScriptLine(Script, 'If Mode = "validate-uninstall" Or Mode = "uninstall-delete" Then');
+  AddScriptLine(Script, 'isUninstall = (Mode = "validate-uninstall" Or Mode = "uninstall-delete")');
+  AddScriptLine(Script, 'If isUninstall Then');
   AddScriptLine(Script, '  If ExpectedSid = "" Or ExpectedTaskName = "" Then WScript.Quit 25');
   AddScriptLine(Script, '  If Not sidPattern.Test(ExpectedSid) Then WScript.Quit 25');
   AddScriptLine(Script, '  currentSid = ExpectedSid');
@@ -535,11 +540,12 @@ begin
   AddScriptLine(Script, '  If sidMatch.Count <> 1 Then WScript.Quit 24');
   AddScriptLine(Script, '  currentSid = sidMatch(0).SubMatches(0)');
   AddScriptLine(Script, 'End If');
-  AddScriptLine(Script, 'TaskName = TaskPrefix & currentSid');
+  AddScriptLine(Script, 'LegacyTaskName = TaskPrefix & currentSid');
   AddScriptLine(Script, 'If ExpectedSid <> "" And Not SameText(ExpectedSid, currentSid) Then WScript.Quit 25');
-  AddScriptLine(Script, 'If ExpectedTaskName <> "" And Not SameText(ExpectedTaskName, TaskName) Then WScript.Quit 25');
+  AddScriptLine(Script, 'If Not SameText(ExpectedTaskName, TaskName) Then');
+  AddScriptLine(Script, '  If Not (isUninstall And SameText(ExpectedTaskName, LegacyTaskName)) Then WScript.Quit 25');
+  AddScriptLine(Script, 'End If');
   AddScriptLine(Script, 'ExpectedSid = currentSid');
-  AddScriptLine(Script, 'ExpectedTaskName = TaskName');
   AddScriptLine(Script, 'If Mode = "verify-identity" Then WScript.Quit 0');
   AddScriptLine(Script, 'Set fso = CreateObject("Scripting.FileSystemObject")');
   AddScriptLine(Script, 'Function SameText(LeftValue, RightValue)');
@@ -568,19 +574,30 @@ begin
   AddScriptLine(Script, '  Err.Clear');
   AddScriptLine(Script, '  On Error GoTo 0');
   AddScriptLine(Script, 'End Function');
-  AddScriptLine(Script, 'Function IsOwned(candidate)');
-  AddScriptLine(Script, '  Dim candidateAction, candidateTrigger, ownedPath, xml, principalNodes, triggerNodes');
+  AddScriptLine(Script, 'Function IsOwned(candidate, allowUnmarked)');
+  AddScriptLine(Script, '  Dim candidateAction, candidateTrigger, ownedPath, xml, principalNodes, triggerNodes, registered, taskSource, actionPath, workDir');
   AddScriptLine(Script, '  On Error Resume Next');
   AddScriptLine(Script, '  IsOwned = False');
-  AddScriptLine(Script, '  If Not SameText(candidate.RegistrationInfo.Source, ProductIdentity) Then Exit Function');
-  AddScriptLine(Script, '  If Not SameText(candidate.RegistrationInfo.Description, ProductDescription) Then Exit Function');
+  AddScriptLine(Script, '  taskSource = CStr(candidate.RegistrationInfo.Source)');
+  AddScriptLine(Script, '  registered = SameText(taskSource, ProductIdentity) And SameText(candidate.RegistrationInfo.Description, ProductDescription)');
+  AddScriptLine(Script, '  If Err.Number <> 0 Then Exit Function');
+  AddScriptLine(Script, '  If Not registered Then');
+  AddScriptLine(Script, '    If Not allowUnmarked Or taskSource <> "" Then Exit Function');
+  AddScriptLine(Script, '  End If');
   AddScriptLine(Script, '  If candidate.Actions.Count <> 1 Then Exit Function');
   AddScriptLine(Script, '  Set candidateAction = candidate.Actions.Item(1)');
   AddScriptLine(Script, '  If Err.Number <> 0 Or candidateAction.Type <> 0 Then Err.Clear: Exit Function');
   AddScriptLine(Script, '  If CStr(candidateAction.Arguments) <> "" Then Exit Function');
-  AddScriptLine(Script, '  ownedPath = SameText(candidateAction.Path, ExpectedPath) And SameText(candidateAction.WorkingDirectory, fso.GetParentFolderName(ExpectedPath))');
-  AddScriptLine(Script, '  If Not ownedPath And PreviousPath <> "" Then ownedPath = SameText(candidateAction.Path, PreviousPath) And SameText(candidateAction.WorkingDirectory, fso.GetParentFolderName(PreviousPath))');
+  AddScriptLine(Script, '  actionPath = CStr(candidateAction.Path)');
+  AddScriptLine(Script, '  workDir = CStr(candidateAction.WorkingDirectory)');
+  AddScriptLine(Script, '  If Err.Number <> 0 Then Exit Function');
+  AddScriptLine(Script, '  If Not registered And Left(actionPath, 1) = Chr(34) And Right(actionPath, 1) = Chr(34) Then actionPath = Mid(actionPath, 2, Len(actionPath) - 2)');
+  AddScriptLine(Script, '  ownedPath = SameText(actionPath, ExpectedPath) Or (PreviousPath <> "" And SameText(actionPath, PreviousPath))');
+  AddScriptLine(Script, '  If Not registered Then ownedPath = ownedPath Or SameText(actionPath, LegacyPath)');
   AddScriptLine(Script, '  If Not ownedPath Then Exit Function');
+  AddScriptLine(Script, '  If Not SameText(workDir, fso.GetParentFolderName(actionPath)) Then');
+  AddScriptLine(Script, '    If registered Or workDir <> "" Then Exit Function');
+  AddScriptLine(Script, '  End If');
   AddScriptLine(Script, '  If candidate.Triggers.Count <> 1 Then Exit Function');
   AddScriptLine(Script, '  Set candidateTrigger = candidate.Triggers.Item(1)');
   AddScriptLine(Script, '  If Err.Number <> 0 Or candidateTrigger.Type <> 9 Then Err.Clear: Exit Function');
@@ -591,76 +608,75 @@ begin
   AddScriptLine(Script, '  xml.setProperty "SelectionNamespaces", "xmlns:t=''http://schemas.microsoft.com/windows/2004/02/mit/task''"');
   AddScriptLine(Script, '  Set principalNodes = xml.selectNodes("/t:Task/t:Principals/t:Principal/t:UserId")');
   AddScriptLine(Script, '  Set triggerNodes = xml.selectNodes("/t:Task/t:Triggers/t:LogonTrigger/t:UserId")');
-  AddScriptLine(Script, '  If principalNodes.Length <> 1 Or triggerNodes.Length <> 1 Then Exit Function');
-  AddScriptLine(Script, '  If ExpectedSid = "" Or Not SameText(principalNodes.Item(0).Text, ExpectedSid) Then Exit Function');
-  AddScriptLine(Script, '  If Not SameText(ResolveAccountSid(triggerNodes.Item(0).Text), ExpectedSid) Then Exit Function');
+  AddScriptLine(Script, '  If principalNodes.Length <> 1 Then Exit Function');
+  AddScriptLine(Script, '  If Not SameText(ResolveAccountSid(principalNodes.Item(0).Text), ExpectedSid) Then Exit Function');
+  AddScriptLine(Script, '  If triggerNodes.Length = 1 Then');
+  AddScriptLine(Script, '    If Not SameText(ResolveAccountSid(triggerNodes.Item(0).Text), ExpectedSid) Then Exit Function');
+  AddScriptLine(Script, '  ElseIf registered Or triggerNodes.Length <> 0 Then');
+  AddScriptLine(Script, '    Exit Function');
+  AddScriptLine(Script, '  End If');
   AddScriptLine(Script, '  If Err.Number <> 0 Then Err.Clear: Exit Function');
   AddScriptLine(Script, '  IsOwned = True');
   AddScriptLine(Script, 'End Function');
-  AddScriptLine(Script, 'Function RestorePrior()');
-  AddScriptLine(Script, '  Dim restored, restoreError');
+  AddScriptLine(Script, 'Function ReadTask(name, ByRef task)');
   AddScriptLine(Script, '  On Error Resume Next');
-  AddScriptLine(Script, '  root.RegisterTask TaskName, priorXml, 6, priorUser, Empty, priorLogon');
-  AddScriptLine(Script, '  restoreError = Err.Number');
+  AddScriptLine(Script, '  Set task = root.GetTask(name)');
+  AddScriptLine(Script, '  ReadTask = Err.Number');
   AddScriptLine(Script, '  Err.Clear');
-  AddScriptLine(Script, '  Set restored = root.GetTask(TaskName)');
-  AddScriptLine(Script, '  If Err.Number <> 0 Then restoreError = Err.Number');
-  AddScriptLine(Script, '  Err.Clear');
-  AddScriptLine(Script, '  On Error GoTo 0');
-  AddScriptLine(Script, '  If restoreError <> 0 Then RestorePrior = False: Exit Function');
-  AddScriptLine(Script, '  RestorePrior = (CStr(restored.Xml) = CStr(priorXml))');
   AddScriptLine(Script, 'End Function');
-  AddScriptLine(Script, 'Function CleanupNew()');
-  AddScriptLine(Script, '  Dim created, cleanupError, deleteError, queryError');
+  AddScriptLine(Script, 'Function Snapshot(name, allowUnmarked)');
+  AddScriptLine(Script, '  Dim task, readError');
+  AddScriptLine(Script, '  readError = ReadTask(name, task)');
+  AddScriptLine(Script, '  If readError = TaskNotFound Then Snapshot = Array("", "", 3): Exit Function');
+  AddScriptLine(Script, '  If readError <> 0 Then WScript.Quit 20');
+  AddScriptLine(Script, '  If Not IsOwned(task.Definition, allowUnmarked) Then WScript.Quit 21');
+  AddScriptLine(Script, '  Snapshot = Array(CStr(task.Xml), task.Definition.Principal.UserId, task.Definition.Principal.LogonType)');
+  AddScriptLine(Script, 'End Function');
+  AddScriptLine(Script, 'Function RemoveTask(name, expectedXml)');
+  AddScriptLine(Script, '  Dim task, readError, deleteError, queryError, actualXml');
   AddScriptLine(Script, '  On Error Resume Next');
-  AddScriptLine(Script, '  Set created = root.GetTask(TaskName)');
-  AddScriptLine(Script, '  cleanupError = Err.Number');
-  AddScriptLine(Script, '  Err.Clear');
-  AddScriptLine(Script, '  On Error GoTo 0');
-  AddScriptLine(Script, '  If cleanupError = TaskNotFound Then CleanupNew = True: Exit Function');
-  AddScriptLine(Script, '  If cleanupError <> 0 Then CleanupNew = False: Exit Function');
-  AddScriptLine(Script, '  If Not IsOwned(created.Definition) Then CleanupNew = False: Exit Function');
-  AddScriptLine(Script, '  On Error Resume Next');
-  AddScriptLine(Script, '  root.DeleteTask TaskName, 0');
+  AddScriptLine(Script, '  RemoveTask = False');
+  AddScriptLine(Script, '  readError = ReadTask(name, task)');
+  AddScriptLine(Script, '  If readError = TaskNotFound Then RemoveTask = True: Exit Function');
+  AddScriptLine(Script, '  If readError <> 0 Or expectedXml = "" Then Exit Function');
+  AddScriptLine(Script, '  actualXml = CStr(task.Xml)');
+  AddScriptLine(Script, '  If Err.Number <> 0 Or actualXml <> expectedXml Then Exit Function');
+  AddScriptLine(Script, '  root.DeleteTask name, 0');
   AddScriptLine(Script, '  deleteError = Err.Number');
   AddScriptLine(Script, '  Err.Clear');
-  AddScriptLine(Script, '  Set created = root.GetTask(TaskName)');
-  AddScriptLine(Script, '  queryError = Err.Number');
-  AddScriptLine(Script, '  Err.Clear');
-  AddScriptLine(Script, '  On Error GoTo 0');
-  AddScriptLine(Script, '  CleanupNew = (deleteError = 0 And queryError = TaskNotFound)');
+  AddScriptLine(Script, '  queryError = ReadTask(name, task)');
+  AddScriptLine(Script, '  RemoveTask = (deleteError = 0 And queryError = TaskNotFound)');
+  AddScriptLine(Script, 'End Function');
+  AddScriptLine(Script, 'Function RestoreTask(name, saved)');
+  AddScriptLine(Script, '  Dim task, readError');
+  AddScriptLine(Script, '  On Error Resume Next');
+  AddScriptLine(Script, '  RestoreTask = False');
+  AddScriptLine(Script, '  readError = ReadTask(name, task)');
+  AddScriptLine(Script, '  If readError = TaskNotFound Then');
+  AddScriptLine(Script, '    If saved(0) = "" Then RestoreTask = True: Exit Function');
+  AddScriptLine(Script, '    root.RegisterTask name, saved(0), 2, saved(1), Empty, saved(2)');
+  AddScriptLine(Script, '    If Err.Number <> 0 Then Exit Function');
+  AddScriptLine(Script, '    readError = ReadTask(name, task)');
+  AddScriptLine(Script, '  End If');
+  AddScriptLine(Script, '  If readError <> 0 Then Exit Function');
+  AddScriptLine(Script, '  RestoreTask = (saved(0) <> "" And CStr(task.Xml) = saved(0))');
+  AddScriptLine(Script, '  If Err.Number <> 0 Then RestoreTask = False');
+  AddScriptLine(Script, 'End Function');
+  AddScriptLine(Script, 'Function RestorePrior()');
+  AddScriptLine(Script, '  Dim standardRestored, legacyRestored');
+  AddScriptLine(Script, '  standardRestored = True');
+  AddScriptLine(Script, '  If SameText(ExpectedTaskName, TaskName) Then standardRestored = RestoreTask(TaskName, prior)');
+  AddScriptLine(Script, '  legacyRestored = RestoreTask(LegacyTaskName, legacyPrior)');
+  AddScriptLine(Script, '  RestorePrior = standardRestored And legacyRestored');
   AddScriptLine(Script, 'End Function');
   AddScriptLine(Script, 'Set service = CreateObject("Schedule.Service")');
   AddScriptLine(Script, 'service.Connect');
   AddScriptLine(Script, 'Set root = service.GetFolder("\")');
   AddScriptLine(Script, 'If Err.Number <> 0 Then WScript.Quit 20');
-  AddScriptLine(Script, 'On Error Resume Next');
-  AddScriptLine(Script, 'Set existing = root.GetTask(TaskName)');
-  AddScriptLine(Script, 'errorCode = Err.Number');
-  AddScriptLine(Script, 'Err.Clear');
-  AddScriptLine(Script, 'On Error GoTo 0');
-  AddScriptLine(Script, 'If errorCode = 0 Then');
-  AddScriptLine(Script, '  found = True');
-  AddScriptLine(Script, 'ElseIf errorCode = TaskNotFound Then');
-  AddScriptLine(Script, '  found = False');
-  AddScriptLine(Script, 'Else');
-  AddScriptLine(Script, '  WScript.Quit 20');
-  AddScriptLine(Script, 'End If');
-  AddScriptLine(Script, 'If found Then');
-  AddScriptLine(Script, '  If Not IsOwned(existing.Definition) Then WScript.Quit 21');
-  AddScriptLine(Script, 'ElseIf Mode = "uninstall-delete" And ExpectedSid = "" Then');
-  AddScriptLine(Script, '  WScript.Quit 0');
-  AddScriptLine(Script, 'End If');
-  AddScriptLine(Script, 'If found Then');
-  AddScriptLine(Script, '  On Error Resume Next');
-  AddScriptLine(Script, '  priorXml = existing.Xml');
-  AddScriptLine(Script, '  priorUser = existing.Definition.Principal.UserId');
-  AddScriptLine(Script, '  priorLogon = existing.Definition.Principal.LogonType');
-  AddScriptLine(Script, '  errorCode = Err.Number');
-  AddScriptLine(Script, '  Err.Clear');
-  AddScriptLine(Script, '  On Error GoTo 0');
-  AddScriptLine(Script, '  If errorCode <> 0 Then WScript.Quit 20');
-  AddScriptLine(Script, 'End If');
+  AddScriptLine(Script, 'If SameText(ExpectedTaskName, TaskName) Then prior = Snapshot(TaskName, Not isUninstall)');
+  AddScriptLine(Script, 'legacyPrior = Snapshot(LegacyTaskName, False)');
+  AddScriptLine(Script, 'If Mode = "validate-setup" Or Mode = "validate-uninstall" Then WScript.Quit 0');
+  AddScriptLine(Script, 'If Mode <> "create" And Mode <> "setup-delete" And Mode <> "uninstall-delete" Then WScript.Quit 26');
   AddScriptLine(Script, 'If Mode = "create" Then');
   AddScriptLine(Script, '  Set definition = service.NewTask(0)');
   AddScriptLine(Script, '  definition.RegistrationInfo.Source = ProductIdentity');
@@ -679,48 +695,37 @@ begin
   AddScriptLine(Script, '  action.Path = ExpectedPath');
   AddScriptLine(Script, '  action.Arguments = ""');
   AddScriptLine(Script, '  action.WorkingDirectory = fso.GetParentFolderName(ExpectedPath)');
+  AddScriptLine(Script, 'End If');
+  AddScriptLine(Script, 'removed = True');
+  AddScriptLine(Script, 'If SameText(ExpectedTaskName, TaskName) Then removed = RemoveTask(TaskName, prior(0))');
+  AddScriptLine(Script, 'If removed Then removed = RemoveTask(LegacyTaskName, legacyPrior(0))');
+  AddScriptLine(Script, 'If Not removed Then');
+  AddScriptLine(Script, '  rollbackOk = RestorePrior()');
+  AddScriptLine(Script, '  If rollbackOk Then WScript.Quit 34 Else WScript.Quit 35');
+  AddScriptLine(Script, 'End If');
+  AddScriptLine(Script, 'If Mode = "create" Then');
   AddScriptLine(Script, '  On Error Resume Next');
-  AddScriptLine(Script, '  root.RegisterTaskDefinition TaskName, definition, 6, currentSid, Empty, 3');
+  AddScriptLine(Script, '  Set created = root.RegisterTaskDefinition(TaskName, definition, 2, currentSid, Empty, 3)');
   AddScriptLine(Script, '  errorCode = Err.Number');
   AddScriptLine(Script, '  Err.Clear');
   AddScriptLine(Script, '  On Error GoTo 0');
   AddScriptLine(Script, '  If errorCode <> 0 Then');
-  AddScriptLine(Script, '    If found Then rollbackOk = RestorePrior() Else rollbackOk = CleanupNew()');
+  AddScriptLine(Script, '    rollbackOk = RestorePrior()');
   AddScriptLine(Script, '    If rollbackOk Then WScript.Quit 30 Else WScript.Quit 31');
   AddScriptLine(Script, '  End If');
   AddScriptLine(Script, '  On Error Resume Next');
-  AddScriptLine(Script, '  Set existing = root.GetTask(TaskName)');
+  AddScriptLine(Script, '  createdXml = CStr(created.Xml)');
   AddScriptLine(Script, '  errorCode = Err.Number');
   AddScriptLine(Script, '  Err.Clear');
   AddScriptLine(Script, '  On Error GoTo 0');
   AddScriptLine(Script, '  PreviousPath = ""');
-  AddScriptLine(Script, '  If errorCode <> 0 Then');
-  AddScriptLine(Script, '    If found Then rollbackOk = RestorePrior() Else rollbackOk = CleanupNew()');
-  AddScriptLine(Script, '    If rollbackOk Then WScript.Quit 32 Else WScript.Quit 33');
+  AddScriptLine(Script, '  If errorCode = 0 Then errorCode = ReadTask(TaskName, existing)');
+  AddScriptLine(Script, '  If errorCode = 0 Then');
+  AddScriptLine(Script, '    If IsOwned(existing.Definition, False) Then WScript.Quit 0');
   AddScriptLine(Script, '  End If');
-  AddScriptLine(Script, '  If Not IsOwned(existing.Definition) Then');
-  AddScriptLine(Script, '    If found Then rollbackOk = RestorePrior() Else rollbackOk = CleanupNew()');
-  AddScriptLine(Script, '    If rollbackOk Then WScript.Quit 32 Else WScript.Quit 33');
-  AddScriptLine(Script, '  End If');
-  AddScriptLine(Script, 'ElseIf (Mode = "setup-delete" Or Mode = "uninstall-delete") And found Then');
-  AddScriptLine(Script, '  On Error Resume Next');
-  AddScriptLine(Script, '  root.DeleteTask TaskName, 0');
-  AddScriptLine(Script, '  errorCode = Err.Number');
-  AddScriptLine(Script, '  Err.Clear');
-  AddScriptLine(Script, '  On Error GoTo 0');
-  AddScriptLine(Script, '  If errorCode <> 0 Then');
-  AddScriptLine(Script, '    rollbackOk = RestorePrior()');
-  AddScriptLine(Script, '    If rollbackOk Then WScript.Quit 34 Else WScript.Quit 35');
-  AddScriptLine(Script, '  End If');
-  AddScriptLine(Script, '  On Error Resume Next');
-  AddScriptLine(Script, '  Set existing = root.GetTask(TaskName)');
-  AddScriptLine(Script, '  errorCode = Err.Number');
-  AddScriptLine(Script, '  Err.Clear');
-  AddScriptLine(Script, '  On Error GoTo 0');
-  AddScriptLine(Script, '  If errorCode <> TaskNotFound Then');
-  AddScriptLine(Script, '    rollbackOk = RestorePrior()');
-  AddScriptLine(Script, '    If rollbackOk Then WScript.Quit 36 Else WScript.Quit 37');
-  AddScriptLine(Script, '  End If');
+  AddScriptLine(Script, '  removed = RemoveTask(TaskName, createdXml)');
+  AddScriptLine(Script, '  rollbackOk = RestorePrior()');
+  AddScriptLine(Script, '  If removed And rollbackOk Then WScript.Quit 32 Else WScript.Quit 33');
   AddScriptLine(Script, 'End If');
   AddScriptLine(Script, 'WScript.Quit 0');
   Result := Script;
@@ -768,7 +773,9 @@ begin
       ' ' + QuoteWindowsArg(ExpectedName) + ' ' + QuoteWindowsArg(ExpandConstant('{sys}\whoami.exe')) +
       ' ' + QuoteWindowsArg('{#TaskIdentity}') +
       ' ' + QuoteWindowsArg('{#TaskDescription}') +
-      ' ' + QuoteWindowsArg('{#StartupTaskPrefix}');
+      ' ' + QuoteWindowsArg('{#StartupTaskName}') +
+      ' ' + QuoteWindowsArg('{#LegacyStartupTaskPrefix}') +
+      ' ' + QuoteWindowsArg(ExpandConstant('{commonpf64}\LCDSirPlus-0.3.0-win-x64-portable\LCDSirPlus.exe'));
     if AsOriginalUser then
       Result := ExecAsOriginalUser(ExpandConstant('{sys}\wscript.exe'),
         Parameters, ExpandConstant('{sys}'), SW_HIDE,
@@ -812,7 +819,7 @@ begin
     Result := False;
   end
   else if ResultCode = 30 then begin
-    Failure := 'Windows refused to update the task; the previous task was restored';
+    Failure := 'Windows refused to recreate the task; the previous task state was restored';
     Result := False;
   end
   else if ResultCode = 31 then begin
@@ -821,7 +828,7 @@ begin
     Result := False;
   end
   else if ResultCode = 32 then begin
-    Failure := 'Windows could not confirm the updated task; the previous task was restored';
+    Failure := 'Windows could not confirm the new task; the previous task state was restored';
     Result := False;
   end
   else if ResultCode = 33 then begin
@@ -830,21 +837,12 @@ begin
     Result := False;
   end
   else if ResultCode = 34 then begin
-    Failure := 'Windows refused to remove the verified task; the previous task was restored';
+    Failure := 'Windows could not remove the verified tasks; the previous task state was restored';
     Result := False;
   end
   else if ResultCode = 35 then begin
     TaskOutcomeUncertain := True;
-    Failure := 'Windows refused to remove the verified task, and setup could not restore the previous task';
-    Result := False;
-  end
-  else if ResultCode = 36 then begin
-    Failure := 'Windows could not confirm that the verified task was removed; the previous task was restored';
-    Result := False;
-  end
-  else if ResultCode = 37 then begin
-    TaskOutcomeUncertain := True;
-    Failure := 'Windows could not confirm that the verified task was removed, and setup could not restore the previous task';
+    Failure := 'Windows could not remove the verified tasks, and setup could not restore all previous tasks';
     Result := False;
   end
   else if ResultCode <> 0 then begin
@@ -986,7 +984,7 @@ begin
 
   if not PreserveMachineStartup then begin
     VerifiedUser := ReadSetupOwnerSid(CurrentUserSid);
-    CurrentTaskName := '{#StartupTaskPrefix}' + CurrentUserSid;
+    CurrentTaskName := '{#StartupTaskName}';
     if VerifiedUser and ((SavedOwnerSid = '') or
         (CompareText(SavedOwnerSid, CurrentUserSid) = 0)) then
       VerifiedUser := RunTaskMutation('verify-identity', CurrentUserSid, CurrentTaskName,
@@ -1131,11 +1129,12 @@ begin
   end;
   HasMetadata := ReadOwnerMetadata(ExpandConstant('{app}'), UninstallTaskSid, UninstallTaskName);
   HasOwner := ReadOwnerBinding(ScopeRoot, ExpandConstant('{app}'), OwnerSid);
-  if HasOwner and (not HasMetadata or (CompareText(UninstallTaskSid, OwnerSid) <> 0)) then begin
+  if HasOwner and not HasMetadata then begin
     UninstallTaskSid := OwnerSid;
-    UninstallTaskName := '{#StartupTaskPrefix}' + OwnerSid;
+    UninstallTaskName := '{#StartupTaskName}';
   end
-  else if not HasMetadata then begin
+  else if not HasMetadata or
+      (HasOwner and (CompareText(UninstallTaskSid, OwnerSid) <> 0)) then begin
     SuppressibleMsgBox('LCDSirPlus uninstall could not verify whether it created the ''LCDSirPlus startup task'' in Task Scheduler > Task Scheduler Library. The startup task, installed files, and personal settings were left unchanged. From the original Windows account, repair this installation with verified LCDSirPlus Setup and then retry uninstall. See the recovery section of the instruction manual.',
       mbError, MB_OK, IDOK);
     Result := False;

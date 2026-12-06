@@ -772,7 +772,9 @@ current-user registration. If both are present and setup asks, choose
 administrator can upgrade the protected shared files in place. If setup cannot
 verify the original startup-task owner as the account running setup, it leaves
 the saved ownership details and startup task unchanged, even if the task option
-is selected. Running the same setup repairs installed files. Setup does not move
+is selected. When the owner upgrades or repairs with startup selected, Setup
+replaces verified older tasks with one task named `LCDSirPlus`. Running the same
+setup repairs installed files. Setup does not move
 an existing installation. If setup reports a maintenance or startup-task error after copying
 files, correct the reported problem and run setup again in the same folder.
 Remove an opposite-scope installation owned by the
@@ -806,9 +808,9 @@ restore the record after verifying all three of these:
    `{EEC8142F-9507-4D89-AF3F-D6BDD0804E5E}_is1`).
 2. Trusted installation records identify the original Windows account. Use
    `whoami /user` from that account to confirm its SID.
-3. In the Task Scheduler Library, check the exact task
-   `LCDSirPlus_EEC8142F-9507-4D89-AF3F-D6BDD0804E5E_Startup_<SID>`. An owned task
-   must have exactly one trigger and one action: run at that account's sign-in
+3. In the Task Scheduler Library, check `LCDSirPlus`. Older installers used
+   `LCDSirPlus_EEC8142F-9507-4D89-AF3F-D6BDD0804E5E_Startup_<SID>` instead. An
+   owned task must have exactly one trigger and one action: run at that account's sign-in
    with ordinary privileges, start the registered `LCDSirPlus.exe` with no
    arguments, and use its installation folder as the working directory. In the
    task XML, confirm `Source` is `LCDSirPlus {EEC8142F-9507-4D89-AF3F-D6BDD0804E5E}`
