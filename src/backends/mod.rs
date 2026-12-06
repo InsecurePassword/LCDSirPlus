@@ -1059,8 +1059,13 @@ fn open_physical_with<T>(
     recover: impl FnOnce() -> Option<T>,
     open: impl FnOnce(BackendKind, Option<sdk::LCore>) -> Result<T, LossError>,
 ) -> Result<T, LossError> {
-    // Absence must be authoritative before auto may bypass the SDK circuit.
-    let owner = discover().map_err(|reason| LossError::new(LossCause::ProbeFail, reason))?;
+    // Explicit SDK delegates discovery to guarded recovery; auto needs
+    // authoritative absence before it may bypass the SDK circuit.
+    let owner = if circuit_open && kind == BackendKind::Sdk {
+        None
+    } else {
+        discover().map_err(|reason| LossError::new(LossCause::ProbeFail, reason))?
+    };
     // The circuit guards SDK calls, not HID arbitration after LCore exits.
     // SDK recovery retains its trust, quarantine and bounded-owner checks.
     if circuit_open && sdk_permits_ownership(kind) && (kind != BackendKind::Auto || owner.is_some())
@@ -2163,6 +2168,7 @@ mod tests {
                     kind,
                     true,
                     || {
+                        assert_ne!(kind, BackendKind::Sdk, "SDK recovery owns discovery");
                         Ok(present.then(|| sdk::LCore {
                             path: "synthetic".into(),
                             pid: 1,
@@ -2194,6 +2200,9 @@ mod tests {
                     assert_eq!(recovery_calls.get(), usize::from(kind != BackendKind::Hid));
                 }
             }
+            if kind == BackendKind::Sdk {
+                continue;
+            }
             let result: Result<(), _> = open_physical_with(
                 kind,
                 true,
@@ -2203,6 +2212,18 @@ mod tests {
             );
             assert_eq!(result.unwrap_err().cause, LossCause::ProbeFail);
         }
+    }
+
+    #[test]
+    fn explicit_sdk_open_circuit_skips_census_when_guarded_recovery_refuses() {
+        let result: Result<(), _> = open_physical_with(
+            BackendKind::Sdk,
+            true,
+            || panic!("explicit SDK must not perform a preliminary census"),
+            || None,
+            |_, _| panic!("refused recovery must not start a normal open"),
+        );
+        assert_eq!(result.unwrap_err().cause, LossCause::CircuitOpen);
     }
 
     #[test]
