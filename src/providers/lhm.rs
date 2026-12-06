@@ -539,13 +539,14 @@ impl LocalSampler {
         &mut self,
         overrides: &std::collections::BTreeMap<String, String>,
         selectors: &ExtendedSelectors,
+        shutdown: &AtomicBool,
     ) -> Result<(ExtendedSample, SystemTime), String> {
         if let Some((after, _, error)) = &self.retry {
             if Instant::now() < *after {
                 return Err(error.clone());
             }
         }
-        let result = self.read(overrides, selectors);
+        let result = self.read(overrides, selectors, shutdown);
         if let Err(error) = &result {
             crate::log_debug!("{error}");
             self.session = None;
@@ -566,6 +567,7 @@ impl LocalSampler {
         &mut self,
         overrides: &std::collections::BTreeMap<String, String>,
         selectors: &ExtendedSelectors,
+        shutdown: &AtomicBool,
     ) -> Result<(ExtendedSample, SystemTime), String> {
         let gpu = !self.native_gpu_current.load(Ordering::Relaxed)
             || !selectors.gpu_board_power.is_empty();
@@ -597,16 +599,31 @@ impl LocalSampler {
             .as_mut()
             .expect("piped stdin")
             .write_all(&[1]);
-        let bytes = session
-            .responses
-            .recv_timeout(Duration::from_secs(2))
-            .map_err(|_| {
-                if sent.is_ok() {
-                    "LHM local helper did not reply"
+        // Opening the hardware can exceed a regular polling deadline on the first request.
+        let deadline = Instant::now() + Duration::from_secs(if starting { 5 } else { 2 });
+        let bytes = loop {
+            if shutdown.load(Ordering::Relaxed) {
+                return Err("LHM local sampling cancelled".into());
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(if sent.is_ok() {
+                    "LHM local helper did not reply".into()
                 } else {
-                    "LHM local helper stopped"
+                    "LHM local helper stopped".into()
+                });
+            }
+            match session
+                .responses
+                .recv_timeout(remaining.min(Duration::from_millis(100)))
+            {
+                Ok(bytes) => break bytes,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err("LHM local helper stopped".into());
                 }
-            })?;
+            }
+        };
         let result = select_local_payload(&bytes, overrides, selectors)?;
         if starting {
             crate::log_debug!(

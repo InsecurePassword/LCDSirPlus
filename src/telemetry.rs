@@ -1789,7 +1789,9 @@ fn spawn_lhm(
                             if matches!(&remote, Ok(Some(_))) {
                                 local.reset();
                             }
-                            lhm_fallback(remote, || local.sample(&cfg.lhm_sensors, &selectors))
+                            lhm_fallback(remote, || {
+                                local.sample(&cfg.lhm_sensors, &selectors, &shutdown)
+                            })
                         } else {
                             remote.map(|sample| sample.expect("HTTP-only test sampler"))
                         };
