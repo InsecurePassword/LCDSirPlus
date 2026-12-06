@@ -183,7 +183,8 @@ try {
     try {
         Write-Host '== assemble explicit package trees ==' -ForegroundColor Cyan
         $trackedZip = Join-Path $work 'tracked.zip'
-        git archive --format=zip --output=$trackedZip $head
+        # Keep committed blob bytes even when the build machine checks out CRLF.
+        git -c core.autocrlf=false -c core.eol=lf archive --format=zip --output=$trackedZip $head
         if ($LASTEXITCODE -ne 0) { throw 'git archive failed' }
         [IO.Directory]::CreateDirectory($sourceRoot) | Out-Null
         Expand-Archive -LiteralPath $trackedZip -DestinationPath $sourceRoot
