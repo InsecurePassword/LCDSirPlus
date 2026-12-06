@@ -952,30 +952,36 @@ begin
     RegKeyExists(HKLM32, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\PawnIO');
 end;
 
-procedure FinishSetup;
+function EnsurePawnIO: String;
 var
   Installer: String;
   ExitCode: Integer;
 begin
-  if PawnIOInstalled then
-    Log('PawnIO already detected; leaving the existing installation unchanged.')
-  else begin
+  Result := '';
+  if PawnIOInstalled then begin
+    Log('PawnIO already detected; leaving the existing installation unchanged.');
+    Exit;
+  end;
+  try
     ExtractTemporaryFile('{#PawnIOSetup}');
     Installer := ExpandConstant('{tmp}\{#PawnIOSetup}');
-    if CompareText(GetSHA256OfFile(Installer), '{#PawnIOHash}') <> 0 then
-      RaiseException('LCDSirPlus files were installed, but the bundled PawnIO installer failed verification.');
-    if not PawnIOInstalled then begin
-      Log('PawnIO was not detected; running the bundled signed installer.');
-      if not Exec(Installer, '-install -silent', ExpandConstant('{tmp}'),
-          SW_HIDE, ewWaitUntilTerminated, ExitCode) then
-        RaiseException('LCDSirPlus files were installed, but Windows could not start the PawnIO installer.');
-      if ExitCode = 3010 then
-        PawnIONeedsRestart := True
-      else if (ExitCode <> 0) or not PawnIOInstalled then
-        RaiseException(Format('LCDSirPlus files were installed, but PawnIO installation could not be confirmed (exit code %d).', [ExitCode]));
+    if CompareText(GetSHA256OfFile(Installer), '{#PawnIOHash}') <> 0 then begin
+      Result := 'Setup refused to run the bundled PawnIO installer because verification failed.';
+      Exit;
     end;
+    if PawnIOInstalled then
+      Exit;
+    Log('PawnIO was not detected; running the bundled signed installer.');
+    if not Exec(Installer, '-install -silent', ExpandConstant('{tmp}'),
+        SW_HIDE, ewWaitUntilTerminated, ExitCode) then
+      Result := 'Windows could not start the bundled PawnIO installer.'
+    else if ExitCode = 3010 then
+      PawnIONeedsRestart := True
+    else if (ExitCode <> 0) or not PawnIOInstalled then
+      Result := Format('Setup could not confirm PawnIO installation (exit code %d).', [ExitCode]);
+  except
+    Result := 'Setup could not prepare the bundled PawnIO installer: ' + GetExceptionMessage;
   end;
-  PostInstallFailed := False;
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
@@ -1098,6 +1104,8 @@ begin
   else if not PreserveMachineStartup and HadPriorOwner and
       not CopyFile(OwnerPath, PriorOwnerCopy, False) then
     Result := 'Setup could not preserve the existing uninstall details before updating the ''LCDSirPlus startup task''. No startup task was changed. Close setup and retry.';
+  if Result = '' then
+    Result := EnsurePawnIO;
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
@@ -1130,7 +1138,7 @@ begin
   end;
 
   if PreserveMachineStartup then begin
-    FinishSetup;
+    PostInstallFailed := False;
     Exit;
   end;
 
@@ -1158,7 +1166,7 @@ begin
       not WriteOwnerMetadata(CurrentUserSid, '') then begin
     RaiseException('Setup removed the LCDSirPlus startup task but could not finish updating the uninstall details. Retry setup.');
   end;
-  FinishSetup;
+  PostInstallFailed := False;
 end;
 
 function GetCustomSetupExitCode: Integer;

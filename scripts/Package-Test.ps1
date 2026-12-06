@@ -494,7 +494,7 @@ function Test-InstallerStatic {
     $directoryCheck = $prepareToInstall.IndexOf('RemoveBackslashUnlessRoot(ExpandFileName(PreviousInstallDir))', [StringComparison]::Ordinal)
     if ($directoryCheck -lt 0 -or $sameScope -lt $directoryCheck -or
         $postInstall.IndexOf('PostInstallFailed := True;', [StringComparison]::Ordinal) -lt 0 -or
-        $postInstall.IndexOf('FinishSetup;', [StringComparison]::Ordinal) -lt 0 -or
+        $postInstall.IndexOf('PostInstallFailed := False;', [StringComparison]::Ordinal) -lt 0 -or
         $postInstall.Contains('The previous task and maintenance files were restored')) {
         throw 'installer must refuse relocation and report post-install task and file failures separately'
     }
@@ -545,13 +545,14 @@ function Test-InstallerStatic {
     $pawnIO = Get-PawnIOManifest
     $prerequisite = "prerequisites/$($pawnIO.file)"
     $pawnFile = 'Source: "{#PayloadRoot}\prerequisites\{#PawnIOSetup}"; Flags: dontcopy noencryption notimestamp'
-    $pawnSetup = [regex]::Match($iss, '(?s)procedure FinishSetup;.*?(?=function PrepareToInstall)').Value
+    $pawnSetup = [regex]::Match($iss, '(?s)function EnsurePawnIO: String;.*?(?=function PrepareToInstall)').Value
     if ($iss -cnotmatch ('(?m)^#define PawnIOSetup "' + [regex]::Escape($pawnIO.file) + '"\r?$') -or
         $iss -cnotmatch ('(?m)^#define PawnIOHash "' + $pawnIO.sha256 + '"\r?$') -or
         $iss.IndexOf($pawnFile, [StringComparison]::Ordinal) -lt 0 -or
-        $pawnSetup -notmatch '(?s)if PawnIOInstalled then.*?else begin\s+ExtractTemporaryFile' -or
-        $pawnSetup -notmatch "(?s)GetSHA256OfFile\(Installer\).*?if not PawnIOInstalled then begin.*?Exec\(Installer, '-install -silent'.*?ExitCode = 3010.*?PawnIONeedsRestart := True" -or
-        $pawnSetup -notmatch '(?s)PawnIONeedsRestart := True.*?else if \(ExitCode <> 0\) or not PawnIOInstalled then\s+RaiseException.*?PostInstallFailed := False' -or
+        $prepareToInstall -notmatch 'if Result = '''' then\s+Result := EnsurePawnIO;' -or
+        $pawnSetup -notmatch '(?s)if PawnIOInstalled then begin.*?Exit;\s+end;\s+try\s+ExtractTemporaryFile' -or
+        $pawnSetup -notmatch "(?s)GetSHA256OfFile\(Installer\).*?if PawnIOInstalled then\s+Exit;.*?Exec\(Installer, '-install -silent'.*?ExitCode = 3010.*?PawnIONeedsRestart := True" -or
+        $pawnSetup -notmatch '(?s)PawnIONeedsRestart := True.*?else if \(ExitCode <> 0\) or not PawnIOInstalled then\s+Result := Format' -or
         $iss -notmatch '(?s)function NeedRestart: Boolean;\s*begin\s*Result := PawnIONeedsRestart;' -or
         $iss -notmatch 'SYSTEM\\CurrentControlSet\\Services\\PawnIO' -or
         @([regex]::Matches($iss, 'RegKeyExists\(HKLM(?:32|64), ''Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\PawnIO''\)')).Count -ne 2) {
