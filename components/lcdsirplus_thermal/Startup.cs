@@ -3,10 +3,10 @@ using System.Diagnostics;
 using System.IO;
 using System.IO.Pipes;
 using System.Runtime.InteropServices;
-using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Text;
 using System.Threading;
+using Microsoft.Win32.SafeHandles;
 
 internal static class Startup
 {
@@ -79,17 +79,40 @@ internal static class Startup
 
     private static NamedPipeServerStream CreatePipe(SecurityIdentifier user)
     {
-        var security = new PipeSecurity();
-        var administrators = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
-        security.SetOwner(administrators);
-        security.SetAccessRuleProtection(true, false);
-        security.AddAccessRule(new PipeAccessRule(new SecurityIdentifier(WellKnownSidType.NetworkSid, null),
-            PipeAccessRights.FullControl, AccessControlType.Deny));
-        security.AddAccessRule(new PipeAccessRule(administrators,
-            PipeAccessRights.FullControl, AccessControlType.Allow));
-        security.AddAccessRule(new PipeAccessRule(user, ClientAccess, AccessControlType.Allow));
-        return new NamedPipeServerStream(PipeName(), PipeDirection.InOut, 1,
-            PipeTransmissionMode.Byte, PipeOptions.None, 4096, 4096, security);
+        // The managed ACL API discards mandatory labels; preserve the medium label in the native descriptor.
+        var sddl = $"O:BAD:P(D;;GA;;;NU)(A;;GA;;;BA)(A;;0x{(int)ClientAccess:X};;;{user.Value})S:(ML;;NW;;;ME)";
+        if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, out var descriptor, IntPtr.Zero))
+            throw new IOException("Could not construct the thermal pipe security descriptor");
+        try
+        {
+            var security = new SecurityAttributes
+            {
+                Size = Marshal.SizeOf(typeof(SecurityAttributes)),
+                Descriptor = descriptor
+            };
+            const uint duplexFirstInstance = 3 | 0x00080000;
+            const uint rejectRemoteClients = 8;
+            var pipe = CreateNamedPipeW(@"\\.\pipe\" + PipeName(), duplexFirstInstance,
+                rejectRemoteClients, 1, 4096, 4096, 0, ref security);
+            if (pipe.IsInvalid)
+            {
+                pipe.Dispose();
+                throw new IOException("Could not open the thermal pipe");
+            }
+            try
+            {
+                return new NamedPipeServerStream(PipeDirection.InOut, false, false, pipe);
+            }
+            catch
+            {
+                pipe.Dispose();
+                throw;
+            }
+        }
+        finally
+        {
+            LocalFree(descriptor);
+        }
     }
 
     private static void Serve(NamedPipeServerStream pipe)
@@ -138,6 +161,25 @@ internal static class Startup
         internal IntPtr Process, Thread;
         internal uint ProcessId, ThreadId;
     }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SecurityAttributes
+    {
+        internal int Size;
+        internal IntPtr Descriptor;
+        internal int InheritHandle;
+    }
+
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool ConvertStringSecurityDescriptorToSecurityDescriptorW(string sddl,
+        uint revision, out IntPtr descriptor, IntPtr size);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern SafePipeHandle CreateNamedPipeW(string name, uint openMode, uint pipeMode,
+        uint instances, uint outBuffer, uint inBuffer, uint timeout, ref SecurityAttributes attributes);
+
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr LocalFree(IntPtr memory);
 
     [DllImport("advapi32.dll", SetLastError = true)]
     private static extern bool GetTokenInformation(IntPtr token, int type, out IntPtr result, int size, out int needed);
