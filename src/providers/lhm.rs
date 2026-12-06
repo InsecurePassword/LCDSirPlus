@@ -467,15 +467,13 @@ impl LocalSession {
 impl Drop for LocalSession {
     fn drop(&mut self) {
         drop(self.child.stdin.take());
+        // Do not wait indefinitely on a pending driver request.
         if !matches!(self.child.try_wait(), Ok(Some(_))) {
             if let Err(error) = self.child.kill() {
                 if !matches!(self.child.try_wait(), Ok(Some(_))) {
                     crate::log_warn!("LHM local helper could not be stopped: {error}");
-                    return;
                 }
             }
-            // Windows reclaims the terminated process when the handles close.
-            // A pending driver request must not block the telemetry worker here.
         }
     }
 }
