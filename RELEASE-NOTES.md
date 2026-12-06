@@ -1,9 +1,10 @@
-# LCDSirPlus 0.3.0 Release Notes
+# LCDSirPlus 0.4.0 Release Notes
 
 ## Release status
 
-These draft notes describe the unreleased LCDSirPlus 0.3.0, pending qualification.
-Older b7 builds do not contain every delta below and are not final 0.3.0 builds.
+LCDSirPlus 0.4.0 is available as an unsigned installer and portable ZIP for
+Windows 11 x64. Multi-account installer lifecycle and sustained hardware
+measurements are still pending.
 
 ## Deltas
 
@@ -19,13 +20,16 @@ Older b7 builds do not contain every delta below and are not final 0.3.0 builds.
 
 - SteelSeries headset battery readings now default to a five-minute poll
   interval and become stale after 20 minutes without a successful reading.
-  If you set a shorter stale timeout, also set a poll interval no longer than
-  that timeout.
+  Existing profiles with automatic polling and a previously valid shorter
+  stale timeout retain their prior cadence.
 
 - Any administrator can upgrade the shared all-users installation in place.
   Setup preserves the startup task and ownership records when the original
-  account cannot be verified. Repairs stay in the registered install folder. Setup reports
-  a failed post-install repair or startup-task step as a failed install.
+  account cannot be verified, including for registered protected custom folders
+  under Program Files. A registered current-user copy can be repaired with
+  `/CURRENTUSER` alongside the machine copy; approval requires an administrator
+  and the repair itself runs unelevated. Setup reports a failed post-install
+  repair or startup-task step as a failed install.
 - Invalid configuration saves no longer hide a valid repair to a new include.
   A failed preview startup reports an error instead of leaving a hidden process.
 - Discord voice monitoring runs while its compact pane is selected or
@@ -87,11 +91,10 @@ Older b7 builds do not contain every delta below and are not final 0.3.0 builds.
   log levels, including `warn` and `error`, the offline diagnostics bundle, the
   connection-recovery journal, the resource soak records, and the hung-action
   audit log: a log severity is a diagnostic, not a user-facing alarm.
-- Keeps the hung-window `PROC_HANG` feature exactly as before: detection,
-  identity and self checks, slot ownership, short-press and long-press
-  semantics, cancellation, safe-mode refusal, guarded termination, audit, and
-  outcomes. Its limits stay honest: a
-  `TerminateProcess` request can return before the process exits, so a
+- Requires a fresh, still-held physical press for the displayed `PROC_HANG`
+  target. Releasing the button cancels authorization. HID discards buffered
+  input across target changes and waits for a fresh press after reconnecting.
+  A `TerminateProcess` request can return before the process exits, so a
   requested termination is never reported as a confirmed one.
 - Set `discord_fulldash 1` to show active Discord speakers across the full
   display. The dashboard returns when they stop. The compact `DISCORD` slot
@@ -122,7 +125,7 @@ accepted values.
 
 ## Update or remove
 
-To update to 0.3.0, exit LCDSirPlus, verify the setup checksum, and run setup in
+To update to 0.4.0, exit LCDSirPlus, verify the setup checksum, and run setup in
 the same current-user or all-users scope. Running the same setup
 repairs installed files. Remove an opposite-scope installation owned by the
 same Windows account before changing scope.

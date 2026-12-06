@@ -1,10 +1,10 @@
-# LCDSirPlus 0.3.0 Product Specification
+# LCDSirPlus 0.4.0 Product Specification
 
 Status: **Draft / Unreleased**. Existing b7 downloads are older. Final
 downloadable package testing remains pending.
 
 Audience: maintainers deciding whether source and package behavior satisfy the
-0.3.0 contract. See [ARCHITECTURE.md](ARCHITECTURE.md) for implementation
+0.4.0 contract. See [ARCHITECTURE.md](ARCHITECTURE.md) for implementation
 ownership, [REFERENCE-LAYOUT.md](REFERENCE-LAYOUT.md) for fixed geometry, and
 [HARDWARE-ACCEPTANCE.md](HARDWARE-ACCEPTANCE.md) for unpublished release gates.
 User procedures remain in [INSTRUCTION-MANUAL.md](INSTRUCTION-MANUAL.md).

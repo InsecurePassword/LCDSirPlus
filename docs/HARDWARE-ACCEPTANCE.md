@@ -12,7 +12,7 @@ again if any included file changes.
 
 | Area | Current evidence | Final package status |
 |---|---|---|
-| Release | 0.3.0 remains draft. Existing b7 downloads are older. | Pending. |
+| Release | 0.4.0 is the published version. | Multi-account and sustained hardware checks remain pending. |
 | Main layouts 1-3 | Observed during local development. | Test the final download. |
 | Installer lifecycle | Earlier current-user/all-users runs used older downloads. | Test both modes with one final setup file. |
 | PresentMon | Basic start, game detection, and stop behavior were observed during local development; this is not a final-package claim. | Test one final portable build. |
@@ -26,7 +26,7 @@ unchanged files selected for publication.
 
 ## Record package identity
 
-- Verify setup and portable ZIP with `LCDSirPlus-0.3.0-SHA256SUMS.txt`.
+- Verify setup and portable ZIP with `LCDSirPlus-0.4.0-SHA256SUMS.txt`.
 - Verify portable `PACKAGE-MANIFEST.txt` and `SOURCE-COMMIT.txt`.
 - Record the extracted `LCDSirPlus.exe` checksum.
 - Verify adjacent `PresentMon.exe` is 956768 bytes, SHA-256
@@ -37,11 +37,11 @@ unchanged files selected for publication.
 From elevated PowerShell at the repository root on a disposable VM, run:
 
 ```powershell
-$setup = (Resolve-Path .\artifacts\release\LCDSirPlus-0.3.0-win-x64-setup.exe).Path
-$portable = (Resolve-Path .\artifacts\release\LCDSirPlus-0.3.0-win-x64-portable.zip).Path
+$setup = (Resolve-Path .\artifacts\release\LCDSirPlus-0.4.0-win-x64-setup.exe).Path
+$portable = (Resolve-Path .\artifacts\release\LCDSirPlus-0.4.0-win-x64-portable.zip).Path
 $setupSha = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash.ToLowerInvariant()
 $sourceIdentity = (& tar.exe -xOf $portable `
-  LCDSirPlus-0.3.0-win-x64-portable/SOURCE-COMMIT.txt).Trim()
+  LCDSirPlus-0.4.0-win-x64-portable/SOURCE-COMMIT.txt).Trim()
 pwsh -NoProfile -File .\scripts\Package-Test.ps1 -Mode AllUsersQualification `
   -SetupPath $setup -ExpectedSetupSha256 $setupSha `
   -ExpectedSourceIdentity $sourceIdentity -ConfirmSystemMutation
@@ -56,10 +56,10 @@ the unchanged final portable ZIP to a new private directory and bind every
 executable check below to that copy:
 
 ```powershell
-$portable = (Resolve-Path .\artifacts\release\LCDSirPlus-0.3.0-win-x64-portable.zip).Path
-$acceptanceRoot = Join-Path $env:TEMP "LCDSirPlus-0.3.0-acceptance-$PID"
+$portable = (Resolve-Path .\artifacts\release\LCDSirPlus-0.4.0-win-x64-portable.zip).Path
+$acceptanceRoot = Join-Path $env:TEMP "LCDSirPlus-0.4.0-acceptance-$PID"
 Expand-Archive -LiteralPath $portable -DestinationPath $acceptanceRoot
-$packageRoot = Join-Path $acceptanceRoot 'LCDSirPlus-0.3.0-win-x64-portable'
+$packageRoot = Join-Path $acceptanceRoot 'LCDSirPlus-0.4.0-win-x64-portable'
 $exe = (Resolve-Path -LiteralPath (Join-Path $packageRoot 'LCDSirPlus.exe')).Path
 $pm = (Resolve-Path -LiteralPath (Join-Path $packageRoot 'PresentMon.exe')).Path
 Get-FileHash -LiteralPath $portable,$exe,$pm -Algorithm SHA256

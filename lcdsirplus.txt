@@ -1,5 +1,5 @@
 ##############################################################################
-# LCDSirPlus 0.3.0 configuration
+# LCDSirPlus 0.4.0 configuration
 #
 # Lines starting with # are notes. Each other line is a setting followed by its
 # value. Save this file while LCDSirPlus is running to apply valid changes.
@@ -108,7 +108,7 @@ hwinfo_stale_ms         5000
 gpu_provider            auto          # auto | nvapi | adlx | off
 
 ##############################################################################
-# PresentMon supplies game FPS and frame timing. It is planned for the 0.3.0
+# PresentMon supplies game FPS and frame timing. It is included in the 0.4.0
 # package, and FPS is enabled by default. Start LCDSirPlus before the game.
 
 presentmon_enabled      1
@@ -184,7 +184,7 @@ discord_show_self       0
 discord_show_channel    0
 
 ##############################################################################
-# Do not enable the hung-window action in the draft 0.3.0 build. It can terminate a
+# Leave the hung-window action disabled. It can terminate a
 # program and lose unsaved work. Its physical behavior is not release-tested,
 # and there is no supported end-user test. Safe mode cannot terminate programs.
 

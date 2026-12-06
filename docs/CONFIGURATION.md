@@ -1,8 +1,7 @@
-# LCDSirPlus 0.3.0 Configuration Reference
+# LCDSirPlus 0.4.0 Configuration Reference
 
-This is the complete advanced settings reference. Version 0.3.0 is still draft
-and unreleased; final downloadable package testing remains pending. For first
-setup, use the [instruction manual](INSTRUCTION-MANUAL.md) instead.
+This is the complete advanced settings reference. For first setup, use the
+[instruction manual](INSTRUCTION-MANUAL.md).
 
 ## Find the active file
 
@@ -227,7 +226,7 @@ driver can keep the library mapped until LCDSirPlus exits after its first use.
 
 ## Use PresentMon
 
-The planned 0.3.0 packages are designed to contain one signed PresentMon v2.5.1
+The release packages contain one signed PresentMon v2.5.1
 console as `PresentMon.exe`. Raw Cargo builds do not contain it. PresentMon
 supplies frame and session values only, not hardware temperature or load values.
 
@@ -436,7 +435,7 @@ remain available.
 | `hang_minimum_ms` | `6000` | `1000..60000` | Minimum continuous failure time. |
 | `hang_ignore` | `lcdsirplus.exe explorer.exe dwm.exe winlogon.exe csrss.exe services.exe lsass.exe smss.exe fontdrvhost.exe sihost.exe taskhostw.exe` | zero to 256 names | Programs never offered for termination. |
 
-Do not enable this action in the draft 0.3.0 build. Its physical behavior is not
+Leave this action disabled. Its physical behavior is not
 release-tested, and there is no supported end-user test. If enabled despite
 that warning, the selected `PROC_HANG` slot's physical button controls the
 action. A short

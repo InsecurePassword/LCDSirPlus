@@ -22,7 +22,7 @@ $repo = Split-Path $PSScriptRoot -Parent
 Set-Location -LiteralPath $repo
 . (Join-Path $PSScriptRoot 'Package.Common.ps1')
 
-$version = '0.3.0'
+$version = '0.4.0'
 $artifactsRoot = [IO.Path]::GetFullPath((Join-Path $repo 'artifacts'))
 Assert-SafeLocalDirectory -Path $artifactsRoot -AllowMissing | Out-Null
 [IO.Directory]::CreateDirectory($artifactsRoot) | Out-Null

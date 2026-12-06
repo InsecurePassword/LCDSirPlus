@@ -250,7 +250,7 @@ function Test-InstallerStatic {
     }
     finally { $stream.Dispose() }
     $versionInfo = (Get-Item -LiteralPath $SetupExe).VersionInfo
-    if ($versionInfo.ProductName.Trim() -cne 'LCDSirPlus' -or $versionInfo.ProductVersion.Trim() -cne '0.3.0' -or
+    if ($versionInfo.ProductName.Trim() -cne 'LCDSirPlus' -or $versionInfo.ProductVersion.Trim() -cne '0.4.0' -or
         $versionInfo.FileDescription.Trim() -cne 'LCDSirPlus Setup') {
         throw 'setup executable product metadata mismatch'
     }
@@ -276,7 +276,7 @@ function Test-InstallerStatic {
         '#define SourceMarkerHandle FileOpen(SourceMarkerPath)',
         '#if SourceMarkerIdentity != SourceIdentity',
         'AppId={{#AppId}',
-        '#define AppVersion "0.3.0"',
+        '#define AppVersion "0.4.0"',
         'AppVersion={#AppVersion}',
         'AppModifyPath={code:GetModifyPath}',
         'DefaultDirName={code:GetDefaultDirName}',
@@ -773,7 +773,7 @@ function Assert-MetadataEqual {
 function Test-RegistrationTargetsRoot {
     param([object]$Registration, [string]$Root)
     if ($null -eq $Registration -or [string]::IsNullOrWhiteSpace($Root) -or
-        $Registration.DisplayName -cne 'LCDSirPlus 0.3.0' -or
+        $Registration.DisplayName -cne 'LCDSirPlus 0.4.0' -or
         $Registration.CustomOwnerValuesPresent) { return $false }
     try {
         if (-not (Get-NormalizedFullPath $Registration.InstallLocation).Equals((Get-NormalizedFullPath $Root), [StringComparison]::OrdinalIgnoreCase)) { return $false }
@@ -857,7 +857,7 @@ function Assert-QualificationInstall {
     $cache = Join-Path $InstallRoot 'installer\LCDSirPlus-Setup.exe'
     $expectedModify = '"' + $cache + '"'
     $owner = Get-InstallerOwnerMetadata -Root $InstallRoot
-    if ($null -eq $Registration -or $Registration.DisplayName -cne 'LCDSirPlus 0.3.0' -or
+    if ($null -eq $Registration -or $Registration.DisplayName -cne 'LCDSirPlus 0.4.0' -or
         -not (Get-NormalizedFullPath $Registration.InstallLocation).Equals((Get-NormalizedFullPath $InstallRoot), [StringComparison]::OrdinalIgnoreCase) -or
         $Registration.ModifyPath -cne $expectedModify -or
         $Registration.CustomOwnerValuesPresent -or $owner.OwnerSid -cne $currentUserSid -or
@@ -1486,7 +1486,7 @@ function Test-SourcePrivacy {
     param([string]$Root)
     $scannerBytes = [IO.File]::ReadAllBytes($PSCommandPath)
     Assert-PrivateBytesAbsent -Bytes $scannerBytes -Needles @() -SensitivePackage `
-        -RelativePath 'LCDSirPlus-0.3.0-source/scripts/Package-Test.ps1'
+        -RelativePath 'LCDSirPlus-0.4.0-source/scripts/Package-Test.ps1'
     Expect-Failure {
         Assert-PrivateBytesAbsent -Bytes $scannerBytes -Needles @() -SensitivePackage -RelativePath 'fixture/Package-Test.ps1'
     } 'scanner test literals were excluded outside their exact source path'
@@ -1496,7 +1496,7 @@ function Test-SourcePrivacy {
     try {
         $zip = New-Object IO.Compression.ZipArchive($stream, [IO.Compression.ZipArchiveMode]::Create, $true)
         try {
-            $entry = $zip.CreateEntry('LCDSirPlus-0.3.0-source/src/leak.txt')
+            $entry = $zip.CreateEntry('LCDSirPlus-0.4.0-source/src/leak.txt')
             $writer = New-Object IO.StreamWriter($entry.Open(), [Text.Encoding]::UTF8)
             try { $writer.Write(('github' + '_pat_' + ('A' * 24))) }
             finally { $writer.Dispose() }
@@ -1516,7 +1516,7 @@ if ($Mode -eq 'AllUsersQualification') {
         throw "$Mode requires an absolute -SetupPath"
     }
     $qualificationSetup = [IO.Path]::GetFullPath($SetupPath)
-    if ([IO.Path]::GetFileName($qualificationSetup) -cne 'LCDSirPlus-0.3.0-win-x64-setup.exe') {
+    if ([IO.Path]::GetFileName($qualificationSetup) -cne 'LCDSirPlus-0.4.0-win-x64-setup.exe') {
         throw 'qualification setup must have the exact release filename'
     }
     Write-Host "Qualification setup SHA-256: $ExpectedSetupSha256"
@@ -1533,7 +1533,7 @@ if ($Mode -eq 'InstallerStatic') {
         throw 'InstallerStatic mode requires ArtifactDir, InstallerPayloadDir, ExpectedSetupSha256, and ExpectedSourceIdentity'
     }
     $qualificationArtifactRoot = Assert-SafeLocalDirectory -Path $ArtifactDir
-    $qualificationSetup = Join-Path $qualificationArtifactRoot 'LCDSirPlus-0.3.0-win-x64-setup.exe'
+    $qualificationSetup = Join-Path $qualificationArtifactRoot 'LCDSirPlus-0.4.0-win-x64-setup.exe'
     [void](Test-InstallerStatic -SetupExe $qualificationSetup -IssPath (Join-Path $repo 'packaging\LCDSirPlus.iss') -PayloadRoot $InstallerPayloadDir -ExpectedSetupHash $ExpectedSetupSha256 -ExpectedIdentity $ExpectedSourceIdentity)
     Write-Host 'PACKAGE TEST PASSED: InstallerStatic' -ForegroundColor Green
     return
@@ -1563,7 +1563,7 @@ if ([string]::IsNullOrWhiteSpace($ArtifactDir) -or [string]::IsNullOrWhiteSpace(
     throw 'All mode requires ArtifactDir, ExpectedCommit, InstallerPayloadDir, ExpectedSetupSha256, ExpectedPortableSha256, and ExpectedSourceIdentity'
 }
 if ($ExpectedSourceIdentity -cne $ExpectedCommit) { throw 'final package source identity must equal ExpectedCommit' }
-$version = '0.3.0'
+$version = '0.4.0'
 $artifactRoot = Assert-SafeLocalDirectory -Path $ArtifactDir
 $installerPayloadRoot = Assert-SafeLocalDirectory -Path $InstallerPayloadDir
 $portableName = "LCDSirPlus-$version-win-x64-portable"
@@ -1758,7 +1758,7 @@ try {
     Write-Host '== portable clean-extraction smoke ==' -ForegroundColor Cyan
     $exe = Join-Path $portable 'LCDSirPlus.exe'
     $versionOutput = (& $exe --version | Out-String).Trim()
-    if ($LASTEXITCODE -ne 0 -or $versionOutput -cne 'LCDSirPlus 0.3.0') { throw 'portable --version identity failed' }
+    if ($LASTEXITCODE -ne 0 -or $versionOutput -cne 'LCDSirPlus 0.4.0') { throw 'portable --version identity failed' }
     $helpOutput = (& $exe --help | Out-String)
     if ($LASTEXITCODE -ne 0 -or $helpOutput -notmatch 'LCDSirPlus\.exe' -or $helpOutput -notmatch '--help, -h' -or $helpOutput -notmatch '--version, -v' -or $helpOutput -match ('lcd' + '([-_ ]?)' + 'for' + 'ge2?')) { throw 'portable --help identity failed' }
     & $exe --validate-config --config (Join-Path $portable 'lcdsirplus.txt') 2>&1 | Out-Host

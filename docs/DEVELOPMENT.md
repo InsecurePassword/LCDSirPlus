@@ -2,8 +2,8 @@
 
 Audience: maintainers building, testing, packaging, or updating documentation.
 This source-only guide contains repository procedures; end-user procedures stay
-in [INSTRUCTION-MANUAL.md](INSTRUCTION-MANUAL.md). Version 0.3.0 remains draft
-and unreleased. For subsystem ownership use [ARCHITECTURE.md](ARCHITECTURE.md),
+in [INSTRUCTION-MANUAL.md](INSTRUCTION-MANUAL.md). For subsystem ownership use
+[ARCHITECTURE.md](ARCHITECTURE.md),
 and for live release gates use [HARDWARE-ACCEPTANCE.md](HARDWARE-ACCEPTANCE.md).
 
 ## Prepare the toolchain
@@ -171,11 +171,11 @@ System-changing checks require an explicit switch and elevated PowerShell on a
 disposable VM:
 
 ```powershell
-$setup = (Resolve-Path .\artifacts\release\LCDSirPlus-0.3.0-win-x64-setup.exe).Path
+$setup = (Resolve-Path .\artifacts\release\LCDSirPlus-0.4.0-win-x64-setup.exe).Path
 $setupSha = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash.ToLowerInvariant()
-$portable = (Resolve-Path .\artifacts\release\LCDSirPlus-0.3.0-win-x64-portable.zip).Path
+$portable = (Resolve-Path .\artifacts\release\LCDSirPlus-0.4.0-win-x64-portable.zip).Path
 $sourceIdentity = (& tar.exe -xOf $portable `
-  LCDSirPlus-0.3.0-win-x64-portable/SOURCE-COMMIT.txt).Trim()
+  LCDSirPlus-0.4.0-win-x64-portable/SOURCE-COMMIT.txt).Trim()
 pwsh -NoProfile -File .\scripts\Package-Test.ps1 -Mode AllUsersQualification `
   -SetupPath $setup -ExpectedSetupSha256 $setupSha `
   -ExpectedSourceIdentity $sourceIdentity -ConfirmSystemMutation

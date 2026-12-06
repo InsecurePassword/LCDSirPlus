@@ -1,8 +1,7 @@
 # LCDSirPlus Architecture
 
 Audience: maintainers reviewing source ownership, trust boundaries, and data
-flow. This document describes the current source worktree; it does not claim
-that final 0.3.0 packages have been built or qualified. Use
+flow. This document describes the current source worktree. Use
 [DEVELOPMENT.md](DEVELOPMENT.md) for repository commands,
 [PRODUCT-SPEC.md](PRODUCT-SPEC.md) for required behavior,
 [REFERENCE-LAYOUT.md](REFERENCE-LAYOUT.md) for renderer invariants, and

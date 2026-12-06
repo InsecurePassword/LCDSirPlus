@@ -32,7 +32,7 @@
 #endif
 
 #define AppName "LCDSirPlus"
-#define AppVersion "0.3.0"
+#define AppVersion "0.4.0"
 #define AppId "{EEC8142F-9507-4D89-AF3F-D6BDD0804E5E}"
 #define StartupTaskName "LCDSirPlus"
 #define LegacyStartupTaskPrefix "LCDSirPlus_EEC8142F-9507-4D89-AF3F-D6BDD0804E5E_Startup_"
@@ -56,11 +56,11 @@ AppPublisherURL=https://github.com/InsecurePassword/LCDSirPlus
 AppSupportURL=https://github.com/InsecurePassword/LCDSirPlus
 AppUpdatesURL=https://github.com/InsecurePassword/LCDSirPlus/releases
 AppModifyPath={code:GetModifyPath}
-VersionInfoVersion=0.3.0.0
+VersionInfoVersion={#AppVersion}.0
 VersionInfoCompany=LCDSirPlus contributors
 VersionInfoDescription=LCDSirPlus Setup
 VersionInfoProductName=LCDSirPlus
-VersionInfoProductVersion=0.3.0
+VersionInfoProductVersion={#AppVersion}
 DefaultDirName={code:GetDefaultDirName}
 DefaultGroupName=LCDSirPlus
 DisableProgramGroupPage=auto
@@ -81,7 +81,7 @@ LZMANumBlockThreads=1
 SolidCompression=yes
 Encryption=no
 OutputDir=.
-OutputBaseFilename=LCDSirPlus-0.3.0-win-x64-setup
+OutputBaseFilename=LCDSirPlus-{#AppVersion}-win-x64-setup
 SetupLogging=yes
 WizardStyle=modern
 
@@ -1013,6 +1013,7 @@ begin
       Result := False;
       Exit;
     end;
+    { The legacy task can point at the historical 0.3.0 portable folder. }
     Parameters := QuoteWindowsArg(ScriptPath) + ' ' + QuoteWindowsArg(Mode) +
       ' ' + QuoteWindowsArg(ExpandConstant('{app}\LCDSirPlus.exe')) +
       ' ' + QuoteWindowsArg(PreviousPath) + ' ' + QuoteWindowsArg(ExpectedSid) +
@@ -1230,8 +1231,8 @@ begin
   SameScopeExists := RegKeyExists(ScopeRoot, UninstallKey);
   if SameScopeExists then begin
     if not ReadRegisteredInstallDir(ScopeRoot, PreviousInstallDir) then begin
-      Result := 'Windows has an incomplete ''LCDSirPlus 0.3.0'' entry in Settings > Apps > Installed apps. ' +
-        'No installed files or startup task were changed. Uninstall ''LCDSirPlus 0.3.0'' from that screen, then run LCDSirPlus Setup again.';
+      Result := 'Windows has an incomplete LCDSirPlus entry in Settings > Apps > Installed apps. ' +
+        'No installed files or startup task were changed. Uninstall that entry, then run LCDSirPlus Setup again.';
       Exit;
     end;
   end;
@@ -1305,12 +1306,12 @@ begin
 
   if (not LegacyCurrentUserRepair) and (not SameScopeExists) then begin
     if OriginalUserHasRegistration(QueryFailure) then begin
-      Result := '''LCDSirPlus 0.3.0'' is already installed for this Windows account. ' +
-        'That installation and its startup task were left unchanged. Uninstall ''LCDSirPlus 0.3.0'' from Settings > Apps > Installed apps, then run LCDSirPlus Setup again.';
+      Result := 'LCDSirPlus is already installed for this Windows account. ' +
+        'That installation and its startup task were left unchanged. Uninstall the current-user copy from Settings > Apps > Installed apps, then run LCDSirPlus Setup again.';
       Exit;
     end;
     if QueryFailure then begin
-      Result := 'Setup could not check ''LCDSirPlus 0.3.0'' in Settings > Apps > Installed apps for this Windows account. ' +
+      Result := 'Setup could not check LCDSirPlus in Settings > Apps > Installed apps for this Windows account. ' +
         'No installed files or startup task were changed. Start setup again from this account''s normal Windows desktop and retry.';
       Exit;
     end;

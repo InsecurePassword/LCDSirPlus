@@ -26,7 +26,7 @@ The preview works without either.
 
 1. Get a build from [GitHub Releases](https://github.com/InsecurePassword/LCDSirPlus/releases).
    Run the installer and open **LCDSirPlus** from Start, or extract the portable
-   ZIP and double-click `LCDSirPlus.exe`. Version 0.3.0 is still in testing.
+   ZIP and double-click `LCDSirPlus.exe`.
 2. Click the LCDSirPlus tray icon to show or hide the preview. The preview opens
    automatically by default if no G13 is connected.
 3. Basic readings such as CPU load, RAM, disk activity, and network traffic need

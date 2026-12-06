@@ -2,7 +2,7 @@ LCDSirPlus third-party dependency notices
 ==========================================
 
 This file records the dependency closure selected for the Windows x64 MSVC
-release build reviewed for LCDSirPlus 0.3.0. Cargo registry checksums below
+release build reviewed for LCDSirPlus 0.4.0. Cargo registry checksums below
 are the checksums recorded in Cargo.lock. A checksum identifies a registry
 package; it is not a license-file checksum. This inventory is informational
 and is not legal advice.
