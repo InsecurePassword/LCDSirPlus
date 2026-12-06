@@ -283,43 +283,78 @@ impl std::ops::Deref for QueuedFrame {
 #[derive(Default)]
 struct PhysicalPresentation {
     shown: Option<HangDisplay>,
-    released_at: Option<Instant>,
+    input_flushed: bool,
+    release_observed: bool,
+    press_armed: bool,
+    qualified_down_at: Option<Instant>,
     action: std::sync::Weak<Mutex<bool>>,
 }
 
 impl PhysicalPresentation {
-    fn show(&mut self, hang: Option<&HangDisplay>) {
+    fn show(&mut self, hang: Option<&HangDisplay>, flushed: bool) {
         if self.shown.as_ref() != hang {
             self.invalidate();
             self.shown = hang.cloned();
+            self.input_flushed = flushed;
         }
     }
 
     fn invalidate(&mut self) {
         self.shown = None;
-        self.released_at = None;
+        self.input_flushed = false;
+        self.release_observed = false;
+        self.press_armed = false;
+        self.qualified_down_at = None;
+        self.cancel_action();
+    }
+
+    fn cancel_action(&mut self) {
         if let Some(action) = std::mem::take(&mut self.action).upgrade() {
             *action.lock().unwrap() = true;
         }
     }
 
     fn authorizes(&self, slot: usize, target: &crate::model::HungTarget, at: Instant) -> bool {
-        self.shown.as_ref().is_some_and(|(shown_slot, shown)| {
-            *shown_slot == slot
-                && shown == target
-                && self.released_at.is_some_and(|since| since <= at)
-        })
-    }
-
-    // Buffered HID input may have arrived before the frame was written.
-    fn observe_release(&mut self, tracker: &ButtonTracker, at: Instant) {
-        if self.released_at.is_none()
+        self.qualified_down_at == Some(at)
             && self
                 .shown
                 .as_ref()
-                .is_some_and(|(slot, _)| tracker.released(*slot))
-        {
-            self.released_at = Some(at);
+                .is_some_and(|(shown_slot, shown)| *shown_slot == slot && shown == target)
+    }
+
+    fn observe_input(
+        &mut self,
+        tracker: &ButtonTracker,
+        events: &[crate::input::Event],
+        buttons: Option<[bool; 4]>,
+    ) {
+        let Some((slot, _)) = self.shown.as_ref() else {
+            return;
+        };
+        let slot = *slot;
+        let pressed = tracker.pressed(slot);
+        if !pressed {
+            // Includes a raw release that has not yet passed debounce.
+            self.qualified_down_at = None;
+            self.cancel_action();
+        }
+        if !self.input_flushed {
+            return;
+        }
+        if let Some(buttons) = buttons {
+            self.release_observed = !buttons[slot];
+        }
+        if self.release_observed && tracker.released(slot) {
+            self.press_armed = true;
+        }
+        if pressed && self.press_armed {
+            if let Some(event) = events
+                .iter()
+                .find(|event| event.down && event.index == slot)
+            {
+                self.qualified_down_at = Some(event.at);
+                self.press_armed = false;
+            }
         }
     }
 }
@@ -841,6 +876,15 @@ impl PhysicalDevice {
         }
     }
 
+    fn flush_hang_input(&self) -> bool {
+        match self {
+            Self::Hid(device) => device.flush_input(),
+            Self::Sdk(_) => true,
+            #[cfg(test)]
+            Self::Scripted(_) => true,
+        }
+    }
+
     fn poll(&self, timeout: Duration) -> Result<Option<[bool; 4]>, LossError> {
         match self {
             Self::Hid(device) => {
@@ -1322,11 +1366,11 @@ fn physical_worker(
                             _ => unreachable!(),
                         };
                         let previous_hang = current.as_ref().and_then(|frame| frame.hang.as_ref());
-                        if previous_hang.is_some() && previous_hang != queued.hang.as_ref() {
+                        let hang_changed = previous_hang != queued.hang.as_ref();
+                        if previous_hang.is_some() && hang_changed {
                             commands.invalidate_presentation();
                         }
-                        if last_sent.as_ref() != Some(&key) || previous_hang != queued.hang.as_ref()
-                        {
+                        if last_sent.as_ref() != Some(&key) || hang_changed {
                             match device.submit(
                                 #[cfg(test)]
                                 &frame,
@@ -1334,12 +1378,16 @@ fn physical_worker(
                             ) {
                                 Ok(sent) => {
                                     last_sent = Some(sent);
-                                    if previous_hang.is_some() || queued.hang.is_some() {
+                                    if hang_changed {
+                                        let flushed = queued.hang.is_none()
+                                            || (!commands.is_shutdown()
+                                                && !commands.reconnect.load(Ordering::Acquire)
+                                                && device.flush_hang_input());
                                         let mut presentation = commands.presented.lock().unwrap();
                                         if !commands.is_shutdown()
                                             && !commands.reconnect.load(Ordering::Acquire)
                                         {
-                                            presentation.show(queued.hang.as_ref());
+                                            presentation.show(queued.hang.as_ref(), flushed);
                                         }
                                     }
                                     if let Some(old) = current.replace(queued) {
@@ -1396,7 +1444,7 @@ fn physical_worker(
                                     .presented
                                     .lock()
                                     .unwrap()
-                                    .observe_release(&tracker, completed_at);
+                                    .observe_input(&tracker, &events, buttons);
                             }
                             if !events.is_empty() || before != pending_releases {
                                 msg_tx.send(Message::Buttons {
@@ -2250,17 +2298,16 @@ mod tests {
             .presented
             .lock()
             .unwrap()
-            .show(Some(&(0, a.clone())));
+            .show(Some(&(0, a.clone())), true);
         let healthy = before + Duration::from_millis(1);
         assert!(tracker
             .observe(healthy, [true, false, false, false], Duration::ZERO, "hid")
             .is_empty());
-        backend
-            .commands
-            .presented
-            .lock()
-            .unwrap()
-            .observe_release(&tracker, healthy);
+        backend.commands.presented.lock().unwrap().observe_input(
+            &tracker,
+            &[],
+            Some([true, false, false, false]),
+        );
         assert!(!backend.showed_hang_target(0, &a, healthy));
         let released = healthy + Duration::from_millis(1);
         assert!(tracker
@@ -2271,15 +2318,117 @@ mod tests {
             .presented
             .lock()
             .unwrap()
-            .observe_release(&tracker, released);
+            .observe_input(&tracker, &[], Some([false; 4]));
         assert!(!backend.showed_hang_target(0, &a, before));
         assert!(!backend.showed_hang_target(0, &b, released));
-        let permit = backend.authorize_hang_action(0, &a, released).unwrap();
+        assert!(backend.authorize_hang_action(0, &a, released).is_none());
+        let pressed = released + Duration::from_millis(1);
+        let down = tracker.observe(pressed, [true, false, false, false], Duration::ZERO, "hid");
+        backend.commands.presented.lock().unwrap().observe_input(
+            &tracker,
+            &down,
+            Some([true, false, false, false]),
+        );
+        let permit = backend.authorize_hang_action(0, &a, pressed).unwrap();
         assert!(!*permit.lock().unwrap());
-        assert!(tracker.disconnect(released, "hid").is_empty());
+        let releasing = pressed + Duration::from_millis(1);
+        tracker.observe(releasing, [false; 4], Duration::from_millis(40), "hid");
+        backend
+            .commands
+            .presented
+            .lock()
+            .unwrap()
+            .observe_input(&tracker, &[], Some([false; 4]));
+        assert!(backend.authorize_hang_action(0, &a, pressed).is_none());
+        assert!(
+            *permit.lock().unwrap(),
+            "a raw release cancels before debounce"
+        );
+        let bounced = releasing + Duration::from_millis(1);
+        tracker.observe(
+            bounced,
+            [true, false, false, false],
+            Duration::from_millis(40),
+            "hid",
+        );
+        backend.commands.presented.lock().unwrap().observe_input(
+            &tracker,
+            &[],
+            Some([true, false, false, false]),
+        );
+        assert!(
+            backend.authorize_hang_action(0, &a, pressed).is_none(),
+            "a bounced raw press cannot revive an already canceled hold"
+        );
+        assert!(tracker
+            .disconnect(releasing, "hid")
+            .iter()
+            .all(|event| event.canceled));
         backend.commands.invalidate_presentation();
         assert!(*permit.lock().unwrap());
         assert!(backend.authorize_hang_action(0, &a, released).is_none());
+    }
+
+    #[test]
+    fn buffered_hid_reports_cannot_prove_release_after_show() {
+        let target = crate::model::HungTarget {
+            pid: 10,
+            ..Default::default()
+        };
+        let now = Instant::now();
+        let mut tracker = ButtonTracker::default();
+        let mut presentation = PhysicalPresentation::default();
+        presentation.show(Some(&(0, target.clone())), false); // flush failed
+        tracker.observe(now, [false; 4], Duration::ZERO, "hid");
+        presentation.observe_input(&tracker, &[], Some([false; 4]));
+        assert!(
+            presentation.shown.is_some(),
+            "flush failure does not blank the panel"
+        );
+        let queued = now + Duration::from_millis(1);
+        let down = tracker.observe(queued, [true, false, false, false], Duration::ZERO, "hid");
+        assert_eq!(down.len(), 1, "ordinary input survives a failed flush");
+        presentation.observe_input(&tracker, &down, Some([true, false, false, false]));
+        assert!(!presentation.authorizes(0, &target, queued));
+        assert!(!presentation.authorizes(0, &target, now));
+        presentation.show(None, true);
+        presentation.show(Some(&(0, target.clone())), true); // successful flush
+        presentation.observe_input(&tracker, &[], None); // timeout: old tracker state
+        assert!(!presentation.authorizes(0, &target, now));
+        let observed = now + Duration::from_millis(1);
+        tracker.observe(observed, [false; 4], Duration::ZERO, "hid");
+        presentation.observe_input(&tracker, &[], Some([false; 4]));
+        let pressed = observed + Duration::from_millis(1);
+        let down = tracker.observe(pressed, [true, false, false, false], Duration::ZERO, "hid");
+        presentation.observe_input(&tracker, &down, Some([true, false, false, false]));
+        assert!(presentation.authorizes(0, &target, pressed));
+    }
+
+    #[test]
+    fn a_new_qualified_press_does_not_authorize_an_older_queued_hold() {
+        let target = crate::model::HungTarget {
+            pid: 10,
+            ..Default::default()
+        };
+        let now = Instant::now();
+        let mut tracker = ButtonTracker::default();
+        let mut presentation = PhysicalPresentation::default();
+        presentation.show(Some(&(0, target.clone())), true);
+        tracker.observe(now, [false; 4], Duration::ZERO, "hid");
+        presentation.observe_input(&tracker, &[], Some([false; 4]));
+        let old = now + Duration::from_millis(1);
+        let down = tracker.observe(old, [true, false, false, false], Duration::ZERO, "hid");
+        presentation.observe_input(&tracker, &down, Some([true, false, false, false]));
+        assert!(presentation.authorizes(0, &target, old));
+        let released = old + Duration::from_millis(1);
+        let up = tracker.observe(released, [false; 4], Duration::ZERO, "hid");
+        presentation.observe_input(&tracker, &up, Some([false; 4]));
+        assert!(!presentation.authorizes(0, &target, old));
+        let new = released + Duration::from_millis(1);
+        let down = tracker.observe(new, [true, false, false, false], Duration::ZERO, "hid");
+        presentation.observe_input(&tracker, &down, Some([true, false, false, false]));
+        assert!(presentation.authorizes(0, &target, new));
+        assert!(!presentation.authorizes(0, &target, old));
     }
 
     #[test]

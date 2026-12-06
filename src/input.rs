@@ -110,7 +110,11 @@ impl ButtonTracker {
     }
 
     pub fn released(&self, index: usize) -> bool {
-        !self.raw[index] && !self.stable[index]
+        self.initialized && !self.raw[index] && !self.stable[index]
+    }
+
+    pub fn pressed(&self, index: usize) -> bool {
+        self.raw[index] && self.stable[index] && self.emitted[index]
     }
 
     pub fn disconnect(&mut self, now: Instant, source: &'static str) -> Vec<Event> {
@@ -170,6 +174,10 @@ mod tests {
     #[test]
     fn first_observation_emits_nothing() {
         let mut b = ButtonTracker::default();
+        assert!(
+            !b.released(0),
+            "no report is not proof of a released button"
+        );
         assert!(b
             .observe(t(0, 0), [true; 4], Duration::from_millis(40), "test")
             .is_empty());

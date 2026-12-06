@@ -21,8 +21,8 @@ use windows::Win32::Devices::DeviceAndDriverInstallation::{
     SP_DEVICE_INTERFACE_DATA,
 };
 use windows::Win32::Devices::HumanInterfaceDevice::{
-    HidD_FreePreparsedData, HidD_GetAttributes, HidD_GetPreparsedData, HidP_GetCaps,
-    GUID_DEVINTERFACE_HID, HIDD_ATTRIBUTES, HIDP_CAPS, PHIDP_PREPARSED_DATA,
+    HidD_FlushQueue, HidD_FreePreparsedData, HidD_GetAttributes, HidD_GetPreparsedData,
+    HidP_GetCaps, GUID_DEVINTERFACE_HID, HIDD_ATTRIBUTES, HIDP_CAPS, PHIDP_PREPARSED_DATA,
 };
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_IO_INCOMPLETE, ERROR_IO_PENDING, ERROR_NO_MORE_FILES,
@@ -536,6 +536,23 @@ impl HidDevice {
             .as_mut()
             .ok_or_else(closed)?
             .read(buffer, timeout)
+    }
+
+    /// Called only between serial read operations, after a newly changed frame was written.
+    /// A failed flush does not disturb ordinary input or display; it refuses this hold proof.
+    pub fn flush_input(&self) -> bool {
+        let io = self.io.borrow();
+        let Some(io) = io.as_ref().filter(|io| !io.pending) else {
+            return false;
+        };
+        let flushed = unsafe { HidD_FlushQueue(io.handle) }.as_bool();
+        if !flushed {
+            crate::log_warn!(
+                "HID input queue flush failed: {}",
+                windows::core::Error::from_win32()
+            );
+        }
+        flushed
     }
 
     pub fn close(&mut self) -> Result<(), LossError> {
