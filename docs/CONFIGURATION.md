@@ -319,6 +319,10 @@ PID is also unsupported. SteelSeries GG may coexist but is not read or required.
 | `headset_query_timeout_ms` | `1200` (`auto`) | `100..10000` | Budget for interface discovery and status probes. An in-progress native call or I/O cancellation can extend it. |
 | `headset_stale_ms` | `1200000` (`auto`) | at least poll interval; at most `3600000` | Reading age limit; 20 minutes by default. |
 
+If an older profile uses the automatic poll interval and explicitly sets a
+stale timeout from `15000` to `299999` ms, the automatic poll keeps its former
+15-second cadence. Explicit poll intervals still take precedence.
+
 ## Set controller, audio, and network options
 
 | Key | Default | Accepted value or constraint | What it controls |

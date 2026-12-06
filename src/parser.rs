@@ -67,6 +67,7 @@ pub struct LoadedConfig {
 
 struct ParseContext {
     cfg: Config,
+    headset_poll_explicit: bool,
     stack: Vec<String>,
     files: Vec<PathBuf>,
     signatures: Vec<(PathBuf, FileSignature)>,
@@ -104,6 +105,7 @@ pub fn load_with_consumed(
     })?;
     let mut ctx = ParseContext {
         cfg: Config::default(),
+        headset_poll_explicit: false,
         stack: Vec::new(),
         files: Vec::new(),
         signatures: Vec::new(),
@@ -117,7 +119,7 @@ pub fn load_with_consumed(
     *consumed = ctx.signatures;
     parsed?;
     ctx.cfg.path = ctx.files[0].display().to_string();
-    validate(&ctx.cfg).map_err(|message| ParseError {
+    validate_parsed(&mut ctx.cfg, ctx.headset_poll_explicit).map_err(|message| ParseError {
         file: canonical.display().to_string(),
         line: 0,
         message,
@@ -136,6 +138,7 @@ pub fn parse_standalone(contents: &[u8]) -> Result<Config, ParseError> {
     const SOURCE: &str = "standalone-configuration";
     let mut ctx = ParseContext {
         cfg: Config::default(),
+        headset_poll_explicit: false,
         stack: Vec::new(),
         files: vec![PathBuf::from(SOURCE)],
         signatures: Vec::new(),
@@ -151,12 +154,20 @@ pub fn parse_standalone(contents: &[u8]) -> Result<Config, ParseError> {
         message: "configuration must be valid UTF-8".into(),
     })?;
     ctx.parse_lines(SOURCE, text, 0, true)?;
-    validate(&ctx.cfg).map_err(|message| ParseError {
+    validate_parsed(&mut ctx.cfg, ctx.headset_poll_explicit).map_err(|message| ParseError {
         file: SOURCE.into(),
         line: 0,
         message,
     })?;
     Ok(ctx.cfg)
+}
+
+fn validate_parsed(cfg: &mut Config, headset_poll_explicit: bool) -> Result<(), String> {
+    if !headset_poll_explicit && cfg.headset_stale_after < DEFAULT_HEADSET_POLL {
+        // Keep the old auto cadence when a saved stale timeout needs it.
+        cfg.headset_poll = Duration::from_secs(15);
+    }
+    validate(cfg)
 }
 
 impl ParseContext {
@@ -505,7 +516,10 @@ impl ParseContext {
             "presentmon_exclude" => cfg.presentmon_exclude = v.to_vec(),
             "stutter_threshold_ms" => cfg.stutter_threshold_ms = floatv(v)?,
             "headset_enabled" => cfg.headset_enabled = boolv(v)?,
-            "headset_poll_ms" => cfg.headset_poll = ms_auto(v, DEFAULT_HEADSET_POLL)?,
+            "headset_poll_ms" => {
+                cfg.headset_poll = ms_auto(v, DEFAULT_HEADSET_POLL)?;
+                self.headset_poll_explicit = !v[0].eq_ignore_ascii_case("auto");
+            }
             "headset_query_timeout_ms" => {
                 cfg.headset_query_timeout = ms_auto(v, Duration::from_millis(1200))?;
             }
@@ -964,6 +978,28 @@ mod tests {
     }
 
     #[test]
+    fn legacy_headset_stale_timeout_preserves_the_automatic_poll() {
+        for profile in [
+            b"headset_poll_ms AUTO\nheadset_stale_ms 30000\n".as_slice(),
+            b"headset_stale_ms 15000\nheadset_poll_ms auto\n".as_slice(),
+            b"headset_stale_ms 299999\n".as_slice(),
+        ] {
+            let parsed = parse_standalone(profile).unwrap();
+            assert_eq!(parsed.headset_poll, Duration::from_secs(15));
+        }
+        assert_eq!(
+            parse_standalone(b"headset_stale_ms 30000\n")
+                .unwrap()
+                .headset_stale_after,
+            Duration::from_secs(30)
+        );
+        assert!(parse_standalone(b"headset_poll_ms 300000\nheadset_stale_ms 30000\n").is_err());
+        assert!(parse_standalone(b"headset_poll_ms auto\nheadset_stale_ms 14999\n").is_err());
+        let parsed = parse_standalone(b"headset_poll_ms 4000\nheadset_stale_ms 5000\n").unwrap();
+        assert_eq!(parsed.headset_poll, Duration::from_secs(4));
+    }
+
+    #[test]
     fn presentmon_pane_modes_use_standard_boolean_grammar() {
         let cfg = parse_standalone(b"presentmon_deferred 0\npresentmon_persist yes\n").unwrap();
         assert!(!cfg.presentmon_deferred);
@@ -1214,6 +1250,31 @@ mod tests {
         assert_eq!(loaded.config.preview_scale, 5);
         assert_eq!(loaded.files.len(), 2);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn headset_compatibility_uses_the_last_poll_setting_across_includes() {
+        let dir = std::env::temp_dir().join(format!("lcdsirplus-headset-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("main.txt");
+        let included = dir.join("headset.txt");
+        std::fs::write(
+            &path,
+            "headset_poll_ms 300000\ninclude headset.txt\nheadset_stale_ms 30000\n",
+        )
+        .unwrap();
+        std::fs::write(&included, "headset_poll_ms auto\n").unwrap();
+        let auto = load(&path);
+        std::fs::write(&included, "headset_poll_ms 300000\n").unwrap();
+        let explicit = load(&path);
+        std::fs::remove_file(included).unwrap();
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+
+        let auto = auto.unwrap().config;
+        assert_eq!(auto.headset_poll, Duration::from_secs(15));
+        assert_eq!(auto.headset_stale_after, Duration::from_secs(30));
+        assert!(explicit.is_err());
     }
 
     #[test]
