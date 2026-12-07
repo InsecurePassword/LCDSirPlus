@@ -14,7 +14,7 @@ Builds the release into .\artifacts\release.
 #>
 #Requires -Version 7.0
 [CmdletBinding()]
-param([string]$OutputDir = '.\artifacts\release')
+param([string]$OutputDir = '.\artifacts\release', [string]$Version)
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2.0
@@ -22,7 +22,13 @@ $repo = Split-Path $PSScriptRoot -Parent
 Set-Location -LiteralPath $repo
 . (Join-Path $PSScriptRoot 'Package.Common.ps1')
 
-$version = '0.4.0'
+if ([string]::IsNullOrWhiteSpace($Version)) {
+    $manifest = [IO.File]::ReadAllText((Join-Path $repo 'Cargo.toml'), [Text.Encoding]::UTF8)
+    $manifestMatch = [regex]::Match($manifest, '(?s)\[package\].*?^version\s*=\s*"([^"]+)"', 'Multiline')
+    if (-not $manifestMatch.Success) { throw 'cannot derive the release version from Cargo.toml' }
+    $Version = $manifestMatch.Groups[1].Value
+}
+$version = $Version
 $artifactsRoot = [IO.Path]::GetFullPath((Join-Path $repo 'artifacts'))
 Assert-SafeLocalDirectory -Path $artifactsRoot -AllowMissing | Out-Null
 [IO.Directory]::CreateDirectory($artifactsRoot) | Out-Null

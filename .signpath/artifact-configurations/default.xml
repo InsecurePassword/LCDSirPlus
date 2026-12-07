@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<artifact-configuration xmlns="http://signpath.io/artifact-configuration/v1">
+  <!-- Only LCDSirPlus-authored binaries are signed with the Foundation
+       certificate. Bundled prerequisite and third-party binaries (PawnIO,
+       PresentMon, LibreHardwareMonitor, HidSharp, Microsoft .NET) keep their
+       own publisher signatures and are intentionally outside this set. -->
+  <zip-file>
+    <pe-file-set>
+      <include path="LCDSirPlus.*-win-x64-setup.exe" />
+      <include path="LCDSirPlus.exe" />
+      <include path="lcdsirplus_discord.dll" />
+      <for-each>
+        <authenticode-sign />
+      </for-each>
+    </pe-file-set>
+    <directory path="thermal">
+      <pe-file-set>
+        <include path="LCDSirPlus.Thermal.exe" />
+        <for-each>
+          <authenticode-sign />
+        </for-each>
+      </pe-file-set>
+    </directory>
+  </zip-file>
+</artifact-configuration>

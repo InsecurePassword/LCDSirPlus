@@ -1,0 +1,61 @@
+name: release
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Normalize checkout line endings
+        shell: pwsh
+        run: |
+          git config core.autocrlf false
+          git config core.eol lf
+
+      - name: Install pinned Rust toolchain
+        shell: pwsh
+        run: rustup toolchain install 1.97.1 --profile minimal --component clippy --component rustfmt --target x86_64-pc-windows-msvc
+
+      - name: Prime offline cargo cache
+        shell: pwsh
+        run: cargo fetch --locked
+
+      - name: Download and verify pinned third-party tooling
+        shell: pwsh
+        run: |
+          ./scripts/Acquire-PresentMon.ps1
+          ./scripts/Acquire-InnoSetup.ps1
+          ./scripts/Acquire-PawnIO.ps1
+
+      - name: Build, gate and package release
+        shell: pwsh
+        run: ./scripts/Build.ps1 -OutputDir '.\artifacts\release'
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: lcdsirplus-release
+          path: artifacts/release/*
+          if-no-files-found: error
+
+      # Code signing (SignPath Foundation) is enabled after approval. The sign
+      # job and its wiring point are documented in docs/SIGNPATH-APPLICATION.md;
+      # signing must replace the loose binaries BEFORE package assembly so the
+      # portable ZIP and installer embed signed files.
+      - name: Publish draft release
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $assets = @(Get-ChildItem 'artifacts/release' -File | ForEach-Object { $_.FullName })
+          gh release create $tag --draft --title $tag --notes "Automated CI build of $tag." $assets
