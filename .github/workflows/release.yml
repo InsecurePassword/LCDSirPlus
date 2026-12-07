@@ -45,10 +45,7 @@ jobs:
           path: artifacts/release/*
           if-no-files-found: error
 
-      # Code signing (SignPath Foundation) is enabled after approval. The sign
-      # job and its wiring point are documented in docs/SIGNPATH-APPLICATION.md;
-      # signing must replace the loose binaries BEFORE package assembly so the
-      # portable ZIP and installer embed signed files.
+      # Sign the app payload before packaging and the installer after assembly.
       - name: Publish draft release
         if: startsWith(github.ref, 'refs/tags/')
         shell: pwsh

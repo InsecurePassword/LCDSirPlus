@@ -36,6 +36,8 @@ The preview works without either.
    authorized Discord application. The [manual](docs/INSTRUCTION-MANUAL.md)
    walks through those setups.
 
+[Code signing policy](docs/CODE-SIGNING.md) · [Privacy policy](docs/CODE-SIGNING.md#privacy-policy)
+
 ## Make it yours
 
 Open `lcdsirplus.txt` in Notepad. For an installed copy, press **Win+R** and
@@ -90,6 +92,6 @@ Option 3: CPU/RAM and network, the original LCDSirReal layout.
 
 ## Help and documentation
 
-[Full user manual](docs/INSTRUCTION-MANUAL.md) · [PDF manual](docs/LCDSirPlus-Instruction-Manual.pdf) · [Configuration reference](docs/CONFIGURATION.md) · [Release notes](RELEASE-NOTES.md) · [Code signing policy](docs/CODE-SIGNING.md)
+[Full user manual](docs/INSTRUCTION-MANUAL.md) · [PDF manual](docs/LCDSirPlus-Instruction-Manual.pdf) · [Configuration reference](docs/CONFIGURATION.md) · [Release notes](RELEASE-NOTES.md)
 
 LCDSirPlus is open source under the [MIT license](LICENSE).
