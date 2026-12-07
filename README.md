@@ -36,6 +36,12 @@ The preview works without either.
    authorized Discord application. The [manual](docs/INSTRUCTION-MANUAL.md)
    walks through those setups.
 
+   **Installation Note** - Until the application can be digitally signed, the only solution for current installation issues is to disable **Smart App Control** in **Windows Security**.  
+   `Windows Security → App & browser control → Smart App Control settings`
+
+   I am currently working on getting the application digitally signed by **SignPath** which will (hopefully) resolve Windows Smart Screen/Smart App Control blocking the full installation (and possibly the portable version).
+
+
 [Code signing policy](docs/CODE-SIGNING.md) · [Privacy policy](docs/CODE-SIGNING.md#privacy-policy)
 
 ## Make it yours
