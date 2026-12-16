@@ -83,7 +83,7 @@ pub fn run_hardware_discover() -> i32 {
     let discovery = crate::backends::hid::discover();
     println!("interfaces scanned: {}", discovery.scanned);
     if discovery.candidates.is_empty() {
-        println!("G13 candidate: NONE");
+        println!("G13/G15 candidate: NONE");
     } else {
         for c in &discovery.candidates {
             println!("{}", hardware_candidate_summary(c));
@@ -100,8 +100,11 @@ pub fn run_hardware_discover() -> i32 {
 }
 
 fn hardware_candidate_summary(c: &crate::backends::hid::CandidateInfo) -> String {
+    let label = c
+        .model()
+        .map_or("G13", crate::backends::g13::HidModel::label);
     format!(
-        "G13 candidate: vid={:04x} pid={:04x} usage={:04x}:{:04x} reports={}/{}",
+        "{label} candidate: vid={:04x} pid={:04x} usage={:04x}:{:04x} reports={}/{}",
         c.vid, c.pid, c.usage_page, c.usage, c.input_report_length, c.output_report_length
     )
 }
@@ -2656,6 +2659,22 @@ mod tests {
             "G13 candidate: vid=046d pid=c21c usage=ff00:0001 reports=9/992"
         );
         assert!(!summary.contains(&candidate.device_path));
+
+        let g15_candidate = crate::backends::hid::CandidateInfo {
+            device_path: r"\\?\hid#vid_046d&pid_c222#private-instance".into(),
+            vid: 0x046d,
+            pid: 0xc222,
+            usage_page: 0xff00,
+            usage: 0x0000,
+            input_report_length: 9,
+            output_report_length: 992,
+        };
+        let g15_summary = hardware_candidate_summary(&g15_candidate);
+        assert_eq!(
+            g15_summary,
+            "G15 candidate: vid=046d pid=c222 usage=ff00:0000 reports=9/992"
+        );
+        assert!(!g15_summary.contains(&g15_candidate.device_path));
     }
 
     #[test]

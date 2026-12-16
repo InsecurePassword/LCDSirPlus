@@ -378,9 +378,15 @@ fn poll_buttons(
 ) -> Result<(), String> {
     let mut raw = [0u8; 8];
     let read = match transport {
-        Transport::DirectHid(device) => device
-            .read_input_timeout(&mut raw, timeout)
-            .map_err(|error| error.to_string()),
+        Transport::DirectHid(device) => {
+            if let Some(states) = device
+                .read_buttons_timeout(timeout)
+                .map_err(|error| error.to_string())?
+            {
+                buttons.extend(transitions.observe(states));
+            }
+            return Ok(());
+        }
         Transport::DirectSdk(device) => {
             let (connected, states) = device.poll().map_err(|error| error.to_string())?;
             if !connected {

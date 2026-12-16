@@ -13,13 +13,68 @@ use crate::render::Frame;
 
 pub const G13_VENDOR_ID: u16 = 0x046d;
 pub const G13_PRODUCT_ID: u16 = 0xc21c;
+pub const G15_PRODUCT_ID: u16 = 0xc222;
 pub const G13_USAGE_PAGE: u16 = 0xff00;
 pub const G13_USAGE: u16 = 0x0000;
 pub const G13_INPUT_REPORT_LENGTH: usize = 8;
+pub const G15_INPUT_REPORT_LENGTH: usize = 9;
+pub const MAX_INPUT_REPORT_LENGTH: usize = G15_INPUT_REPORT_LENGTH;
 pub const G13_OUTPUT_REPORT_LENGTH: usize = 992;
 pub const G13_LCD_HEADER_LENGTH: usize = 32;
 pub const G13_LCD_REPORT_ID: u8 = 0x03;
 pub const G13_INPUT_REPORT_ID: u8 = 0x01;
+pub const G15_INPUT_REPORT_ID: u8 = 0x02;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HidModel {
+    G13,
+    G15,
+}
+
+impl HidModel {
+    pub fn from_identity(
+        vid: u16,
+        pid: u16,
+        usage_page: u16,
+        usage: u16,
+        input_report_length: u16,
+        output_report_length: u16,
+    ) -> Option<Self> {
+        if vid != G13_VENDOR_ID
+            || usage_page != G13_USAGE_PAGE
+            || usage != G13_USAGE
+            || output_report_length as usize != G13_OUTPUT_REPORT_LENGTH
+        {
+            return None;
+        }
+        match (pid, input_report_length as usize) {
+            (G13_PRODUCT_ID, G13_INPUT_REPORT_LENGTH) => Some(Self::G13),
+            (G15_PRODUCT_ID, G15_INPUT_REPORT_LENGTH) => Some(Self::G15),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::G13 => "G13",
+            Self::G15 => "G15",
+        }
+    }
+
+    pub fn input_report_length(self) -> usize {
+        match self {
+            Self::G13 => G13_INPUT_REPORT_LENGTH,
+            Self::G15 => G15_INPUT_REPORT_LENGTH,
+        }
+    }
+
+    pub fn input_report_id(self) -> u8 {
+        match self {
+            Self::G13 => G13_INPUT_REPORT_ID,
+            Self::G15 => G15_INPUT_REPORT_ID,
+        }
+    }
+}
 
 #[cfg(test)]
 thread_local! {
@@ -31,7 +86,7 @@ pub(super) fn reset_pack_report_count() -> Option<usize> {
     PACK_REPORT_CALLS.with(|calls| calls.replace(Some(0)))
 }
 
-/// Pack a 160x43 logical frame into the 992-byte G13 output report.
+/// Pack a 160x43 logical frame into the 992-byte GamePanel LCD output report.
 pub fn pack_report(frame: &Frame) -> [u8; G13_OUTPUT_REPORT_LENGTH] {
     #[cfg(test)]
     PACK_REPORT_CALLS.with(|calls| {
@@ -59,7 +114,7 @@ pub fn blank_report() -> [u8; G13_OUTPUT_REPORT_LENGTH] {
     report
 }
 
-/// Parse the 8-byte input report into LCD button states (buttons 1..4).
+/// Parse the 8-byte G13 input report into LCD button states (buttons 1..4).
 pub fn parse_input(report: &[u8]) -> Result<[bool; 4], String> {
     if report.len() != G13_INPUT_REPORT_LENGTH {
         return Err(format!(
@@ -77,6 +132,38 @@ pub fn parse_input(report: &[u8]) -> Result<[bool; 4], String> {
     let mut buttons = [false; 4];
     for (i, button) in buttons.iter_mut().enumerate() {
         *button = report[6] & (0x02u8 << i) != 0;
+    }
+    Ok(buttons)
+}
+
+/// Parse a G13 (8-byte) or G15 v1 (9-byte) input report into LCD button states (buttons 1..4).
+pub fn parse_input_for(model: HidModel, report: &[u8]) -> Result<[bool; 4], String> {
+    match model {
+        HidModel::G13 => parse_input(report),
+        HidModel::G15 => parse_g15_input(report),
+    }
+}
+
+fn parse_g15_input(report: &[u8]) -> Result<[bool; 4], String> {
+    if report.len() != G15_INPUT_REPORT_LENGTH {
+        return Err(format!(
+            "HID input report length {}, want {}",
+            report.len(),
+            G15_INPUT_REPORT_LENGTH
+        ));
+    }
+    if report[0] != G15_INPUT_REPORT_ID {
+        return Err(format!(
+            "HID input report ID 0x{:02x}, want 0x{:02x}",
+            report[0], G15_INPUT_REPORT_ID
+        ));
+    }
+    // Per Linux drivers/hid/hid-lg-g15.c (lg_g15_event):
+    // byte 8 bit 0x80 is the leftmost round LCD menu button;
+    // bytes 2..=5 bit 0x80 are the 4 soft buttons directly below the LCD.
+    let mut buttons = [false; 4];
+    for (i, button) in buttons.iter_mut().enumerate() {
+        *button = report[2 + i] & 0x80 != 0;
     }
     Ok(buttons)
 }
@@ -161,5 +248,65 @@ mod tests {
         let mut r = [0u8; 8];
         r[0] = 0x02;
         assert!(parse_input(&r).is_err(), "wrong report ID");
+    }
+
+    #[test]
+    fn hid_model_matches_g13_and_g15_v1_only() {
+        assert_eq!(
+            HidModel::from_identity(0x046d, 0xc21c, 0xff00, 0x0000, 8, 992),
+            Some(HidModel::G13)
+        );
+        assert_eq!(
+            HidModel::from_identity(0x046d, 0xc222, 0xff00, 0x0000, 9, 992),
+            Some(HidModel::G15)
+        );
+        assert_eq!(
+            HidModel::from_identity(0x046d, 0xc222, 0xff00, 0x0000, 8, 992),
+            None
+        );
+        assert_eq!(
+            HidModel::from_identity(0x046d, 0xc21c, 0xff00, 0x0000, 9, 992),
+            None
+        );
+        assert_eq!(
+            HidModel::from_identity(0x046d, 0xc221, 0xff00, 0x0001, 8, 21),
+            None
+        );
+    }
+
+    #[test]
+    fn parse_g15_input_button_bits_and_framing() {
+        let mut r = [0u8; 9];
+        r[0] = 0x02;
+        // Round left menu button (byte 8 bit 0x80) and non-LCD bits should not trigger slots 0..3.
+        r[8] = 0x80;
+        r[1] = 0x7f;
+        assert_eq!(
+            parse_input_for(HidModel::G15, &r).unwrap(),
+            [false, false, false, false]
+        );
+        // Individual soft buttons in bytes 2..=5 bit 0x80.
+        for i in 0..4 {
+            let mut report = [0u8; 9];
+            report[0] = 0x02;
+            report[2 + i] = 0x80;
+            let mut expected = [false; 4];
+            expected[i] = true;
+            assert_eq!(
+                parse_input_for(HidModel::G15, &report).unwrap(),
+                expected,
+                "button {i}"
+            );
+        }
+        r[2] = 0x80;
+        r[4] = 0x80;
+        assert_eq!(
+            parse_input_for(HidModel::G15, &r).unwrap(),
+            [true, false, true, false]
+        );
+        assert!(parse_input_for(HidModel::G15, &[0x02; 8]).is_err());
+        let mut wrong_id = [0u8; 9];
+        wrong_id[0] = 0x01;
+        assert!(parse_input_for(HidModel::G15, &wrong_id).is_err());
     }
 }

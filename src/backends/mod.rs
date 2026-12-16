@@ -21,7 +21,7 @@ use std::sync::atomic::AtomicUsize;
 
 use crate::config::Config;
 use crate::input::{ButtonTracker, Event};
-use g13::{pack_report, parse_input, G13_OUTPUT_REPORT_LENGTH};
+use g13::{pack_report, G13_OUTPUT_REPORT_LENGTH};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BackendKind {
@@ -887,16 +887,7 @@ impl PhysicalDevice {
 
     fn poll(&self, timeout: Duration) -> Result<Option<[bool; 4]>, LossError> {
         match self {
-            Self::Hid(device) => {
-                let mut raw = [0u8; 8];
-                if device.read_input_timeout(&mut raw, timeout)? {
-                    parse_input(&raw)
-                        .map(Some)
-                        .map_err(|reason| LossError::new(LossCause::ProbeFail, reason))
-                } else {
-                    Ok(None)
-                }
-            }
+            Self::Hid(device) => device.read_buttons_timeout(timeout),
             Self::Sdk(device) => {
                 let (connected, buttons) = device.poll()?;
                 if connected {
