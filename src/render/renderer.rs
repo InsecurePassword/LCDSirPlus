@@ -17,7 +17,7 @@ use crate::telemetry::PROBE_INDETERMINATE;
 
 /// Overlay knobs the renderer reads from configuration.
 #[derive(Clone, Copy, Debug)]
-pub struct OverlayOptions {
+pub struct OverlayOptions<'a> {
     pub main_display: i32,
     pub discord_fulldash: bool,
     pub discord_linger: Duration,
@@ -30,9 +30,11 @@ pub struct OverlayOptions {
     pub fps_graph_ceiling: f64,
     pub cpu_temp_max_c: f64,
     pub gpu_temp_max_c: f64,
+    pub custom_temp_label: &'a str,
+    pub custom_temp_decimals: i32,
 }
 
-impl Default for OverlayOptions {
+impl Default for OverlayOptions<'_> {
     fn default() -> Self {
         OverlayOptions {
             main_display: 1,
@@ -47,11 +49,13 @@ impl Default for OverlayOptions {
             fps_graph_ceiling: 240.0,
             cpu_temp_max_c: 90.0,
             gpu_temp_max_c: 90.0,
+            custom_temp_label: "CUSTOM",
+            custom_temp_decimals: 0,
         }
     }
 }
 
-impl OverlayOptions {
+impl OverlayOptions<'_> {
     pub fn shows_discord_fulldash(&self, state: &DiscordState) -> bool {
         self.discord_fulldash
             && state.connected
@@ -91,7 +95,7 @@ impl Renderer {
         Renderer::default()
     }
 
-    pub fn render(&mut self, s: &Snapshot, opts: OverlayOptions, v: &View) -> Frame {
+    pub fn render(&mut self, s: &Snapshot, opts: OverlayOptions<'_>, v: &View) -> Frame {
         self.now = s.now;
         self.capture(s);
         let mut f = Frame::new();
@@ -162,7 +166,7 @@ impl Renderer {
         }
     }
 
-    fn dashboard(&mut self, f: &mut Frame, s: &Snapshot, v: &View, opts: &OverlayOptions) {
+    fn dashboard(&mut self, f: &mut Frame, s: &Snapshot, v: &View, opts: &OverlayOptions<'_>) {
         let mut date = s.date_text.clone();
         if text_width(&date, 1) + text_width(&s.time_text, 1) + 3 > WIDTH as i32 {
             date = s.date_short_text.clone();
@@ -451,7 +455,7 @@ impl Renderer {
         i: usize,
         module: &str,
         s: &Snapshot,
-        opts: &OverlayOptions,
+        opts: &OverlayOptions<'_>,
         v: &View,
     ) {
         let (x, w) = slot_bounds(i);
@@ -659,6 +663,24 @@ impl Renderer {
                 0,
                 "C",
             ),
+            "CUSTOM_TEMP" => {
+                let label = if opts.custom_temp_label.trim().is_empty() {
+                    "CUSTOM"
+                } else {
+                    opts.custom_temp_label
+                };
+                self.reading_numeric_slot(
+                    f,
+                    left,
+                    width,
+                    label,
+                    &s.readings,
+                    MetricKey::CustomTemp,
+                    ValueKind::Celsius,
+                    opts.custom_temp_decimals.clamp(0, 1),
+                    "\u{00B0}",
+                )
+            }
             "CPU_FAN" => self.reading_numeric_slot(
                 f,
                 left,
@@ -1695,7 +1717,7 @@ fn canonical_percent_metric(
     metric
 }
 
-fn discord_title<'a>(state: &'a DiscordState, opts: &OverlayOptions) -> &'a str {
+fn discord_title<'a>(state: &'a DiscordState, opts: &OverlayOptions<'_>) -> &'a str {
     if opts.discord_show_channel && !state.channel_name.is_empty() {
         &state.channel_name
     } else {
@@ -1703,7 +1725,7 @@ fn discord_title<'a>(state: &'a DiscordState, opts: &OverlayOptions) -> &'a str 
     }
 }
 
-fn discord_fulldash(f: &mut Frame, state: &DiscordState, opts: &OverlayOptions) {
+fn discord_fulldash(f: &mut Frame, state: &DiscordState, opts: &OverlayOptions<'_>) {
     let mut speakers: Vec<_> = state
         .speakers
         .iter()
@@ -1736,7 +1758,7 @@ fn discord_fulldash(f: &mut Frame, state: &DiscordState, opts: &OverlayOptions) 
 fn discord_slot_text(
     state: &DiscordState,
     now: Option<SystemTime>,
-    opts: &OverlayOptions,
+    opts: &OverlayOptions<'_>,
     width: i32,
 ) -> (String, String) {
     let title = discord_title(state, opts).to_owned();
@@ -2300,6 +2322,13 @@ mod tests {
                 ValueKind::Celsius,
                 42.0,
                 "board",
+                now,
+            ),
+            Reading::current_number(
+                MetricKey::CustomTemp,
+                ValueKind::Celsius,
+                32.4,
+                "custom",
                 now,
             ),
             Reading::current_number(
@@ -3592,7 +3621,7 @@ mod tests {
     #[test]
     fn canonical_registry_dispatches_all_modules_with_bounded_frames() {
         // ALERTS and BOTTLENECK remain retired; the compact DISCORD pane is still selectable.
-        assert_eq!(crate::config::MODULES.len(), 50);
+        assert_eq!(crate::config::MODULES.len(), 51);
         let normal = audit_snapshot();
         let edge = edge_snapshot();
         let status = status_snapshot();
@@ -4241,5 +4270,72 @@ mod tests {
         assert!(discord_slot_text(&state, Some(now), &show_self, 37)
             .1
             .ends_with("+1"));
+    }
+
+    #[test]
+    fn custom_temp_renders_configured_label_precision_and_states() {
+        let assert_slot_rows = |frame: &Frame, header: &str, value: &str| {
+            let mut expected = Frame::new();
+            expected.text_centered(1, 38, 27, header, 1, true);
+            expected.text_centered(1, 38, 35, value, 1, true);
+            for y in 26..43 {
+                for x in 1..39 {
+                    assert_eq!(
+                        frame.get(x, y),
+                        expected.get(x, y),
+                        "header={header:?} value={value:?} pixel ({x},{y})"
+                    );
+                }
+            }
+        };
+        let now = at(30);
+        let view = View {
+            slot_modules: [
+                "CUSTOM_TEMP".into(),
+                "CLOCK".into(),
+                "CLOCK".into(),
+                "CLOCK".into(),
+            ],
+            ..Default::default()
+        };
+
+        // Unavailable when no HWiNFO custom temperature reading exists.
+        let mut s = sample_snapshot();
+        let frame = Renderer::new().render(&s, OverlayOptions::default(), &view);
+        assert_slot_rows(&frame, "CUSTOM", "N/A");
+
+        // Default label ("CUSTOM") and default 0 decimal places ("32°").
+        s.readings.metrics.push(Reading::current_number(
+            MetricKey::CustomTemp,
+            ValueKind::Celsius,
+            32.4,
+            "hwinfo",
+            now,
+        ));
+        let frame = Renderer::new().render(&s, OverlayOptions::default(), &view);
+        assert_slot_rows(&frame, "CUSTOM", "32\u{00B0}");
+
+        // Custom label ("WATER") and 1 decimal place ("32.4°").
+        let water_opts = OverlayOptions {
+            custom_temp_label: "WATER",
+            custom_temp_decimals: 1,
+            ..Default::default()
+        };
+        let frame = Renderer::new().render(&s, water_opts, &view);
+        assert_slot_rows(&frame, "WATER", "32.4\u{00B0}");
+
+        // Long custom label clips cleanly with "..." to fit the 38 px slot width.
+        let long_opts = OverlayOptions {
+            custom_temp_label: "WATER COOLANT",
+            custom_temp_decimals: 1,
+            ..Default::default()
+        };
+        let frame = Renderer::new().render(&s, long_opts, &view);
+        assert_slot_rows(&frame, "WATER ...", "32.4\u{00B0}");
+
+        // Stale reading renders STALE under the configured header.
+        s.readings.metrics.last_mut().unwrap().freshness = Freshness::Stale;
+        let frame = Renderer::new().render(&s, water_opts, &view);
+        assert_slot_rows(&frame, "WATER", "STALE");
     }
 }

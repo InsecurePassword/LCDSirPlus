@@ -96,6 +96,10 @@ pump_max_rpm            0
 # appropriately licensed HWiNFO Pro for unattended use.
 # hwinfo_cpu_temp_sensor "<exact sensor original label>"
 # hwinfo_cpu_temp_reading "<exact temperature original label>"
+# hwinfo_custom_temp_sensor "<exact sensor original label>"
+# hwinfo_custom_temp_reading "<exact temperature original label>"
+custom_temp_label       CUSTOM
+custom_temp_decimals    0             # 0 | 1
 # hwinfo_total_power_sensor "System"
 # hwinfo_total_power_reading "Total Power"
 # hwinfo_cpu_power_sensor "CPU [#0]"

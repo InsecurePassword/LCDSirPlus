@@ -291,6 +291,7 @@ In an installed or portable package, open `modules.md` beside `LCDSirPlus.exe`.
 | `SYSTEM_BATTERY` | Shows AC, battery, and charging. What you need: Built into Windows and LCDSirPlus; no extra software. |
 | `HARD_FAULTS` | Shows memory-to-disk pressure. What you need: Built into Windows and LCDSirPlus; no extra software. |
 | `PROC_HANG` | Shows a hung-window target. With no target, including while disabled, the next eligible option appears temporarily or the slot shows CLEAR. What you need: Physical-button testing is pending; leave `hang_enabled 0`. |
+| `CUSTOM_TEMP` | Shows a custom temperature reading with a configurable label and precision. What you need: HWiNFO, installed and set up with the matching temperature sensor and reading selected. |
 
 ## Show game FPS
 
@@ -381,7 +382,19 @@ and use the local collector only.
 
 8. Save and validate.
 
-Both settings must be present together. HWiNFO64 Free shared-memory monitoring
+To display any other HWiNFO temperature sensor—such as a motherboard
+water-temperature header—add `CUSTOM_TEMP` to one of `slot_0` through `slot_3`
+and set the custom pair, optional slot header label (up to 9 characters fit
+without `...`), and decimal places (`0` or `1`):
+
+```text
+hwinfo_custom_temp_sensor  "ASUS EC"
+hwinfo_custom_temp_reading "Water_In"
+custom_temp_label          "WATER"
+custom_temp_decimals       1
+```
+
+Both settings in each sensor/reading pair must be present together. HWiNFO64 Free shared-memory monitoring
 has a 12-hour limit. For unattended use, use HWiNFO32 or an appropriately
 licensed HWiNFO Pro. LCDSirPlus does not start or configure HWiNFO.
 

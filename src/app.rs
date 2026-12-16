@@ -490,6 +490,8 @@ pub fn run(opts: RunOptions) -> Result<i32, (i32, String)> {
                 fps_graph_ceiling: cfg.fps_graph_ceiling,
                 cpu_temp_max_c: cfg.cpu_temp_max_c,
                 gpu_temp_max_c: cfg.gpu_temp_max_c,
+                custom_temp_label: &cfg.custom_temp_label,
+                custom_temp_decimals: cfg.custom_temp_decimals,
                 ..network_overlay_options(&cfg)
             };
             let frame = renderer.render(&snapshot, overlay_opts, &view);
@@ -945,6 +947,7 @@ fn module_provider_consumers(module: &str) -> &'static [&'static str] {
     match module.to_ascii_uppercase().as_str() {
         "HEADSET_BATTERY" => &["headset"],
         "CPU_TEMP" | "CPU_TEMP_GRAPH" => &["hwinfo", "lhm"],
+        "CUSTOM_TEMP" => &["hwinfo"],
         "GPU_TEMP" | "GPU_TEMP_GRAPH" => &["gpu", "lhm"],
         "THERMALS" => &["hwinfo", "lhm", "gpu"],
         "GPU_LOAD" | "GPU_LOAD_GRAPH" | "VRAM_USAGE" => &["gpu"],
@@ -1242,7 +1245,7 @@ fn discord_runtime_config(cfg: &Config, demanded: bool) -> Config {
     effective
 }
 
-fn network_overlay_options(cfg: &Config) -> OverlayOptions {
+fn network_overlay_options(cfg: &Config) -> OverlayOptions<'static> {
     OverlayOptions {
         network_graph_ceiling_download_mbps: cfg.network_graph_ceiling_download_mbps,
         network_graph_ceiling_upload_mbps: cfg.network_graph_ceiling_upload_mbps,
@@ -1385,6 +1388,8 @@ pub fn run_hardware_test(
             main_display: cfg.main_display,
             cpu_temp_max_c: cfg.cpu_temp_max_c,
             gpu_temp_max_c: cfg.gpu_temp_max_c,
+            custom_temp_label: &cfg.custom_temp_label,
+            custom_temp_decimals: cfg.custom_temp_decimals,
             ..network_overlay_options(&cfg)
         },
         &View {
@@ -7135,6 +7140,13 @@ mod tests {
                 | crate::telemetry::consumer_bit("lhm")
                 | crate::telemetry::consumer_bit("gpu"),
             "temperature displays demand only gated providers: the union adds no extended bits"
+        );
+        let custom = slots_showing(["CUSTOM_TEMP", "CLOCK", "CLOCK", "CLOCK"]);
+        assert_eq!(
+            provider_consumer_bits(&custom, &quiescent1, false)
+                | provider_demand_bits(&slots_current(&custom), &custom, &quiescent1),
+            crate::telemetry::consumer_bit("hwinfo") | crate::telemetry::consumer_bit("gpu"),
+            "CUSTOM_TEMP demands hwinfo only (plus fixed-bar gpu), never lhm or extended providers"
         );
     }
 

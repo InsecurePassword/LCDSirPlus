@@ -1,6 +1,6 @@
 # LCDSirPlus Button Options
 
-This is the canonical quick reference for all 50 button options, in source
+This is the canonical quick reference for all 51 button options, in source
 order. Its table is mirrored exactly in the instruction manual and PDF. For
 setup and editing steps, see the
 [instruction manual](docs/INSTRUCTION-MANUAL.md#choose-layouts-and-button-options).
@@ -62,3 +62,4 @@ that names either one is rejected and the last valid configuration stays active.
 | `SYSTEM_BATTERY` | Shows AC, battery, and charging. What you need: Built into Windows and LCDSirPlus; no extra software. |
 | `HARD_FAULTS` | Shows memory-to-disk pressure. What you need: Built into Windows and LCDSirPlus; no extra software. |
 | `PROC_HANG` | Shows a hung-window target. With no target, including while disabled, the next eligible option appears temporarily or the slot shows CLEAR. What you need: Physical-button testing is pending; leave `hang_enabled 0`. |
+| `CUSTOM_TEMP` | Shows a custom temperature reading with a configurable label and precision. What you need: HWiNFO, installed and set up with the matching temperature sensor and reading selected. |

@@ -47,9 +47,9 @@ characters. One line can contain at most 256 values. Other limits are 8 include
 levels, 64 files, 64 include lines, 8 MiB total input, 16384 lines, and 16 KiB
 per token. Duplicate keys with the same spelling in one file are rejected.
 
-Six keys join their values into one string before use: `date_format`,
-`time_format`, `logitech_friendly_name`, `presentmon_path`, `ccd_cache_processors`
-and `ccd_frequency_processors`. The joined value is capped at 4096 bytes, counted
+Seven keys join their values into one string before use: `date_format`,
+`time_format`, `logitech_friendly_name`, `custom_temp_label`, `presentmon_path`,
+`ccd_cache_processors` and `ccd_frequency_processors`. The joined value is capped at 4096 bytes, counted
 over every value plus the single spaces the join inserts, so the cap applies to the
 total and not only to one token. An over-limit joined value is rejected with the
 key's own name, such as `ccd_cache_processors exceeds limit of 4096 bytes`.
@@ -96,14 +96,14 @@ Layouts 2 and 3 scale inbound/IN bars with
 
 | Key | Default | Constraint |
 |---|---|---|
-| `slot_0` | `HEADSET_BATTERY CPU_TEMP CONTROLLER_BATTERY` | One or more of the 50 button values. |
+| `slot_0` | `HEADSET_BATTERY CPU_TEMP CONTROLLER_BATTERY` | One or more of the 51 button values. |
 | `slot_1` | `FPS_CURRENT NET_BOTH NET_GRAPH FRAME_TIME SESSION_TIME` | One or more button values. |
 | `slot_2` | `PROC_HANG FPS_1LOW DISK_IO DISK_IO_GRAPH GPU_TEMP PING JITTER AUDIO` | One or more button values. |
 | `slot_3` | `THERMALS POWER_LIMIT` | One or more button values. |
 
 The lists map to physical and preview buttons 1 through 4. A short press moves
 through one list. `PROC_HANG` may appear only once across all four lists. See
-the canonical [50-value button option reference](../modules.md) and the manual's
+the canonical [51-value button option reference](../modules.md) and the manual's
 [slot setup steps](INSTRUCTION-MANUAL.md#choose-layouts-and-button-options).
 
 ## Set CPU bars
@@ -197,6 +197,10 @@ exact and case-sensitive. Each pair must be fully blank or fully set.
 |---|---|---|---|
 | `hwinfo_cpu_temp_sensor` | empty | exact sensor original label; pair required | CPU temperature sensor. |
 | `hwinfo_cpu_temp_reading` | empty | exact temperature original label; pair required | CPU temperature reading. |
+| `hwinfo_custom_temp_sensor` | empty | exact sensor original label; pair required | Custom temperature sensor for `CUSTOM_TEMP`. |
+| `hwinfo_custom_temp_reading` | empty | exact temperature original label; pair required | Custom temperature reading for `CUSTOM_TEMP`. |
+| `custom_temp_label` | `CUSTOM` | non-empty; no NUL | Header label shown by `CUSTOM_TEMP` (fitted to the slot width). |
+| `custom_temp_decimals` | `0` | integer `0` or `1` | Decimal places shown by `CUSTOM_TEMP` (`0` = whole degrees, `1` = tenths). |
 | `hwinfo_total_power_sensor` | empty | exact sensor original label; pair required | Total-power sensor. |
 | `hwinfo_total_power_reading` | empty | exact power original label; pair required | Total-power reading. |
 | `hwinfo_cpu_power_sensor` | empty | exact sensor original label; pair required | CPU-package-power sensor. |

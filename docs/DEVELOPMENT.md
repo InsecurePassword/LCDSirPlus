@@ -199,10 +199,10 @@ code 10. A failed post-install step can leave program files installed.
 
 ## Update documentation
 
-`modules.md` is the canonical quick reference for all 50 values. Its table must
+`modules.md` is the canonical quick reference for all 51 values. Its table must
 contain exactly the `src/config.rs` values in code order and be mirrored exactly
-in the instruction manual/PDF. The parser/document inventory has 105 accepted
-entries, the default template has 79 active keys, and exactly four advanced
+in the instruction manual/PDF. The parser/document inventory has 128 accepted
+entries, the default template has 82 active keys, and 22 advanced
 compatibility-only keys are ignored. `scripts/Test.ps1` checks these inventories,
 source order, row parity, and required links.
 
