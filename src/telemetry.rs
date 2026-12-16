@@ -1143,10 +1143,7 @@ impl Worker {
                     "hwinfo",
                     sample.sampled_at,
                 );
-                if let Some(custom_temp_c) = sample
-                    .custom_temp_c
-                    .filter(|value| value.is_finite() && (-50.0..=200.0).contains(value))
-                {
+                if let Some(custom_temp_c) = sample.custom_temp_c {
                     self.hwinfo_readings.push(Reading::current_number(
                         MetricKey::CustomTemp,
                         ValueKind::Celsius,
@@ -4618,6 +4615,8 @@ mod tests {
     static ZD_HWINFO_SAMPLER: OnceLock<ScriptedSampler<Result<hwinfo::Sample, String>>> =
         OnceLock::new();
     static ZD_GPU_SAMPLER: OnceLock<ScriptedSampler<Result<gpu::Sample, String>>> = OnceLock::new();
+    static DNC_HWINFO_SAMPLER: OnceLock<ScriptedSampler<Result<hwinfo::Sample, String>>> =
+        OnceLock::new();
     static BO_LHM_SAMPLER: OnceLock<
         ScriptedSampler<Result<(lhm::ExtendedSample, SystemTime), String>>,
     > = OnceLock::new();
@@ -4642,6 +4641,13 @@ mod tests {
         _max_age: Duration,
     ) -> Result<hwinfo::Sample, String> {
         sampled_in_slot(&ZD_HWINFO_SAMPLER)
+    }
+
+    fn dnc_hwinfo_sampler(
+        _selectors: &hwinfo::Selectors,
+        _max_age: Duration,
+    ) -> Result<hwinfo::Sample, String> {
+        sampled_in_slot(&DNC_HWINFO_SAMPLER)
     }
 
     fn zd_gpu_sampler(
@@ -4901,6 +4907,41 @@ mod tests {
             .recv_timeout(BEHAVIORAL_WAIT)
             .expect("(P2) re-demand resumes sampling");
         release_tx.send(()).expect("release #2");
+        shutdown.store(true, Ordering::Release);
+        loop_thread.thread().unpark();
+        loop_thread
+            .join()
+            .expect("the HWiNFO loop joins within the sampler's loud 5 s budget");
+    }
+
+    #[test]
+    fn telemetry_hwinfo_loop_demand_without_configuration_never_enters_sampler() {
+        assert_injected_sampler_is_io_free("dnc_hwinfo_sampler");
+        let (enter_rx, _release_tx) =
+            install_scripted_sampler(&DNC_HWINFO_SAMPLER, vec![hwinfo_ok(1)]);
+        let config = Arc::new(RwLock::new(Config::default()));
+        assert!(
+            !hwinfo_configured(&current_config(&config)),
+            "the fixture configures no HWiNFO sensor, so the provider is not configured"
+        );
+        let generation = Arc::new(AtomicU64::new(1));
+        let consumers = Arc::new(AtomicU64::new(0));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let (tx, _rx) = mpsc::sync_channel(8);
+        let loop_thread = spawn_hwinfo(
+            Arc::clone(&config),
+            Arc::clone(&generation),
+            Arc::clone(&consumers),
+            Arc::clone(&shutdown),
+            tx,
+            dnc_hwinfo_sampler,
+        );
+        consumers.store(consumer_bit("hwinfo"), Ordering::Relaxed);
+        loop_thread.thread().unpark();
+        assert!(
+            enter_rx.recv_timeout(Duration::from_millis(1_600)).is_err(),
+            "(P1) the demanded-but-not-configured HWiNFO loop enters the sampler ZERO times across 1.6 s (>= the shipped 1 s EXTENDED_POLL cadence): enabled() parks an unconfigured provider even when the consumer demand bit is set"
+        );
         shutdown.store(true, Ordering::Release);
         loop_thread.thread().unpark();
         loop_thread
