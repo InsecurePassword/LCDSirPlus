@@ -180,7 +180,7 @@ if ([regex]::Matches($modules, $tableHeaderPattern).Count -ne 1 -or
 $moduleRows = @([regex]::Matches($modules, $tableRowPattern) | ForEach-Object { $_.Groups[1].Value })
 $manualRows = @([regex]::Matches($manual, $tableRowPattern) | ForEach-Object { $_.Groups[1].Value })
 $documentedModules = @([regex]::Matches($modules, $tableRowPattern) | ForEach-Object { $_.Groups[2].Value })
-if ($canonicalModules.Count -ne 50 -or $moduleRows.Count -ne 50 -or $manualRows.Count -ne 50) {
+if ($canonicalModules.Count -ne 51 -or $moduleRows.Count -ne 51 -or $manualRows.Count -ne 51) {
     throw "button option inventory mismatch: source=$($canonicalModules.Count), modules=$($moduleRows.Count), manual=$($manualRows.Count)"
 }
 for ($index = 0; $index -lt $canonicalModules.Count; $index++) {
@@ -193,8 +193,8 @@ $parserSource = [IO.File]::ReadAllText((Join-Path $repo 'src\parser.rs'))
 $applyBlock = [regex]::Match($parserSource, 'fn apply\(.*?match key \{(.*?)other =>', [Text.RegularExpressions.RegexOptions]::Singleline)
 if (-not $applyBlock.Success) { throw 'configuration parser key registry not found' }
 $acceptedConfigKeys = @('include') + @([regex]::Matches($applyBlock.Groups[1].Value, '"([a-z][a-z0-9_]*)"\s*(?:\||=>)') | ForEach-Object { $_.Groups[1].Value })
-$acceptedConfigKeyCount = 124
-$templateConfigKeyCount = 80
+$acceptedConfigKeyCount = 128
+$templateConfigKeyCount = 82
 $ignoredConfigKeyCount = 22
 if ($acceptedConfigKeys.Count -ne $acceptedConfigKeyCount -or
     @($acceptedConfigKeys | Group-Object | Where-Object Count -ne 1).Count -ne 0) {
@@ -249,6 +249,7 @@ $omittedSensorConfigKeys = @(
     'lhm_motherboard_temp_sensor', 'lhm_cpu_fan_control_sensor', 'lhm_cpu_fan_rpm_sensor',
     'lhm_pump_control_sensor', 'lhm_pump_rpm_sensor', 'lhm_total_power_sensor', 'lhm_cpu_power_sensor',
     'lhm_gpu_power_sensor', 'hwinfo_cpu_temp_sensor', 'hwinfo_cpu_temp_reading',
+    'hwinfo_custom_temp_sensor', 'hwinfo_custom_temp_reading',
     'hwinfo_total_power_sensor', 'hwinfo_total_power_reading', 'hwinfo_cpu_power_sensor',
     'hwinfo_cpu_power_reading', 'hwinfo_gpu_power_sensor', 'hwinfo_gpu_power_reading'
 )

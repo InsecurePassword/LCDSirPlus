@@ -48,6 +48,7 @@ pub struct Selector {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Selectors {
     pub cpu_temp: Selector,
+    pub custom_temp: Selector,
     pub total_power: Selector,
     pub cpu_package_power: Selector,
     pub gpu_board_power: Selector,
@@ -56,6 +57,7 @@ pub struct Selectors {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SelectorField {
     CpuTemp,
+    CustomTemp,
     TotalPower,
     CpuPackagePower,
     GpuBoardPower,
@@ -77,6 +79,7 @@ pub struct SelectorIssue {
 #[derive(Clone, Debug)]
 pub struct Sample {
     pub cpu_temp_c: Option<f64>,
+    pub custom_temp_c: Option<f64>,
     pub total_power_w: Option<f64>,
     pub cpu_package_power_w: Option<f64>,
     pub gpu_board_power_w: Option<f64>,
@@ -200,6 +203,13 @@ fn parse(
         SelectorField::CpuTemp,
         &mut issues,
     );
+    let custom_temp_c = select_field(
+        &decoded,
+        &selectors.custom_temp,
+        SENSOR_TYPE_TEMPERATURE,
+        SelectorField::CustomTemp,
+        &mut issues,
+    );
     let total_power_w = select_field(
         &decoded,
         &selectors.total_power,
@@ -223,6 +233,7 @@ fn parse(
     );
     Ok(Sample {
         cpu_temp_c,
+        custom_temp_c,
         total_power_w,
         cpu_package_power_w,
         gpu_board_power_w,
@@ -859,19 +870,53 @@ mod tests {
     #[test]
     fn accepts_exact_unique_temperature_with_c_and_degree_c_units() {
         let now = UNIX_EPOCH + Duration::from_secs(1001);
+        let custom_selectors = Selectors {
+            custom_temp: Selector {
+                sensor_label: "CPU Sensor".into(),
+                reading_label: "CPU Temperature".into(),
+            },
+            ..Default::default()
+        };
         for unit in [b"C".as_slice(), acp("°C").as_slice()] {
-            for value in [-50.0, 67.5, 200.0] {
+            for value in [-50.0, 32.4, 67.5, 200.0] {
+                let bytes = temperature_fixture(1, unit, value);
                 let sample = parse(
-                    &temperature_fixture(1, unit, value),
+                    &bytes,
                     &temperature_selectors(),
                     now,
                     Duration::from_secs(2),
                 )
                 .unwrap();
                 assert_eq!(sample.cpu_temp_c, Some(value));
+                assert_eq!(sample.custom_temp_c, None);
                 assert_eq!(sample.sampled_at, UNIX_EPOCH + Duration::from_secs(1000));
+
+                let custom_sample =
+                    parse(&bytes, &custom_selectors, now, Duration::from_secs(2)).unwrap();
+                assert_eq!(custom_sample.custom_temp_c, Some(value));
+                assert_eq!(custom_sample.cpu_temp_c, None);
+                assert!(custom_sample.issues.is_empty());
             }
         }
+        let missing_custom = Selectors {
+            custom_temp: Selector {
+                sensor_label: "ASUS EC".into(),
+                reading_label: "Water_In".into(),
+            },
+            ..Default::default()
+        };
+        let sample = parse(
+            &temperature_fixture(1, b"C", 32.4),
+            &missing_custom,
+            now,
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        assert_eq!(sample.custom_temp_c, None);
+        assert_eq!(
+            issue(&sample, SelectorField::CustomTemp),
+            Some(SelectorIssueKind::MissingOrAmbiguous)
+        );
     }
 
     #[test]

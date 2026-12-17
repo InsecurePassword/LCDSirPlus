@@ -56,6 +56,7 @@ pub enum MetricKey {
     VRMTemp,
     ChipsetTemp,
     MotherboardTemp,
+    CustomTemp,
     CPUFanControl,
     CPUFanRpm,
     CPUFanPercent,

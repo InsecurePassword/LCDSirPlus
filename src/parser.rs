@@ -493,6 +493,10 @@ impl ParseContext {
             "pump_max_rpm" => cfg.pump_max_rpm = nonnegative_u32(key, intv(v)?)?,
             "hwinfo_cpu_temp_sensor" => cfg.hwinfo_cpu_temp_sensor = one(v)?,
             "hwinfo_cpu_temp_reading" => cfg.hwinfo_cpu_temp_reading = one(v)?,
+            "hwinfo_custom_temp_sensor" => cfg.hwinfo_custom_temp_sensor = one(v)?,
+            "hwinfo_custom_temp_reading" => cfg.hwinfo_custom_temp_reading = one(v)?,
+            "custom_temp_label" => cfg.custom_temp_label = joined(v)?,
+            "custom_temp_decimals" => cfg.custom_temp_decimals = checked_i32(key, intv(v)?)?,
             "hwinfo_total_power_sensor" => cfg.hwinfo_total_power_sensor = one(v)?,
             "hwinfo_total_power_reading" => cfg.hwinfo_total_power_reading = one(v)?,
             "hwinfo_cpu_power_sensor" => cfg.hwinfo_cpu_power_sensor = one(v)?,
@@ -827,6 +831,7 @@ mod tests {
                 "date_format" => cfg.date_format.clone(),
                 "time_format" => cfg.time_format.clone(),
                 "logitech_friendly_name" => cfg.logitech_friendly_name.clone(),
+                "custom_temp_label" => cfg.custom_temp_label.clone(),
                 "presentmon_path" => cfg.presentmon_path.clone(),
                 other => unreachable!("unmapped key {other}"),
             }
@@ -835,6 +840,7 @@ mod tests {
             "date_format",
             "time_format",
             "logitech_friendly_name",
+            "custom_temp_label",
             "presentmon_path",
         ] {
             // Exact limit as one token: accepted, and stored whole.
@@ -1151,20 +1157,34 @@ mod tests {
     #[test]
     fn parses_module_expansion_contract_and_keeps_old_configs_valid() {
         let cfg = parse_standalone(
-            b"cpu_temp_max_c 88\ngpu_temp_max_c 89\ndisk_graph_ceiling_mbps 2000\nfps_graph_ceiling 360\ncpu_fan_max_rpm 1800\nhwinfo_cpu_temp_sensor \"CPU Exact Case\"\nhwinfo_cpu_temp_reading \"CPU Package\"\nhwinfo_total_power_sensor System\nhwinfo_total_power_reading Total\nslot_0 cpu_load_graph system_battery power_limit\n",
+            b"cpu_temp_max_c 88\ngpu_temp_max_c 89\ndisk_graph_ceiling_mbps 2000\nfps_graph_ceiling 360\ncpu_fan_max_rpm 1800\nhwinfo_cpu_temp_sensor \"CPU Exact Case\"\nhwinfo_cpu_temp_reading \"CPU Package\"\nhwinfo_custom_temp_sensor \"ASUS EC\"\nhwinfo_custom_temp_reading \"Water_In\"\ncustom_temp_label WATER\ncustom_temp_decimals 1\nhwinfo_total_power_sensor System\nhwinfo_total_power_reading Total\nslot_0 cpu_load_graph system_battery power_limit custom_temp\n",
         )
         .unwrap();
         assert_eq!(
             cfg.slots[0],
-            vec!["CPU_LOAD_GRAPH", "SYSTEM_BATTERY", "POWER_LIMIT"]
+            vec![
+                "CPU_LOAD_GRAPH",
+                "SYSTEM_BATTERY",
+                "POWER_LIMIT",
+                "CUSTOM_TEMP"
+            ]
         );
         assert_eq!(cfg.cpu_temp_max_c, 88.0);
         assert_eq!(cfg.gpu_temp_max_c, 89.0);
         assert_eq!(cfg.cpu_fan_max_rpm, 1800);
         assert_eq!(cfg.hwinfo_cpu_temp_sensor, "CPU Exact Case");
         assert_eq!(cfg.hwinfo_cpu_temp_reading, "CPU Package");
+        assert_eq!(cfg.hwinfo_custom_temp_sensor, "ASUS EC");
+        assert_eq!(cfg.hwinfo_custom_temp_reading, "Water_In");
+        assert_eq!(cfg.custom_temp_label, "WATER");
+        assert_eq!(cfg.custom_temp_decimals, 1);
         assert!(parse_standalone(b"preview_scale 2\nhang_button 3\n").is_ok());
         assert!(parse_standalone(b"hwinfo_cpu_temp_sensor CPU\n").is_err());
+        assert!(parse_standalone(b"hwinfo_custom_temp_sensor \"ASUS EC\"\n").is_err());
+        assert!(parse_standalone(b"hwinfo_custom_temp_reading \"Water_In\"\n").is_err());
+        assert!(parse_standalone(b"custom_temp_label \"\"\n").is_err());
+        assert!(parse_standalone(b"custom_temp_decimals 2\n").is_err());
+        assert!(parse_standalone(b"custom_temp_decimals -1\n").is_err());
         assert!(parse_standalone(b"hwinfo_cpu_power_sensor CPU\n").is_err());
     }
 
@@ -1185,6 +1205,7 @@ mod tests {
         for key in [
             "preview_scale",
             "main_display",
+            "custom_temp_decimals",
             "controller_index",
             "network_probe_window",
             "discord_max_speakers",

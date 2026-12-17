@@ -494,6 +494,7 @@ fn enabled(cfg: &Config, provider: &str) -> bool {
 
 fn hwinfo_configured(cfg: &Config) -> bool {
     !cfg.hwinfo_cpu_temp_sensor.is_empty()
+        || !cfg.hwinfo_custom_temp_sensor.is_empty()
         || !cfg.hwinfo_total_power_sensor.is_empty()
         || !cfg.hwinfo_cpu_power_sensor.is_empty()
         || !cfg.hwinfo_gpu_power_sensor.is_empty()
@@ -506,6 +507,10 @@ fn hwinfo_selectors(cfg: &Config) -> hwinfo::Selectors {
     };
     hwinfo::Selectors {
         cpu_temp: selector(&cfg.hwinfo_cpu_temp_sensor, &cfg.hwinfo_cpu_temp_reading),
+        custom_temp: selector(
+            &cfg.hwinfo_custom_temp_sensor,
+            &cfg.hwinfo_custom_temp_reading,
+        ),
         total_power: selector(
             &cfg.hwinfo_total_power_sensor,
             &cfg.hwinfo_total_power_reading,
@@ -1138,6 +1143,18 @@ impl Worker {
                     "hwinfo",
                     sample.sampled_at,
                 );
+                if let Some(custom_temp_c) = sample
+                    .custom_temp_c
+                    .filter(|value| value.is_finite() && (-50.0..=200.0).contains(value))
+                {
+                    self.hwinfo_readings.push(Reading::current_number(
+                        MetricKey::CustomTemp,
+                        ValueKind::Celsius,
+                        custom_temp_c,
+                        "hwinfo",
+                        sample.sampled_at,
+                    ));
+                }
                 let diagnostic =
                     (!sample.issues.is_empty()).then_some(HwinfoDiagnostic::Selection {
                         selectors: Box::new(selectors),
@@ -1562,6 +1579,11 @@ impl Worker {
         );
         readings.extend(self.performance_readings.iter().cloned());
         readings.extend(self.connection_reading.iter().cloned());
+        if let Some(reading) = current_reading(&self.hwinfo_readings, MetricKey::CustomTemp)
+            .or_else(|| any_reading(&self.hwinfo_readings, MetricKey::CustomTemp))
+        {
+            readings.push(reading.clone());
+        }
         for key in [MetricKey::TotalPower, MetricKey::CPUPower] {
             if let Some(reading) = preferred_reading(
                 current_reading(&self.hwinfo_readings, key),
@@ -2592,6 +2614,7 @@ mod tests {
                 hwinfo::Selectors::default(),
                 Ok(hwinfo::Sample {
                     cpu_temp_c: Some(99.0),
+                    custom_temp_c: Some(45.0),
                     total_power_w: Some(999.0),
                     cpu_package_power_w: Some(999.0),
                     gpu_board_power_w: Some(999.0),
@@ -2933,6 +2956,14 @@ mod tests {
         assert_eq!(selectors.cpu_temp.sensor_label, "CPU Exact");
         cfg.hwinfo_cpu_temp_sensor.clear();
         cfg.hwinfo_cpu_temp_reading.clear();
+        cfg.hwinfo_custom_temp_sensor = "ASUS EC".into();
+        cfg.hwinfo_custom_temp_reading = "Water_In".into();
+        assert!(hwinfo_configured(&cfg));
+        let selectors = hwinfo_selectors(&cfg);
+        assert_eq!(selectors.custom_temp.sensor_label, "ASUS EC");
+        assert_eq!(selectors.custom_temp.reading_label, "Water_In");
+        cfg.hwinfo_custom_temp_sensor.clear();
+        cfg.hwinfo_custom_temp_reading.clear();
         cfg.hwinfo_cpu_power_sensor = "CPU".into();
         cfg.hwinfo_cpu_power_reading = "Package Power".into();
         assert!(hwinfo_configured(&cfg));
@@ -2978,6 +3009,7 @@ mod tests {
                 hwinfo::Selectors::default(),
                 Ok(hwinfo::Sample {
                     cpu_temp_c: Some(99.0),
+                    custom_temp_c: Some(45.0),
                     total_power_w: None,
                     cpu_package_power_w: None,
                     gpu_board_power_w: None,
@@ -2989,6 +3021,7 @@ mod tests {
             Instant::now(),
         );
         assert!(!worker.hwinfo_cpu_temp.valid);
+        assert!(worker.hwinfo_readings.is_empty());
     }
 
     #[test]
@@ -3035,6 +3068,10 @@ mod tests {
                 sensor_label: "CPU".into(),
                 reading_label: "Temperature".into(),
             },
+            custom_temp: hwinfo::Selector {
+                sensor_label: "ASUS EC".into(),
+                reading_label: "Water_In".into(),
+            },
             total_power: hwinfo::Selector {
                 sensor_label: "System".into(),
                 reading_label: "Bad Total".into(),
@@ -3054,6 +3091,7 @@ mod tests {
             selectors.clone(),
             Ok(hwinfo::Sample {
                 cpu_temp_c: Some(67.0),
+                custom_temp_c: Some(32.4),
                 total_power_w: None,
                 cpu_package_power_w: None,
                 gpu_board_power_w: Some(90.0),
@@ -3065,10 +3103,23 @@ mod tests {
         assert_eq!(worker.hwinfo_cpu_temp.value, 67.0);
         assert!(current_reading(&worker.hwinfo_readings, MetricKey::TotalPower).is_none());
         assert_eq!(
+            current_reading(&worker.hwinfo_readings, MetricKey::CustomTemp)
+                .unwrap()
+                .number,
+            32.4
+        );
+        assert_eq!(
             current_reading(&worker.hwinfo_readings, MetricKey::GPUPower)
                 .unwrap()
                 .number,
             90.0
+        );
+        worker.rebuild_extended_readings(&Config::default());
+        assert_eq!(
+            current_reading(&worker.update.extended_readings, MetricKey::CustomTemp)
+                .unwrap()
+                .number,
+            32.4
         );
         assert_eq!(
             worker.hwinfo_diagnostic,
@@ -3264,6 +3315,7 @@ mod tests {
         let at = SystemTime::now() - Duration::from_secs(4);
         let sample = hwinfo::Sample {
             cpu_temp_c: Some(67.0),
+            custom_temp_c: Some(32.4),
             total_power_w: Some(300.0),
             cpu_package_power_w: None,
             gpu_board_power_w: None,
@@ -3274,7 +3326,11 @@ mod tests {
         worker.lhm_cpu_temp = Metric::valid(62.0, SystemTime::now());
         worker.apply_freshness(&cfg, received + Duration::from_secs(2));
         assert!(worker.hwinfo_cpu_temp.stale);
-        assert_eq!(worker.hwinfo_readings[0].freshness, Freshness::Stale);
+        assert_eq!(worker.hwinfo_readings.len(), 2);
+        assert!(worker
+            .hwinfo_readings
+            .iter()
+            .all(|reading| reading.freshness == Freshness::Stale));
         assert_eq!(worker.update.cpu_temp.value, 62.0);
     }
 
@@ -4272,6 +4328,7 @@ mod tests {
         assert_injected_sampler_is_io_free("behavioral_hwinfo_sampler");
         let sample = |cpu_temp_c: f64, index: u64| hwinfo::Sample {
             cpu_temp_c: Some(cpu_temp_c),
+            custom_temp_c: None,
             total_power_w: None,
             cpu_package_power_w: None,
             gpu_board_power_w: None,
@@ -4646,6 +4703,7 @@ mod tests {
     fn hwinfo_ok(index: u64) -> Result<hwinfo::Sample, String> {
         Ok(hwinfo::Sample {
             cpu_temp_c: Some(index as f64),
+            custom_temp_c: None,
             total_power_w: None,
             cpu_package_power_w: None,
             gpu_board_power_w: None,

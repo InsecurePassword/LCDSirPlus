@@ -136,6 +136,7 @@ pub const MODULES: &[&str] = &[
     "SYSTEM_BATTERY",
     "HARD_FAULTS",
     "PROC_HANG",
+    "CUSTOM_TEMP",
 ];
 
 pub fn valid_module(s: &str) -> bool {
@@ -188,6 +189,10 @@ pub struct Config {
 
     pub hwinfo_cpu_temp_sensor: String,
     pub hwinfo_cpu_temp_reading: String,
+    pub hwinfo_custom_temp_sensor: String,
+    pub hwinfo_custom_temp_reading: String,
+    pub custom_temp_label: String,
+    pub custom_temp_decimals: i32,
     pub hwinfo_total_power_sensor: String,
     pub hwinfo_total_power_reading: String,
     pub hwinfo_cpu_power_sensor: String,
@@ -302,6 +307,10 @@ impl Default for Config {
             pump_max_rpm: 0,
             hwinfo_cpu_temp_sensor: String::new(),
             hwinfo_cpu_temp_reading: String::new(),
+            hwinfo_custom_temp_sensor: String::new(),
+            hwinfo_custom_temp_reading: String::new(),
+            custom_temp_label: "CUSTOM".into(),
+            custom_temp_decimals: 0,
             hwinfo_total_power_sensor: String::new(),
             hwinfo_total_power_reading: String::new(),
             hwinfo_cpu_power_sensor: String::new(),
@@ -538,6 +547,11 @@ pub fn validate(c: &Config) -> Result<(), String> {
             "cpu_temp",
         ),
         (
+            &c.hwinfo_custom_temp_sensor,
+            &c.hwinfo_custom_temp_reading,
+            "custom_temp",
+        ),
+        (
             &c.hwinfo_total_power_sensor,
             &c.hwinfo_total_power_reading,
             "total_power",
@@ -559,6 +573,10 @@ pub fn validate(c: &Config) -> Result<(), String> {
             ));
         }
     }
+    if c.custom_temp_label.trim().is_empty() || c.custom_temp_label.contains('\0') {
+        return Err("custom_temp_label cannot be empty or contain NUL".into());
+    }
+    check_range_i32("custom_temp_decimals", c.custom_temp_decimals, 0, 1)?;
     check_range_u64(
         "hwinfo_stale_ms",
         c.hwinfo_stale_after.as_millis() as u64,
@@ -986,11 +1004,15 @@ mod tests {
             (defaults.hang_enabled, defaults.render_interval),
             (shipped.hang_enabled, shipped.render_interval)
         );
+        assert_eq!(
+            (&defaults.custom_temp_label, defaults.custom_temp_decimals),
+            (&shipped.custom_temp_label, shipped.custom_temp_decimals)
+        );
     }
 
     #[test]
     fn module_registry_is_exact_unique_and_case_insensitive() {
-        assert_eq!(MODULES.len(), 50);
+        assert_eq!(MODULES.len(), 51);
         let unique: std::collections::HashSet<_> = MODULES.iter().collect();
         assert_eq!(unique.len(), MODULES.len());
         assert!(MODULES
@@ -1006,6 +1028,10 @@ mod tests {
         );
         assert!(MODULES.contains(&"PROC_HANG"), "RIP stays selectable");
         assert!(MODULES.contains(&"THERMALS"), "readings stay selectable");
+        assert!(
+            MODULES.contains(&"CUSTOM_TEMP"),
+            "custom HWiNFO temperature selectable"
+        );
     }
 
     #[test]
@@ -1013,6 +1039,10 @@ mod tests {
         let defaults = Config::default();
         assert!(defaults.hwinfo_cpu_temp_sensor.is_empty());
         assert!(defaults.hwinfo_cpu_temp_reading.is_empty());
+        assert!(defaults.hwinfo_custom_temp_sensor.is_empty());
+        assert!(defaults.hwinfo_custom_temp_reading.is_empty());
+        assert_eq!(defaults.custom_temp_label, "CUSTOM");
+        assert_eq!(defaults.custom_temp_decimals, 0);
         let mut cfg = Config {
             hwinfo_cpu_temp_sensor: "CPU [#0]".into(),
             ..Config::default()
@@ -1020,6 +1050,22 @@ mod tests {
         assert!(validate(&cfg).is_err());
         cfg.hwinfo_cpu_temp_reading = "CPU (Tctl/Tdie)".into();
         assert!(validate(&cfg).is_ok());
+        cfg.hwinfo_custom_temp_sensor = "ASUS EC".into();
+        assert!(validate(&cfg).is_err());
+        cfg.hwinfo_custom_temp_reading = "Water_In".into();
+        assert!(validate(&cfg).is_ok());
+        cfg.custom_temp_label = "   ".into();
+        assert!(validate(&cfg).is_err());
+        cfg.custom_temp_label = "WATER\0".into();
+        assert!(validate(&cfg).is_err());
+        cfg.custom_temp_label = "WATER".into();
+        cfg.custom_temp_decimals = 1;
+        assert!(validate(&cfg).is_ok());
+        cfg.custom_temp_decimals = 2;
+        assert!(validate(&cfg).is_err());
+        cfg.custom_temp_decimals = -1;
+        assert!(validate(&cfg).is_err());
+        cfg.custom_temp_decimals = 0;
         cfg.hwinfo_total_power_sensor = "System".into();
         assert!(validate(&cfg).is_err());
         cfg.hwinfo_total_power_reading = "Total Power".into();
