@@ -12,7 +12,7 @@ jobs:
   build:
     runs-on: windows-2022
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # No line-ending rewrite here: Build.ps1 pins LF for the source archive
       # internally (git archive -c core.autocrlf=false). Flipping core.autocrlf
@@ -39,7 +39,7 @@ jobs:
         run: ./scripts/Build.ps1 -OutputDir '.\artifacts\release'
 
       - name: Upload release artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: lcdsirplus-release
           path: artifacts/release/*
