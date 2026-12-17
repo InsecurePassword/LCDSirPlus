@@ -2,7 +2,7 @@
 
 ## Supported versions
 
-LCDSirPlus 0.4.0 is the current release. Security reports for the development
+LCDSirPlus 0.4.1 is the current release. Security reports for the development
 version are also welcome.
 
 ## Report a vulnerability

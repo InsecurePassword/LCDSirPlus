@@ -663,24 +663,17 @@ impl Renderer {
                 0,
                 "C",
             ),
-            "CUSTOM_TEMP" => {
-                let label = if opts.custom_temp_label.trim().is_empty() {
-                    "CUSTOM"
-                } else {
-                    opts.custom_temp_label
-                };
-                self.reading_numeric_slot(
-                    f,
-                    left,
-                    width,
-                    label,
-                    &s.readings,
-                    MetricKey::CustomTemp,
-                    ValueKind::Celsius,
-                    opts.custom_temp_decimals.clamp(0, 1),
-                    "\u{00B0}",
-                )
-            }
+            "CUSTOM_TEMP" => self.reading_numeric_slot(
+                f,
+                left,
+                width,
+                opts.custom_temp_label,
+                &s.readings,
+                MetricKey::CustomTemp,
+                ValueKind::Celsius,
+                opts.custom_temp_decimals,
+                "\u{00B0}",
+            ),
             "CPU_FAN" => self.reading_numeric_slot(
                 f,
                 left,

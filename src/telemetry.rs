@@ -128,8 +128,11 @@ impl Telemetry {
 enum SlowEvent {
     Headset(u64, Result<headset::Status, String>),
     Lhm(u64, Box<Result<(lhm::ExtendedSample, SystemTime), String>>),
-    Gpu(u64, Result<gpu::Sample, String>),
-    Hwinfo(u64, hwinfo::Selectors, Result<hwinfo::Sample, String>),
+    Gpu(u64, Box<Result<gpu::Sample, String>>),
+    Hwinfo(
+        u64,
+        Box<(hwinfo::Selectors, Result<hwinfo::Sample, String>)>,
+    ),
 }
 
 #[derive(Clone)]
@@ -924,11 +927,10 @@ impl Worker {
                 self.apply_lhm(*result, now)
             }
             SlowEvent::Gpu(event_generation, result) if event_generation == generation => {
-                self.apply_gpu(result, now)
+                self.apply_gpu(*result, now)
             }
-            SlowEvent::Hwinfo(event_generation, selectors, result)
-                if event_generation == generation =>
-            {
+            SlowEvent::Hwinfo(event_generation, payload) if event_generation == generation => {
+                let (selectors, result) = *payload;
                 self.apply_hwinfo(selectors, result, now)
             }
             _ => {}
@@ -1143,10 +1145,7 @@ impl Worker {
                     "hwinfo",
                     sample.sampled_at,
                 );
-                if let Some(custom_temp_c) = sample
-                    .custom_temp_c
-                    .filter(|value| value.is_finite() && (-50.0..=200.0).contains(value))
-                {
+                if let Some(custom_temp_c) = sample.custom_temp_c {
                     self.hwinfo_readings.push(Reading::current_number(
                         MetricKey::CustomTemp,
                         ValueKind::Celsius,
@@ -1876,7 +1875,10 @@ fn spawn_hwinfo(
                         last_attempt = Some(now);
                         let selectors = hwinfo_selectors(&cfg);
                         let result = sample(&selectors, cfg.hwinfo_stale_after);
-                        if !send_slow(&tx, SlowEvent::Hwinfo(generation, selectors, result)) {
+                        if !send_slow(
+                            &tx,
+                            SlowEvent::Hwinfo(generation, Box::new((selectors, result))),
+                        ) {
                             return;
                         }
                     }
@@ -2146,7 +2148,7 @@ fn spawn_gpu(
                             Ok(_) => failures = 0,
                             Err(_) => failures = failures.saturating_add(1),
                         }
-                        if !send_slow(&tx, SlowEvent::Gpu(generation, result)) {
+                        if !send_slow(&tx, SlowEvent::Gpu(generation, Box::new(result))) {
                             return;
                         }
                     }
@@ -2173,7 +2175,10 @@ fn spawn_gpu(
                         } else {
                             "gpu core readings unavailable: no display consumer"
                         };
-                        if !send_slow(&tx, SlowEvent::Gpu(generation, Err(reason.into()))) {
+                        if !send_slow(
+                            &tx,
+                            SlowEvent::Gpu(generation, Box::new(Err(reason.into()))),
+                        ) {
                             return;
                         }
                     }
@@ -2587,7 +2592,7 @@ mod tests {
             power_w: None,
             sampled_at: SystemTime::UNIX_EPOCH,
         };
-        worker.apply_slow_event(SlowEvent::Gpu(1, Ok(sample)), 2, Instant::now());
+        worker.apply_slow_event(SlowEvent::Gpu(1, Box::new(Ok(sample))), 2, Instant::now());
         worker.apply_slow_event(
             SlowEvent::Headset(
                 1,
@@ -2611,16 +2616,18 @@ mod tests {
         worker.apply_slow_event(
             SlowEvent::Hwinfo(
                 1,
-                hwinfo::Selectors::default(),
-                Ok(hwinfo::Sample {
-                    cpu_temp_c: Some(99.0),
-                    custom_temp_c: Some(45.0),
-                    total_power_w: Some(999.0),
-                    cpu_package_power_w: Some(999.0),
-                    gpu_board_power_w: Some(999.0),
-                    issues: Vec::new(),
-                    sampled_at: SystemTime::UNIX_EPOCH,
-                }),
+                Box::new((
+                    hwinfo::Selectors::default(),
+                    Ok(hwinfo::Sample {
+                        cpu_temp_c: Some(99.0),
+                        custom_temp_c: Some(45.0),
+                        total_power_w: Some(999.0),
+                        cpu_package_power_w: Some(999.0),
+                        gpu_board_power_w: Some(999.0),
+                        issues: Vec::new(),
+                        sampled_at: SystemTime::UNIX_EPOCH,
+                    }),
+                )),
             ),
             2,
             Instant::now(),
@@ -3006,16 +3013,18 @@ mod tests {
         worker.apply_slow_event(
             SlowEvent::Hwinfo(
                 generation - 1,
-                hwinfo::Selectors::default(),
-                Ok(hwinfo::Sample {
-                    cpu_temp_c: Some(99.0),
-                    custom_temp_c: Some(45.0),
-                    total_power_w: None,
-                    cpu_package_power_w: None,
-                    gpu_board_power_w: None,
-                    issues: Vec::new(),
-                    sampled_at: SystemTime::UNIX_EPOCH,
-                }),
+                Box::new((
+                    hwinfo::Selectors::default(),
+                    Ok(hwinfo::Sample {
+                        cpu_temp_c: Some(99.0),
+                        custom_temp_c: Some(45.0),
+                        total_power_w: None,
+                        cpu_package_power_w: None,
+                        gpu_board_power_w: None,
+                        issues: Vec::new(),
+                        sampled_at: SystemTime::UNIX_EPOCH,
+                    }),
+                )),
             ),
             generation,
             Instant::now(),
@@ -4010,11 +4019,14 @@ mod tests {
 
     fn hwinfo_event(event: SlowEvent) -> (u64, String, Result<(f64, SystemTime), String>) {
         match event {
-            SlowEvent::Hwinfo(generation, selectors, result) => (
-                generation,
-                selectors.cpu_temp.sensor_label,
-                result.map(|sample| (sample.cpu_temp_c.unwrap_or_default(), sample.sampled_at)),
-            ),
+            SlowEvent::Hwinfo(generation, payload) => {
+                let (selectors, result) = *payload;
+                (
+                    generation,
+                    selectors.cpu_temp.sensor_label,
+                    result.map(|sample| (sample.cpu_temp_c.unwrap_or_default(), sample.sampled_at)),
+                )
+            }
             _ => panic!("the HWiNFO loop published a non-HWiNFO event"),
         }
     }
@@ -4618,6 +4630,8 @@ mod tests {
     static ZD_HWINFO_SAMPLER: OnceLock<ScriptedSampler<Result<hwinfo::Sample, String>>> =
         OnceLock::new();
     static ZD_GPU_SAMPLER: OnceLock<ScriptedSampler<Result<gpu::Sample, String>>> = OnceLock::new();
+    static DNC_HWINFO_SAMPLER: OnceLock<ScriptedSampler<Result<hwinfo::Sample, String>>> =
+        OnceLock::new();
     static BO_LHM_SAMPLER: OnceLock<
         ScriptedSampler<Result<(lhm::ExtendedSample, SystemTime), String>>,
     > = OnceLock::new();
@@ -4642,6 +4656,13 @@ mod tests {
         _max_age: Duration,
     ) -> Result<hwinfo::Sample, String> {
         sampled_in_slot(&ZD_HWINFO_SAMPLER)
+    }
+
+    fn dnc_hwinfo_sampler(
+        _selectors: &hwinfo::Selectors,
+        _max_age: Duration,
+    ) -> Result<hwinfo::Sample, String> {
+        sampled_in_slot(&DNC_HWINFO_SAMPLER)
     }
 
     fn zd_gpu_sampler(
@@ -4909,6 +4930,41 @@ mod tests {
     }
 
     #[test]
+    fn telemetry_hwinfo_loop_demand_without_configuration_never_enters_sampler() {
+        assert_injected_sampler_is_io_free("dnc_hwinfo_sampler");
+        let (enter_rx, _release_tx) =
+            install_scripted_sampler(&DNC_HWINFO_SAMPLER, vec![hwinfo_ok(1)]);
+        let config = Arc::new(RwLock::new(Config::default()));
+        assert!(
+            !hwinfo_configured(&current_config(&config)),
+            "the fixture configures no HWiNFO sensor, so the provider is not configured"
+        );
+        let generation = Arc::new(AtomicU64::new(1));
+        let consumers = Arc::new(AtomicU64::new(0));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let (tx, _rx) = mpsc::sync_channel(8);
+        let loop_thread = spawn_hwinfo(
+            Arc::clone(&config),
+            Arc::clone(&generation),
+            Arc::clone(&consumers),
+            Arc::clone(&shutdown),
+            tx,
+            dnc_hwinfo_sampler,
+        );
+        consumers.store(consumer_bit("hwinfo"), Ordering::Relaxed);
+        loop_thread.thread().unpark();
+        assert!(
+            enter_rx.recv_timeout(Duration::from_millis(1_600)).is_err(),
+            "(P1) the demanded-but-not-configured HWiNFO loop enters the sampler ZERO times across 1.6 s (>= the shipped 1 s EXTENDED_POLL cadence): enabled() parks an unconfigured provider even when the consumer demand bit is set"
+        );
+        shutdown.store(true, Ordering::Release);
+        loop_thread.thread().unpark();
+        loop_thread
+            .join()
+            .expect("the HWiNFO loop joins within the sampler's loud 5 s budget");
+    }
+
+    #[test]
     fn telemetry_gpu_loop_zero_demand_parks_and_resume_samples_within_bound() {
         assert_injected_sampler_is_io_free("zd_gpu_sampler");
         let (enter_rx, release_tx) =
@@ -4985,7 +5041,9 @@ mod tests {
         worker.apply_slow_event(
             SlowEvent::Gpu(
                 1,
-                Err("gpu core readings unavailable: native GPU provider disabled".into()),
+                Box::new(Err(
+                    "gpu core readings unavailable: native GPU provider disabled".into(),
+                )),
             ),
             1,
             base,
@@ -6141,13 +6199,13 @@ mod tests {
         let mut worker = test_worker(Config::default());
         let stale_event = SlowEvent::Gpu(
             99,
-            Ok(gpu::Sample {
+            Box::new(Ok(gpu::Sample {
                 backend: "synthetic-stale-generation".into(),
                 readings: Vec::new(),
                 temperature: Metric::invalid(),
                 power_w: None,
                 sampled_at: marker_time(8),
-            }),
+            })),
         );
         worker.apply_slow_event(stale_event, 3, Instant::now());
         assert!(
