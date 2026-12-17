@@ -1450,7 +1450,7 @@ function Test-NoticeInventory {
     }
     $metadata = $metadataText | ConvertFrom-Json
     $expectedPackages = @($metadata.packages | Where-Object { $_.id -cnotin $metadata.workspace_members } | ForEach-Object { "$($_.name) $($_.version)" })
-    $expectedPackages += @('serde_derive 1.0.229', 'syn 3.0.4')
+    $expectedPackages += @('serde_derive 1.0.230', 'syn 3.0.4')
     $expectedPackages = @(Get-OrdinalSorted @($expectedPackages | Sort-Object -Unique))
     $noticeText = [Text.Encoding]::ASCII.GetString($bytes).Replace("`r`n", "`n")
     $declaredPackages = @([regex]::Matches($noticeText, '(?m)^([A-Za-z0-9_-]+) ([0-9]+\.[0-9]+\.[0-9]+)$') | ForEach-Object { $_.Groups[1].Value + ' ' + $_.Groups[2].Value })
