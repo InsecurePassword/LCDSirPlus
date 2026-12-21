@@ -1,4 +1,4 @@
-# LCDSirPlus 0.4.1 Configuration Reference
+# LCDSirPlus 0.4.2 Configuration Reference
 
 This is the complete advanced settings reference. For first setup, use the
 [instruction manual](INSTRUCTION-MANUAL.md).
@@ -144,8 +144,8 @@ present; otherwise, it tries direct G13 access. Direct HID requires both exact
 if process enumeration fails. Explicit `sdk` and `hid` do not switch to each
 other.
 
-`--hardware-discover` scans at most 256 HID interfaces until the first exact G13
-match. It reports that candidate plus preceding rejection reasons, omits device
+`--hardware-discover` scans at most 256 HID interfaces until the first exact G13 or
+G15 v1 match. It reports that candidate plus preceding rejection reasons, omits device
 paths, performs no writes, and does not inspect competing processes. Discovery
 cannot establish ownership.
 

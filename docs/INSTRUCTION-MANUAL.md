@@ -1,4 +1,4 @@
-# LCDSirPlus 0.4.1 Instruction Manual
+# LCDSirPlus 0.4.2 Instruction Manual
 
 > LCDSirPlus release packages are unsigned. Verify the supplied SHA-256
 > checksum before running or extracting a download.
@@ -25,7 +25,7 @@ Start here: [verify a download](#verify-a-download),
 - [Connect Discord](#connect-discord)
 - [Use safe mode](#use-safe-mode)
 - [Run command-line tools](#run-command-line-tools)
-- [Check a Logitech G13](#check-a-logitech-g13)
+- [Check a Logitech G13 or G15 v1](#check-a-logitech-g13-or-g15-v1)
 - [Fix common problems](#fix-common-problems)
 - [Update or uninstall](#update-or-uninstall)
 
@@ -65,11 +65,11 @@ they do not mean safe mode itself failed.
 
 The LCDSirPlus packages are unsigned. Open Terminal in the folder containing
 the package and
-`LCDSirPlus-0.4.1-SHA256SUMS.txt`, then run the matching command:
+`LCDSirPlus-0.4.2-SHA256SUMS.txt`, then run the matching command:
 
 ```powershell
-Get-FileHash .\LCDSirPlus-0.4.1-win-x64-setup.exe -Algorithm SHA256
-Get-FileHash .\LCDSirPlus-0.4.1-win-x64-portable.zip -Algorithm SHA256
+Get-FileHash .\LCDSirPlus-0.4.2-win-x64-setup.exe -Algorithm SHA256
+Get-FileHash .\LCDSirPlus-0.4.2-win-x64-portable.zip -Algorithm SHA256
 ```
 
 The displayed hash must exactly match the line for the same filename in the
@@ -81,7 +81,7 @@ every file's checksum and size. PresentMon has its own Intel signature.
 
 ### Install for all users
 
-Exit LCDSirPlus, then run `LCDSirPlus-0.4.1-win-x64-setup.exe`.
+Exit LCDSirPlus, then run `LCDSirPlus-0.4.2-win-x64-setup.exe`.
 
 - Approve the Windows administrator prompt. Setup installs to the protected
   `%ProgramFiles%\LCDSirPlus` folder.
@@ -661,7 +661,7 @@ settings, `3` hardware discovery, selection, or open refusal including
 process-gate failures, `4` hardware-test step or shutdown failure, and `5`
 another LCDSirPlus instance or single-instance check failure.
 
-## Check a Logitech G13
+## Check a Logitech G13 or G15 v1
 
 The preview verifies rendering without physical hardware. For a G13, first
 check HID compatibility without writing:

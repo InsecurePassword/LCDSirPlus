@@ -1,38 +1,31 @@
-# LCDSirPlus 0.4.1 Release Notes
+# LCDSirPlus 0.4.2 Release Notes
 
 ## Release status
 
-LCDSirPlus 0.4.1 is available as an unsigned installer and portable ZIP for
+LCDSirPlus 0.4.2 is available as an unsigned installer and portable ZIP for
 Windows 11 x64. Multi-account installer lifecycle and sustained hardware
 measurements are still pending.
 
 ## Deltas
 
-- Adds the `CUSTOM_TEMP` button module. It shows one configured HWiNFO64
-  temperature reading in a button slot. `hwinfo_custom_temp_sensor` and
-  `hwinfo_custom_temp_reading` choose the sensor and reading;
-  `custom_temp_label` (default `CUSTOM`) and `custom_temp_decimals` (0 or 1)
-  shape the display.
-- Fixes the instruction manual PDF so its step lists print their numbering
-  instead of restarting at 1 after each code block.
-- Includes review-driven cleanups from the CUSTOM_TEMP review and a build fix
-  that keeps the zero-warning clippy gate passing for large enum variants.
 - Adds direct-HID support for the Logitech G15 v1 LCD (046d:c222) alongside
   the G13; the G15's left-most round button is not mapped - its four soft
   buttons fill the four slots.
+- Documentation updates: the CLI help, instruction manual, and device-support
+  wording now describe both models.
 
 ## Migration
 
-- Update and repair preserve installed settings as written. CUSTOM_TEMP adds
-  new options; existing profiles are unchanged. Before upgrading an older
-  copy, follow [Migrate settings before upgrading](docs/CONFIGURATION.md#migrate-settings-before-upgrading).
+- Update and repair preserve installed settings as written. G15 v1 support
+  adds no new settings; existing profiles are unchanged. Before upgrading an
+  older copy, follow [Migrate settings before upgrading](docs/CONFIGURATION.md#migrate-settings-before-upgrading).
 
 See [CONFIGURATION.md](docs/CONFIGURATION.md) for configuration syntax and
 accepted values.
 
 ## Update or remove
 
-To update to 0.4.1, exit LCDSirPlus, verify the setup checksum, and run setup in
+To update to 0.4.2, exit LCDSirPlus, verify the setup checksum, and run setup in
 the same current-user or all-users scope. Running the same setup
 repairs installed files. Remove an opposite-scope installation owned by the
 same Windows account before changing scope.

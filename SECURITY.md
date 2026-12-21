@@ -2,7 +2,7 @@
 
 ## Supported versions
 
-LCDSirPlus 0.4.1 is the current release. Security reports for the development
+LCDSirPlus 0.4.2 is the current release. Security reports for the development
 version are also welcome.
 
 ## Report a vulnerability
@@ -68,7 +68,7 @@ writes and does not inspect running processes. A direct-HID hardware test writes
 to the G13 and refuses to run if another LCDSirPlus process is running, either
 competing Logitech process is running, or running-process enumeration fails.
 Prefer Logitech Gaming Software and follow the bounded LampArray procedure in the
-[instruction manual](docs/INSTRUCTION-MANUAL.md#check-a-logitech-g13).
+[instruction manual](docs/INSTRUCTION-MANUAL.md#check-a-logitech-g13-or-g15-v1).
 
 ## Avoid destructive actions
 

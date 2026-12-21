@@ -32,7 +32,7 @@
 #endif
 
 #define AppName "LCDSirPlus"
-#define AppVersion "0.4.1"
+#define AppVersion "0.4.2"
 #define AppId "{EEC8142F-9507-4D89-AF3F-D6BDD0804E5E}"
 #define StartupTaskName "LCDSirPlus"
 #define LegacyStartupTaskPrefix "LCDSirPlus_EEC8142F-9507-4D89-AF3F-D6BDD0804E5E_Startup_"

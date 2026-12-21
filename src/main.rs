@@ -1,6 +1,6 @@
-// Windows dashboard for the Logitech G13.
+// Windows dashboard for the Logitech G13 or G15 v1.
 // Native-first telemetry,
-// direct-HID G13 backend, no Logitech runtime dependency.
+// direct-HID G13/G15 v1 backend, no Logitech runtime dependency.
 
 #![windows_subsystem = "windows"]
 

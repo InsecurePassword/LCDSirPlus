@@ -109,8 +109,8 @@ HID cancellation has a short drain budget. An operation still pending after
 that budget retains its handle and buffers; a new physical connection waits
 until Windows reports completion.
 
-`--hardware-discover` scans at most 256 HID interfaces until the first exact G13
-match. It reports that candidate plus preceding rejection reasons, omits device
+`--hardware-discover` scans at most 256 HID interfaces until the first exact G13 or
+G15 v1 match. It reports that candidate plus preceding rejection reasons, omits device
 paths, performs no writes, and does not inspect competing processes.
 
 ## Data flow
