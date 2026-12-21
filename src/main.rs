@@ -35,7 +35,7 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn usage() -> String {
     format!(
-        "LCDSirPlus {VERSION} - Windows dashboard for the Logitech G13\n\
+        "LCDSirPlus {VERSION} - Windows dashboard for the Logitech G13 or G15 v1\n\
          \n\
          USAGE:\n\
          \x20 LCDSirPlus.exe [--config PATH] [COMMAND]\n\
@@ -45,8 +45,8 @@ fn usage() -> String {
          \x20 --validate-config  Validate the configuration and exit\n\
          \x20 --list-hwinfo-sensors  List usable HWiNFO sensor/reading labels and exit\n\
          \x20 --preview          Run with the virtual preview forced on\n\
-         \x20 --hardware-test    Run the deterministic 10-step G13 test sequence\n\
-         \x20 --hardware-discover  Inspect up to 256 HID interfaces for the first exact G13 match\n\
+         \x20 --hardware-test    Run the deterministic 10-step G13 or G15 v1 test sequence\n\
+         \x20 --hardware-discover  Inspect up to 256 HID interfaces for the first exact G13 or G15 v1 match\n\
          \x20 --diagnostics      Write a bounded offline diagnostics ZIP and exit\n\
          \x20 --discord-authorize  Authorize the active Discord Desktop account\n\
          \x20 --discord-clear-token  Remove all LCDSirPlus Discord credentials\n\
@@ -695,7 +695,7 @@ mod tests {
     #[test]
     fn help_explains_public_options_without_exposing_internal_commands() {
         let help = usage();
-        assert!(help.contains("Windows dashboard for the Logitech G13"));
+        assert!(help.contains("Windows dashboard for the Logitech G13 or G15 v1"));
         assert!(help.contains("active Discord Desktop account"));
         assert!(help.contains("sdk=Logitech software, hid=direct USB"));
         assert!(help.contains("Duration for timed test commands"));

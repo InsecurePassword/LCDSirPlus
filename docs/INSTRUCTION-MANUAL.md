@@ -643,8 +643,8 @@ LCDSirPlus.exe [--config PATH] [COMMAND]
   --validate-config  Validate the configuration and exit
   --list-hwinfo-sensors  List usable HWiNFO sensor/reading labels and exit
   --preview          Run with the virtual preview forced on
-  --hardware-test    Run the deterministic 10-step G13 test sequence
-  --hardware-discover  Inspect up to 256 HID interfaces for the first exact G13 match
+  --hardware-test    Run the deterministic 10-step G13 or G15 v1 test sequence
+  --hardware-discover  Inspect up to 256 HID interfaces for the first exact G13 or G15 v1 match
   --diagnostics      Write a bounded offline diagnostics ZIP and exit
   --discord-authorize  Authorize the active Discord Desktop account
   --discord-clear-token  Remove all LCDSirPlus Discord credentials
