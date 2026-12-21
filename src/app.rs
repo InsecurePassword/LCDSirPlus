@@ -77,15 +77,15 @@ fn init_logging(
 }
 
 /// Passive, read-only HID discovery: enumerates interfaces and reports the
-/// G13 candidate or exact rejection reasons. Never acquires the device for
-/// I/O beyond attribute queries; never writes a report.
+/// G13/G15 candidate or exact rejection reasons. Never acquires the device
+/// for I/O beyond attribute queries; never writes a report.
 pub fn run_hardware_discover() -> i32 {
     let discovery = crate::backends::hid::discover();
     println!("interfaces scanned: {}", discovery.scanned);
     if discovery.candidates.is_empty() {
         println!("G13/G15 candidate: NONE");
     } else {
-        for c in &discovery.candidates {
+        for (c, _) in &discovery.candidates {
             println!("{}", hardware_candidate_summary(c));
         }
     }
@@ -1469,7 +1469,7 @@ pub fn run_hardware_test(
             };
             crate::log_info!(
                 "hardware test: selected {} interfaces scanned={}",
-                discovery.candidates[0].device_path,
+                discovery.candidates[0].0.device_path,
                 discovery.scanned
             );
             let test = TestConfig {

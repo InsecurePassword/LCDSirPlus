@@ -11,6 +11,7 @@
 
 use crate::render::Frame;
 
+// G13-prefixed constants cover the shared Logitech LCD collection contract and the shared 992-byte draw report for both models.
 pub const G13_VENDOR_ID: u16 = 0x046d;
 pub const G13_PRODUCT_ID: u16 = 0xc21c;
 pub const G15_PRODUCT_ID: u16 = 0xc222;
@@ -161,6 +162,7 @@ fn parse_g15_input(report: &[u8]) -> Result<[bool; 4], String> {
     // Per Linux drivers/hid/hid-lg-g15.c (lg_g15_event):
     // byte 8 bit 0x80 is the leftmost round LCD menu button;
     // bytes 2..=5 bit 0x80 are the 4 soft buttons directly below the LCD.
+    // Deliberate: the round button is ignored; the 4 app slots map to the 4 soft buttons.
     let mut buttons = [false; 4];
     for (i, button) in buttons.iter_mut().enumerate() {
         *button = report[2 + i] & 0x80 != 0;

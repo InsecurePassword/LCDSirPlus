@@ -376,7 +376,10 @@ fn poll_buttons(
     transitions: &mut ButtonTransitions,
     timeout: Duration,
 ) -> Result<(), String> {
+    #[cfg(test)]
     let mut raw = [0u8; 8];
+    #[cfg(not(test))]
+    let raw = [0u8; 8];
     let read = match transport {
         Transport::DirectHid(device) => {
             if let Some(states) = device
@@ -395,7 +398,8 @@ fn poll_buttons(
             buttons.extend(transitions.observe(states));
             return Ok(());
         }
-        Transport::Virtual => Ok(false),
+        // Pinned so the plain-bin build (no cfg(test) Fake arm) infers the error type.
+        Transport::Virtual => Ok::<bool, String>(false),
         #[cfg(test)]
         Transport::Fake(fake) | Transport::FakeSdk(fake) => fake.read(&mut raw, timeout),
     }?;

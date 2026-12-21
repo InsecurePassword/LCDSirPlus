@@ -1,9 +1,10 @@
-//! Windows direct-HID transport for the G13 vendor collection.
+//! Windows direct-HID transport for the Logitech G13/G15 v1 LCD collections.
 //!
 //! Enumeration is strict: exactly one candidate matching VID/PID, usage
-//! page/usage, and the 8/992-byte report contract is accepted. All I/O is
-//! overlapped. A cancellation that outlasts the drain budget keeps its handle
-//! and buffers until Windows reports completion.
+//! page/usage, and the report contract (G13: 8-byte input; G15 v1: 9-byte
+//! input; both 992-byte output) is accepted. All I/O is overlapped. A
+//! cancellation that outlasts the drain budget keeps its handle and buffers
+//! until Windows reports completion.
 
 #![cfg(windows)]
 
@@ -204,10 +205,6 @@ impl CandidateInfo {
             self.output_report_length,
         )
     }
-
-    fn matches(&self) -> bool {
-        self.model().is_some()
-    }
 }
 
 #[derive(Debug)]
@@ -218,12 +215,13 @@ pub struct Rejection {
 #[derive(Debug, Default)]
 pub struct Discovery {
     pub scanned: usize,
-    pub candidates: Vec<CandidateInfo>,
+    pub candidates: Vec<(CandidateInfo, HidModel)>,
     pub rejections: Vec<Rejection>,
 }
 
-/// Enumerate HID interfaces and collect G13 candidates with exact rejection
-/// reasons. Read-only: opens each interface briefly to query attributes.
+/// Enumerate HID interfaces and collect G13/G15 candidates with exact
+/// rejection reasons. Read-only: opens each interface briefly to query
+/// attributes.
 pub fn discover() -> Discovery {
     let mut result = Discovery::default();
     unsafe {
@@ -254,23 +252,20 @@ pub fn discover() -> Discovery {
 
             match interface_detail(hdev, &iface) {
                 Ok(device_path) => match open_attributes(&device_path) {
-                    Ok(info) => {
-                        if info.matches() {
-                            result.candidates.push(info);
-                        } else {
-                            result.rejections.push(Rejection {
-                                reason: format!(
-                                    "identity mismatch vid={:04x} pid={:04x} usage={:04x}:{:04x} reports={}/{}",
-                                    info.vid,
-                                    info.pid,
-                                    info.usage_page,
-                                    info.usage,
-                                    info.input_report_length,
-                                    info.output_report_length
-                                ),
-                            });
-                        }
-                    }
+                    Ok(info) => match info.model() {
+                        Some(model) => result.candidates.push((info, model)),
+                        None => result.rejections.push(Rejection {
+                            reason: format!(
+                                "identity mismatch vid={:04x} pid={:04x} usage={:04x}:{:04x} reports={}/{}",
+                                info.vid,
+                                info.pid,
+                                info.usage_page,
+                                info.usage,
+                                info.input_report_length,
+                                info.output_report_length
+                            ),
+                        }),
+                    },
                     Err(reason) => result.rejections.push(Rejection { reason }),
                 },
                 Err(reason) => result.rejections.push(Rejection { reason }),
@@ -458,7 +453,7 @@ impl HidDevice {
         let claim = HidClaim;
         owner_gate(observed_owners())?;
         let discovery = discover();
-        let Some(candidate) = discovery.candidates.first() else {
+        let Some((candidate, model)) = discovery.candidates.first() else {
             let detail = discovery
                 .rejections
                 .iter()
@@ -478,12 +473,7 @@ impl HidDevice {
                 },
             ));
         };
-        let model = candidate.model().ok_or_else(|| {
-            LossError::new(
-                LossCause::DeviceAbsent,
-                "HID discovery candidate failed model validation".into(),
-            )
-        })?;
+        let model = *model;
         let handle = unsafe { open_path(&candidate.device_path, FILE_SHARE_MODE(0))? };
         if let Err(error) = owner_gate(observed_owners()) {
             unsafe {
