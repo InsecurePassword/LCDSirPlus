@@ -18,6 +18,7 @@ again if any included file changes.
 | PresentMon | Basic start, game detection, and stop behavior were observed during local development; this is not a final-package claim. | Test one final portable build. |
 | Discord | Implementation and software tests exist. | Live voice/authorization check pending. |
 | Hung action | Disabled by default. | Disposable-child physical-button check pending. |
+| G15 v1 direct HID | Implementation and software tests exist. | Physical G15 v1 acceptance pending. |
 | PDF manual | The Markdown manual changed; the tracked PDF is not durable final evidence. | After the final Markdown change, regenerate and validate the PDF, then package that exact file. Pending. |
 
 Observed during local development; final downloadable package testing remains pending.
@@ -81,7 +82,7 @@ Use a standard Windows 11 x64 account.
    steps 2 through 6, and do not change its startup type. Do not stop unrelated
    G HUB services.
 2. Run `& $exe --hardware-discover`. Confirm it scans at most 256 HID interfaces
-   until the first exact G13 match, reports that candidate plus preceding
+   until the first exact G13 or G15 v1 match, reports that candidate plus preceding
    rejection reasons, omits device paths, performs no writes, and does not
    inspect competing processes. Discovery cannot establish ownership.
 3. Run `& $exe --hardware-test --backend hid --duration-secs 60`.
@@ -115,6 +116,23 @@ runs all ten steps and leaves the remainder on step 10's live dashboard. The
 two-hour check is a separate normal-dashboard soak, not a longer hardware test.
 A shorter run stops scheduling work at its deadline and reports an unfinished
 stage. A native operation already in progress can still finish afterward.
+
+## Check the Logitech G15 v1
+
+Physical G15 v1 testing is still an open gap; this procedure has not been run.
+Use a standard Windows 11 x64 account with a physical G15 v1 (VID `046d`,
+PID `c222`).
+
+1. Run `& $exe --hardware-discover`. Confirm it scans at most 256 HID
+   interfaces until the first exact G15 v1 match, reports that candidate plus
+   preceding rejection reasons, omits device paths, performs no writes, and
+   does not inspect competing processes.
+2. Run `& $exe --hardware-test --backend hid --duration-secs 60` with both
+   exact `LCore.exe` and `logi_lamparray_service.AMD64.exe` absent, as in the
+   G13 check. Confirm the ten-step sequence, geometry, no tearing/flicker,
+   all four soft-button down/release events, and blank-on-close. The
+   left-most round menu button is deliberately unmapped; the four soft
+   buttons fill the four slots.
 
 ## Check PresentMon
 
@@ -232,7 +250,7 @@ only disposable targets, but still require no valuable or unsaved work.
 - Confirm same-account elevation creates exactly one `LCDSirPlus` task for the
   signed-in administrator, with `HighestAvailable` and the `--thermal-sign-in`
   action. At sign-in, verify no UAC prompt, an elevated thermal helper, a
-  normal-privilege dashboard connected to the G13, and current CPU temperature
+  normal-privilege dashboard connected to the G13 or G15 v1, and current CPU temperature
   without the LHM web server. In a disposable profile, reconfigure thermal
   demand and confirm the same helper serves fresh samples after the collector
   disconnects and reconnects, without sustained CPU usage when idle.

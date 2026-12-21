@@ -17,6 +17,9 @@ measurements are still pending.
   instead of restarting at 1 after each code block.
 - Includes review-driven cleanups from the CUSTOM_TEMP review and a build fix
   that keeps the zero-warning clippy gate passing for large enum variants.
+- Adds direct-HID support for the Logitech G15 v1 LCD (046d:c222) alongside
+  the G13; the G15's left-most round button is not mapped - its four soft
+  buttons fill the four slots.
 
 ## Migration
 
@@ -44,8 +47,8 @@ and then remove its folder.
 
 ## Known limitations
 
-- Windows 11 x64 is required. A G13 is required only for physical display and
-  button use.
+- Windows 11 x64 is required. A G13 or G15 v1 is required only for physical
+  display and button use.
 - The LCDSirPlus packages are unsigned. Included PresentMon content has
   its own Intel signature.
 - PresentMon capture can require **Performance Log Users** membership followed

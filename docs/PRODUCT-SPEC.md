@@ -11,10 +11,10 @@ User procedures remain in [INSTRUCTION-MANUAL.md](INSTRUCTION-MANUAL.md).
 
 ## Product purpose
 
-LCDSirPlus is a Windows 11 x64 dashboard for the Logitech G13 160x43 monochrome
-LCD. It keeps useful system, game, device, network, and voice information visible
+LCDSirPlus is a Windows 11 x64 dashboard for the Logitech G13 and G15 v1
+160x43 monochrome LCDs. It keeps useful system, game, device, network, and voice information visible
 while another display is occupied. The preview provides the same dashboard
-without a G13.
+without a G13 or G15 v1.
 
 The dashboard runs at normal privileges at sign-in. The optional installed
 task elevates the thermal helper for its owning administrator. Setup installs the
@@ -78,7 +78,7 @@ No eligible value shows `CLEAR`.
 With `presentmon_deferred 0`, the selected PresentMon pane remains visible with
 its native inactive message.
 
-## G13 operation
+## G13/G15 operation
 
 Connection modes are `auto`, `sdk`, `hid`, and `virtual`. `auto` selects the
 trusted Logitech LCD SDK when validated exact `LCore.exe` is present; otherwise,
@@ -90,7 +90,7 @@ one-shot recovery can restart a verified, unresponsive Logitech Gaming
 Software process as described in the instruction manual.
 
 Hardware discovery scans at most 256 HID interfaces until the first exact G13
-match. It reports that candidate plus preceding rejection reasons, omits device
+or G15 v1 match. It reports that candidate plus preceding rejection reasons, omits device
 paths, performs no writes, and does not inspect competing processes. Discovery
 cannot establish ownership.
 

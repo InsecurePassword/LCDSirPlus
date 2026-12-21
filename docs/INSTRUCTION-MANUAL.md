@@ -3,7 +3,7 @@
 > LCDSirPlus release packages are unsigned. Verify the supplied SHA-256
 > checksum before running or extracting a download.
 
-LCDSirPlus runs on Windows 11 x64. A Logitech G13 is needed only for the
+LCDSirPlus runs on Windows 11 x64. A Logitech G13 or G15 v1 is needed only for the
 physical LCD and buttons. The virtual preview works without one.
 
 Start here: [verify a download](#verify-a-download),
@@ -145,8 +145,8 @@ Double-click `LCDSirPlus.exe`, or run it from the open Terminal.
 Expected result:
 
 - The LCDSirPlus tray icon appears.
-- Without a G13, the preview appears automatically.
-- With a working physical G13 connection, the preview normally starts hidden.
+- Without a G13 or G15 v1, the preview appears automatically.
+- With a working physical G13 or G15 v1 connection, the preview normally starts hidden.
 - Left-click the tray icon to show or hide the preview.
 - Right-click it for **Toggle Preview** and **Exit**.
 - Closing the preview window exits LCDSirPlus.
@@ -346,7 +346,7 @@ portable users install the driver separately. The driver must be accessible
 to the current Windows account. Some PawnIO configurations
 restrict access to administrators. The installed sign-in task provides an
 elevated thermal helper while leaving the dashboard at normal privileges for
-Logitech G13 access.
+Logitech G13 or G15 v1 access.
 If access is unavailable, use the LibreHardwareMonitor desktop app with its
 loopback web server, or configure [HWiNFO](https://www.hwinfo.com/).
 
@@ -670,8 +670,8 @@ check HID compatibility without writing:
 .\LCDSirPlus.exe --hardware-discover
 ```
 
-Discovery checks at most 256 HID interfaces until the first exact G13 match. It
-reports that candidate plus earlier rejection reasons, omits device paths,
+Discovery checks at most 256 HID interfaces until the first exact G13 or G15 v1
+match. It reports that candidate plus earlier rejection reasons, omits device paths,
 performs no writes, and does not inspect competing processes.
 Direct HID checks both exact `LCore.exe` and
 `logi_lamparray_service.AMD64.exe` before open, after open, and before each
@@ -725,14 +725,14 @@ the last valid settings active.
 ### Preview does not appear
 
 Left-click the tray icon. Run `.\LCDSirPlus.exe --preview`, or set
-`preview_mode always` and `start_minimized 0`. In `auto`, a working G13
-normally hides the preview.
+`preview_mode always` and `start_minimized 0`. In `auto`, a working G13 or
+G15 v1 normally hides the preview.
 
 ### G13 display disappears but LCDSirPlus keeps running
 
 LCDSirPlus normally reconnects after a physical connection is lost. If a
 previously working connection remains unavailable for 30 seconds while the G13
-is still identifiable, it can restart itself once, preserving its launch
+or G15 v1 is still identifiable, it can restart itself once, preserving its launch
 arguments and configuration. A working connection requires a successful frame
 write and connection poll; merely opening the SDK or showing the preview does
 not qualify.
@@ -761,8 +761,8 @@ actions. To explicitly allow another sequence, exit LCDSirPlus and manually
 archive this log before launching again; otherwise keep it intact.
 
 This is not crash recovery. Initial connection failure, intentional virtual
-mode, safe mode, SDK trust failures, and an absent or unidentifiable G13 do not
-initiate automatic restarts. A manual launch does not continue an interrupted
+mode, safe mode, SDK trust failures, and an absent or unidentifiable G13 or
+G15 v1 do not initiate automatic restarts. A manual launch does not continue an interrupted
 sequence. A timed-out SDK owner may leave the replacement's circuit breaker
 open even after Logitech restarts; this is logged as failed recovery without
 any additional restart.

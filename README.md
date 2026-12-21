@@ -1,10 +1,10 @@
 # LCDSirPlus
 
-**Turn your Logitech G13 into a live dashboard for your PC and games.**
+**Turn your Logitech G13 or G15 v1 into a live dashboard for your PC and games.**
 
 Glance at frame times, temperatures, or your headset battery without switching
-away from your game. Use the four buttons under the G13 screen to cycle through
-the readings you care about. No G13 but want to see what it does? The desktop preview shows the same
+away from your game. Use the four buttons under the G13 or G15 v1 screen to cycle through
+the readings you care about. No G13 or G15 v1 but want to see what it does? The desktop preview shows the same
 dashboard and lets you click through the readings without stealing keyboard focus.
 
 Designed as a replacement to LCDSirReal for newer hardware, this project rebuilds its core and capabilities from the ground up.  It maintains the same display and configuration capabilities, allowing previous users of LCDSirReal to easily switch over without learning an entirely new tool.  
@@ -22,13 +22,13 @@ Designed as a replacement to LCDSirReal for newer hardware, this project rebuild
 
 LCDSirPlus runs on **Windows 11 x64**. For the physical G13 display, connect
 the G13 and run **Logitech Gaming Software** for the recommended connection.
-The preview works without either.
+A G15 v1 works through direct USB HID. The preview works without hardware.
 
 1. Get a build from [GitHub Releases](https://github.com/InsecurePassword/LCDSirPlus/releases).
    Run the installer and open **LCDSirPlus** from Start, or extract the portable
    ZIP and double-click `LCDSirPlus.exe`.
 2. Click the LCDSirPlus tray icon to show or hide the preview. The preview opens
-   automatically by default if no G13 is connected.
+   automatically by default if no G13 or G15 v1 is connected.
 3. Basic readings such as CPU load, RAM, disk activity, and network traffic need
    no extra setup. Native GPU readings use an NVIDIA or AMD driver. CPU
    temperature needs HWiNFO or LibreHardwareMonitor, and some power and cooling
@@ -62,8 +62,8 @@ slot_3 NET_GRAPH DISK_IO_GRAPH CLOCK
 ```
 
 Layout `2` shows CPU/RAM, GPU/video memory, and network traffic together. Each
-slot cycles through its list in order: press the matching G13 button or
-left-click the slot in the preview. Right-click the preview slot to go back.
+slot cycles through its list in order: press the matching G13 or G15 v1
+button or left-click the slot in the preview. Right-click the preview slot to go back.
 Save the file and valid changes take effect while LCDSirPlus is running.
 If a reading shows `N/A`, check its requirements in the
 [display option guide](modules.md).

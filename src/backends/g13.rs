@@ -4,8 +4,8 @@
 //! confirmed by the user on the target machine):
 //!
 //! - Vendor collection: VID 0x046D, PID 0xC21C, usage page 0xFF00, usage 0x0000
-//! - Output report: 992 bytes = 1-byte report ID 0x03 + 32-byte header
-//!   + 960-byte payload (160 x 48-bit storage rows, 43 rows visible)
+//! - Output report: 992-byte report (report ID 0x03, sent separately)
+//!   = 32-byte header + 960-byte payload (160 x 48-bit storage rows, 43 rows visible)
 //! - Bit packing: `report[32 + x + (y/8)*160] |= 1 << (y & 7)`
 //! - Input report: 8 bytes, ID 0x01; LCD buttons in byte 6, bits 0x02 << i
 
