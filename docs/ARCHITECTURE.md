@@ -57,12 +57,15 @@ do not. Installed configuration resolves to
 `%LOCALAPPDATA%\LCDSirPlus\Config\lcdsirplus.txt`; portable and development
 configuration resolves beside the executable. An explicit `--config` wins.
 
-## G13 trust boundary
+## G13/G15 trust boundary
 
-Direct HID accepts exact VID `046D`, PID `C21C`, usage page `FF00`, usage
-`0000`, 8-byte input reports, and 992-byte output reports. The output report is
-ID `0x03`, a 32-byte header, and a 960-byte packed image. Input report ID
-`0x01` stores LCD button bits in byte 6.
+Direct HID accepts exact VID `046D`, usage page `FF00`, usage `0000`, and
+992-byte output reports for two models: G13 (PID `C21C`, 8-byte input
+reports, input ID `0x01`, LCD buttons in byte 6) and G15 v1 (PID `C222`,
+9-byte input reports, input ID `0x02`, soft buttons in bytes 2..5 bit
+`0x80`; the left-most round menu button in byte 8 is deliberately ignored).
+The shared output report is ID `0x03`, a 32-byte header, and a 960-byte
+packed image.
 
 `auto` selects the Logitech SDK when validated exact `LCore.exe` is present.
 The SDK DLL is loaded from the signed canonical LCore installation after path,

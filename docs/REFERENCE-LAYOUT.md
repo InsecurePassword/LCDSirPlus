@@ -28,7 +28,8 @@ x: 0                                                        159
   rows 26..42, with dividers at x=39, 79, and 119.
 - All rendering uses the embedded 3x5 bitmap font and integer coordinates.
 - The physical framebuffer is one byte per pixel at the Logitech SDK boundary:
-  zero off, 255 on. The G13 HID transport packs it into the 992-byte report.
+  zero off, 255 on. Both the G13 and G15 HID transports pack it into the
+  shared 992-byte report.
 
 ## Layout 1: classic halves
 

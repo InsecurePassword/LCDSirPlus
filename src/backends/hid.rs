@@ -1,9 +1,10 @@
-//! Windows direct-HID transport for the G13 vendor collection.
+//! Windows direct-HID transport for the Logitech G13/G15 v1 LCD collections.
 //!
 //! Enumeration is strict: exactly one candidate matching VID/PID, usage
-//! page/usage, and the 8/992-byte report contract is accepted. All I/O is
-//! overlapped. A cancellation that outlasts the drain budget keeps its handle
-//! and buffers until Windows reports completion.
+//! page/usage, and the report contract (G13: 8-byte input; G15 v1: 9-byte
+//! input; both 992-byte output) is accepted. All I/O is overlapped. A
+//! cancellation that outlasts the drain budget keeps its handle and buffers
+//! until Windows reports completion.
 
 #![cfg(windows)]
 
@@ -38,10 +39,7 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 use windows::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject, INFINITE};
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
-use super::g13::{
-    G13_INPUT_REPORT_ID, G13_INPUT_REPORT_LENGTH, G13_OUTPUT_REPORT_LENGTH, G13_PRODUCT_ID,
-    G13_USAGE, G13_USAGE_PAGE, G13_VENDOR_ID,
-};
+use super::g13::{parse_input_for, HidModel, G13_OUTPUT_REPORT_LENGTH, MAX_INPUT_REPORT_LENGTH};
 use super::{LossCause, LossError};
 
 const IO_TIMEOUT: Duration = Duration::from_secs(1);
@@ -197,13 +195,15 @@ pub struct CandidateInfo {
 }
 
 impl CandidateInfo {
-    fn matches(&self) -> bool {
-        self.vid == G13_VENDOR_ID
-            && self.pid == G13_PRODUCT_ID
-            && self.usage_page == G13_USAGE_PAGE
-            && self.usage == G13_USAGE
-            && self.input_report_length as usize == G13_INPUT_REPORT_LENGTH
-            && self.output_report_length as usize == G13_OUTPUT_REPORT_LENGTH
+    pub fn model(&self) -> Option<HidModel> {
+        HidModel::from_identity(
+            self.vid,
+            self.pid,
+            self.usage_page,
+            self.usage,
+            self.input_report_length,
+            self.output_report_length,
+        )
     }
 }
 
@@ -215,12 +215,13 @@ pub struct Rejection {
 #[derive(Debug, Default)]
 pub struct Discovery {
     pub scanned: usize,
-    pub candidates: Vec<CandidateInfo>,
+    pub candidates: Vec<(CandidateInfo, HidModel)>,
     pub rejections: Vec<Rejection>,
 }
 
-/// Enumerate HID interfaces and collect G13 candidates with exact rejection
-/// reasons. Read-only: opens each interface briefly to query attributes.
+/// Enumerate HID interfaces and collect G13/G15 candidates with exact
+/// rejection reasons. Read-only: opens each interface briefly to query
+/// attributes.
 pub fn discover() -> Discovery {
     let mut result = Discovery::default();
     unsafe {
@@ -251,23 +252,20 @@ pub fn discover() -> Discovery {
 
             match interface_detail(hdev, &iface) {
                 Ok(device_path) => match open_attributes(&device_path) {
-                    Ok(info) => {
-                        if info.matches() {
-                            result.candidates.push(info);
-                        } else {
-                            result.rejections.push(Rejection {
-                                reason: format!(
-                                    "identity mismatch vid={:04x} pid={:04x} usage={:04x}:{:04x} reports={}/{}",
-                                    info.vid,
-                                    info.pid,
-                                    info.usage_page,
-                                    info.usage,
-                                    info.input_report_length,
-                                    info.output_report_length
-                                ),
-                            });
-                        }
-                    }
+                    Ok(info) => match info.model() {
+                        Some(model) => result.candidates.push((info, model)),
+                        None => result.rejections.push(Rejection {
+                            reason: format!(
+                                "identity mismatch vid={:04x} pid={:04x} usage={:04x}:{:04x} reports={}/{}",
+                                info.vid,
+                                info.pid,
+                                info.usage_page,
+                                info.usage,
+                                info.input_report_length,
+                                info.output_report_length
+                            ),
+                        }),
+                    },
                     Err(reason) => result.rejections.push(Rejection { reason }),
                 },
                 Err(reason) => result.rejections.push(Rejection { reason }),
@@ -383,21 +381,20 @@ unsafe fn describe(handle: HANDLE, device_path: &str) -> Result<CandidateInfo, S
     })
 }
 
-fn validate_input_id(id: u8) -> Result<(), LossError> {
-    if id != G13_INPUT_REPORT_ID {
+fn validate_input_id(model: HidModel, id: u8) -> Result<(), LossError> {
+    let expected = model.input_report_id();
+    if id != expected {
         return Err(LossError::new(
             LossCause::ProbeFail,
-            format!(
-                "HID input report ID 0x{:02x}, want 0x{:02x}",
-                id, G13_INPUT_REPORT_ID
-            ),
+            format!("HID input report ID 0x{:02x}, want 0x{:02x}", id, expected),
         ));
     }
     Ok(())
 }
 
-/// An opened, validated G13 vendor collection.
+/// An opened, validated G13 or G15 v1 vendor collection.
 pub struct HidDevice {
+    model: HidModel,
     io: RefCell<Option<HidIo>>,
 }
 
@@ -446,8 +443,8 @@ pub(super) fn check_hid_drain() -> Result<(), LossError> {
 }
 
 impl HidDevice {
-    /// Open the first matching G13 collection. Returns discovery evidence
-    /// alongside the device so callers can log exact selection reasons.
+    /// Open the first matching G13 or G15 v1 collection. Returns discovery
+    /// evidence alongside the device so callers can log exact selection reasons.
     pub fn open() -> Result<(HidDevice, Discovery), LossError> {
         check_hid_drain()?;
         HID_ACTIVE
@@ -456,7 +453,7 @@ impl HidDevice {
         let claim = HidClaim;
         owner_gate(observed_owners())?;
         let discovery = discover();
-        let Some(candidate) = discovery.candidates.first() else {
+        let Some((candidate, model)) = discovery.candidates.first() else {
             let detail = discovery
                 .rejections
                 .iter()
@@ -466,16 +463,17 @@ impl HidDevice {
             return Err(LossError::new(
                 LossCause::DeviceAbsent,
                 if detail.is_empty() {
-                    "HID discovery: no G13 collection matched VID/PID, usage, and 8/992-byte reports"
+                    "HID discovery: no G13/G15 collection matched VID/PID, usage, and report contract"
                         .into()
                 } else {
                     format!(
-                        "HID discovery: no G13 collection matched VID/PID, usage, and 8/992-byte reports (scanned {} interfaces: {})",
+                        "HID discovery: no G13/G15 collection matched VID/PID, usage, and report contract (scanned {} interfaces: {})",
                         discovery.scanned, detail
                     )
                 },
             ));
         };
+        let model = *model;
         let handle = unsafe { open_path(&candidate.device_path, FILE_SHARE_MODE(0))? };
         if let Err(error) = owner_gate(observed_owners()) {
             unsafe {
@@ -499,6 +497,7 @@ impl HidDevice {
         .map_err(|reason| LossError::new(LossCause::ProbeFail, reason))?;
         Ok((
             HidDevice {
+                model,
                 io: RefCell::new(Some(HidIo {
                     handle,
                     read_event,
@@ -526,16 +525,20 @@ impl HidDevice {
         })
     }
 
-    pub fn read_input_timeout(
-        &self,
-        buffer: &mut [u8; G13_INPUT_REPORT_LENGTH],
-        timeout: Duration,
-    ) -> Result<bool, LossError> {
-        self.io
-            .borrow_mut()
-            .as_mut()
-            .ok_or_else(closed)?
-            .read(buffer, timeout)
+    pub fn read_buttons_timeout(&self, timeout: Duration) -> Result<Option<[bool; 4]>, LossError> {
+        let mut raw = [0u8; MAX_INPUT_REPORT_LENGTH];
+        let len = self.model.input_report_length();
+        let read = self.io.borrow_mut().as_mut().ok_or_else(closed)?.read(
+            self.model,
+            &mut raw[..len],
+            timeout,
+        )?;
+        if !read {
+            return Ok(None);
+        }
+        parse_input_for(self.model, &raw[..len])
+            .map(Some)
+            .map_err(|reason| LossError::new(LossCause::ProbeFail, reason))
     }
 
     /// Called only between serial read operations, after a newly changed frame was written.
@@ -664,17 +667,20 @@ impl HidIo {
         }
     }
 
-    /// Read one 8-byte input report. `Ok(false)` means timeout with no data.
+    /// Read one model-sized input report. `Ok(false)` means timeout with no data.
     fn read(
         &mut self,
-        buffer: &mut [u8; G13_INPUT_REPORT_LENGTH],
+        model: HidModel,
+        buffer: &mut [u8],
         timeout: Duration,
     ) -> Result<bool, LossError> {
+        let expected_len = model.input_report_length();
+        debug_assert_eq!(buffer.len(), expected_len);
         self.begin(self.read_event)?;
         let result = unsafe {
             windows::Win32::Storage::FileSystem::ReadFile(
                 self.handle,
-                Some(&mut (&mut *self.buffer())[..G13_INPUT_REPORT_LENGTH]),
+                Some(&mut (&mut *self.buffer())[..expected_len]),
                 None,
                 Some(self.overlapped()),
             )
@@ -695,9 +701,9 @@ impl HidIo {
         let Some(transferred) = transferred else {
             return Ok(false);
         };
-        validate_transfer("HID read", transferred, G13_INPUT_REPORT_LENGTH)?;
-        buffer.copy_from_slice(unsafe { &(&*self.buffer())[..G13_INPUT_REPORT_LENGTH] });
-        validate_input_id(buffer[0])?;
+        validate_transfer("HID read", transferred, expected_len)?;
+        buffer.copy_from_slice(unsafe { &(&*self.buffer())[..expected_len] });
+        validate_input_id(model, buffer[0])?;
         Ok(true)
     }
 
