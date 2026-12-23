@@ -97,11 +97,15 @@ pub fn pack_report(frame: &Frame) -> [u8; G13_OUTPUT_REPORT_LENGTH] {
     });
     let mut report = [0u8; G13_OUTPUT_REPORT_LENGTH];
     report[0] = G13_LCD_REPORT_ID;
-    for y in 0..crate::model::HEIGHT {
-        for x in 0..crate::model::WIDTH {
-            if frame.get(x as i32, y as i32) {
-                let index = G13_LCD_HEADER_LENGTH + x + (y / 8) * crate::model::WIDTH;
-                report[index] |= 1 << (y & 7);
+    for (y, row) in frame.pixels.chunks_exact(crate::model::WIDTH).enumerate() {
+        let bit = 1u8 << (y & 7);
+        let row_base = G13_LCD_HEADER_LENGTH + (y >> 3) * crate::model::WIDTH;
+        for (dst, &px) in report[row_base..row_base + crate::model::WIDTH]
+            .iter_mut()
+            .zip(row.iter())
+        {
+            if px != 0 {
+                *dst |= bit;
             }
         }
     }

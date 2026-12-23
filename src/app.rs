@@ -231,6 +231,8 @@ pub fn run(opts: RunOptions) -> Result<i32, (i32, String)> {
     // named exactly once on the log.
     let mut published_status = DeviceStatus::Healthy;
     let process_epoch = Instant::now();
+    let mut render_dirty = true;
+    let mut last_rendered_hang = (hang_hold.hung_index, hang_hold.hung_detail, false);
     // EC-3: seed the consumer set before the first tick so the panel's own
     // modules keep their providers at full cadence from the start.
     // WO-TEL-D2 (S1): the word gains the reading-keyed demand bits for the
@@ -278,6 +280,7 @@ pub fn run(opts: RunOptions) -> Result<i32, (i32, String)> {
                     if cfg.discord_fulldash {
                         snapshot.discord.clone_from(&discord);
                     }
+                    render_dirty = true;
                 }
             }
         };
@@ -350,6 +353,7 @@ pub fn run(opts: RunOptions) -> Result<i32, (i32, String)> {
                         // WO-U46H #4: a successful reload clears the suppression, so
                         // any later rejection logs again, even the identical one.
                         last_reload_rejection = None;
+                        render_dirty = true;
                         crate::log_info!("configuration reloaded");
                     }
                     Err(e) => {
@@ -417,28 +421,43 @@ pub fn run(opts: RunOptions) -> Result<i32, (i32, String)> {
         if cadence_due(telemetry_elapsed, cfg.telemetry_interval) {
             last_telemetry = Some(now);
             snapshot = build_snapshot(&cfg, &topology, &mut cpu_provider, &telemetry, &discord);
+            render_dirty = true;
         }
         let telemetry_generation = telemetry_runtime.generation();
         let (published_hung, hang_provider_available) =
             current_hang_publication(&telemetry, telemetry_generation);
-        snapshot.hung = if cfg.safe_mode || !cfg.hang_enabled || !hang_provider_available {
-            Vec::new()
-        } else {
-            published_hung.to_vec()
-        };
+        let next_hung: &[crate::model::HungTarget] =
+            if cfg.safe_mode || !cfg.hang_enabled || !hang_provider_available {
+                &[]
+            } else {
+                published_hung
+            };
+        if snapshot.hung.as_slice() != next_hung {
+            snapshot.hung.clear();
+            snapshot.hung.extend_from_slice(next_hung);
+            render_dirty = true;
+        }
         if telemetry.generation != telemetry_generation {
-            snapshot.providers.remove("Hung window detector");
+            if snapshot.providers.remove("Hung window detector").is_some() {
+                render_dirty = true;
+            }
             // WO-QA-03 (F-b) wiring: a stale publication drops its loss-cause label too.
+            let before_providers = snapshot.providers.len();
             snapshot
                 .providers
                 .retain(|name, _| !name.starts_with(PROBE_INDETERMINATE));
+            if snapshot.providers.len() != before_providers {
+                render_dirty = true;
+            }
         }
 
         if let Some(audit) = hang_owner.bind(&slots, &mut hang_hold) {
             log_hang_audit(&audit);
+            render_dirty = true;
         }
         if let Some(audit) = hang_hold.reconcile(&cfg, published_hung, hang_provider_available) {
             log_hang_audit(&audit);
+            render_dirty = true;
         }
         // RC-5: publish the device/recovery label on the display surface every
         // loop, so a rebuilt snapshot always carries the current state; the log
@@ -448,12 +467,33 @@ pub fn run(opts: RunOptions) -> Result<i32, (i32, String)> {
         if device_status != published_status {
             crate::log_warn!("device surface: {}", device_status.label());
             published_status = device_status.clone();
+            render_dirty = true;
         }
         snapshot.device_status = device_status;
 
         let render_elapsed = last_render.map(|last| now.duration_since(last));
-        if cadence_due(render_elapsed, cfg.render_interval) {
+        let render_step = if cadence_due(render_elapsed, cfg.render_interval) {
             last_render = Some(now);
+            let hold_progress = hang_hold.progress(now, &cfg);
+            let hang_view = (
+                hang_hold.hung_index,
+                hang_hold.hung_detail,
+                hold_progress > 0.0,
+            );
+            if hold_progress > 0.0 || hang_view != last_rendered_hang {
+                render_dirty = true;
+            }
+            if render_dirty {
+                render_dirty = false;
+                last_rendered_hang = hang_view;
+                Some(hold_progress)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(hold_progress) = render_step {
             let slot_modules = effective_slot_modules(&slots, &snapshot, &cfg);
             let demanded = discord_display_demand(&cfg, &slot_modules);
             if demanded != discord_demanded {
@@ -480,7 +520,7 @@ pub fn run(opts: RunOptions) -> Result<i32, (i32, String)> {
                 slot_modules,
                 hung_index: hang_hold.hung_index,
                 hung_detail: hang_hold.hung_detail,
-                hung_hold: hang_hold.progress(now, &cfg),
+                hung_hold: hold_progress,
             };
             let overlay_opts = OverlayOptions {
                 main_display: cfg.main_display,
@@ -519,6 +559,7 @@ pub fn run(opts: RunOptions) -> Result<i32, (i32, String)> {
         while let Ok(message) = backend.msg_rx.try_recv() {
             match message {
                 Message::State(state) => {
+                    render_dirty = true;
                     // RC-2: the drain is the controller's only view of worker
                     // liveness, so every published state is stamped here.
                     recovery.note_liveness(now, &state);
@@ -575,6 +616,9 @@ pub fn run(opts: RunOptions) -> Result<i32, (i32, String)> {
                     events,
                     pending_releases,
                 } => {
+                    if !events.is_empty() {
+                        render_dirty = true;
+                    }
                     hang_hold.set_pending_releases(pending_releases);
                     for event in events {
                         if event.canceled {
@@ -633,6 +677,7 @@ pub fn run(opts: RunOptions) -> Result<i32, (i32, String)> {
                     if let Some(audit) = hang_owner.bind(&slots, &mut hang_hold) {
                         log_hang_audit(&audit);
                     }
+                    render_dirty = true;
                     crate::log_debug!("preview slot {} cycled", slot);
                 }
                 UiEvent::Exit => {
@@ -659,11 +704,16 @@ pub fn run(opts: RunOptions) -> Result<i32, (i32, String)> {
 
         if let Some(audit) = hang_owner.bind(&slots, &mut hang_hold) {
             log_hang_audit(&audit);
+            render_dirty = true;
         }
         if let Some(audit) = hang_hold.reconcile(&cfg, published_hung, hang_provider_available) {
             log_hang_audit(&audit);
+            render_dirty = true;
         }
         let command = hang_hold.tick(now, &cfg, published_hung, hang_provider_available);
+        if !matches!(command, hang::HoldCommand::None) {
+            render_dirty = true;
+        }
         let authorization = match &command {
             hang::HoldCommand::Terminate(target) if hang_action.pending.is_none() => {
                 hang_owner.cached.flatten().and_then(|slot| {
