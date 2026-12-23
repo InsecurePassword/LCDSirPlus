@@ -218,9 +218,19 @@ direction; a later legacy line replaces both. Use the two directional lines for
 new configurations. Both directional defaults are `1000`, and all three
 spellings accept finite values from `1` through `100000`.
 
-The header and `CLOCK` use your current Windows Short time preference, including
-the Windows 12/24-hour selection (for example, `2:25 PM` or `14:25`). Changes to
-that Windows preference are picked up while LCDSirPlus runs.
+The header and `CLOCK` use your current Windows time preference, including the
+Windows 12/24-hour selection (for example, `2:25 PM` or `14:25`). Set
+`clock_time_format` to choose between hours and minutes (`HH:mm`, default) or
+include seconds (`HH:mm:ss`):
+
+```text
+clock_time_format HH:mm
+# or with seconds:
+clock_time_format HH:mm:ss
+```
+
+Changes to `clock_time_format` and to your Windows preference apply while
+LCDSirPlus runs. The legacy `time_format` key stays ignored for compatibility.
 
 Each slot is an ordered list for one physical button and preview area:
 
