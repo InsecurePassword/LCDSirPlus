@@ -820,7 +820,7 @@ fn transform_pixels(
                 .zip(transformed.pixels.chunks_exact_mut(width))
             {
                 for (dst, &src) in dst_row.iter_mut().zip(src_row.iter()) {
-                    *dst = u8::from(if invert { src == 0 } else { src != 0 });
+                    *dst = u8::from((src != 0) ^ invert);
                 }
             }
         }
@@ -830,7 +830,7 @@ fn transform_pixels(
                 .zip(transformed.pixels.chunks_exact_mut(width))
             {
                 for (dst, &src) in dst_row.iter_mut().zip(src_row.iter().rev()) {
-                    *dst = u8::from(if invert { src == 0 } else { src != 0 });
+                    *dst = u8::from((src != 0) ^ invert);
                 }
             }
         }

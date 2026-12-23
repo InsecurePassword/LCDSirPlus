@@ -20,6 +20,30 @@ pub struct ClockText {
     pub time: String,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DateKey {
+    year: u16,
+    month: u16,
+    day: u16,
+    day_of_week: u16,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct MinuteKey {
+    year: u16,
+    month: u16,
+    day: u16,
+    hour: u16,
+    minute: u16,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct TimeKey {
+    minute: MinuteKey,
+    second: Option<u16>,
+    show_seconds: bool,
+}
+
 #[derive(Clone)]
 struct DateText {
     date: String,
@@ -27,13 +51,13 @@ struct DateText {
 }
 
 struct ClockCache {
-    date_key: Option<(u16, u16, u16, u16)>,
+    date_key: Option<DateKey>,
     date_format: String,
     date_text: DateText,
-    short_pattern_minute: Option<(u16, u16, u16, u16, u16)>,
+    short_pattern_minute: Option<MinuteKey>,
     short_pattern: [u16; 128],
     has_short_pattern: bool,
-    time_key: Option<(u16, u16, u16, u16, u16, Option<u16>, bool)>,
+    time_key: Option<TimeKey>,
     time: String,
 }
 
@@ -66,6 +90,7 @@ thread_local! {
 /// the value cannot drift from the live configuration (the D2 wholesale-replace rule). Wording note:
 /// this doc deliberately avoids the constructor token itself, because the L6 census below counts
 /// that token in the production region (the registered prose-token class).
+#[allow(dead_code)]
 pub fn read(date_format: &str) -> ClockText {
     read_with_seconds(date_format, false)
 }
@@ -78,7 +103,12 @@ pub fn read_with_seconds(date_format: &str, show_seconds: bool) -> ClockText {
 fn read_at(st: SYSTEMTIME, date_format: &str, show_seconds: bool) -> ClockText {
     CLOCK_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
-        let date_key = (st.wYear, st.wMonth, st.wDay, st.wDayOfWeek);
+        let date_key = DateKey {
+            year: st.wYear,
+            month: st.wMonth,
+            day: st.wDay,
+            day_of_week: st.wDayOfWeek,
+        };
         if cache.date_key != Some(date_key) || cache.date_format != date_format {
             cache.date_key = Some(date_key);
             cache.date_format.clear();
@@ -89,17 +119,18 @@ fn read_at(st: SYSTEMTIME, date_format: &str, show_seconds: bool) -> ClockText {
             };
         }
 
-        let minute_key = (st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute);
-        let second_key = show_seconds.then_some(st.wSecond);
-        let time_key = (
-            st.wYear,
-            st.wMonth,
-            st.wDay,
-            st.wHour,
-            st.wMinute,
-            second_key,
+        let minute_key = MinuteKey {
+            year: st.wYear,
+            month: st.wMonth,
+            day: st.wDay,
+            hour: st.wHour,
+            minute: st.wMinute,
+        };
+        let time_key = TimeKey {
+            minute: minute_key,
+            second: show_seconds.then_some(st.wSecond),
             show_seconds,
-        );
+        };
         if cache.time_key != Some(time_key) {
             cache.time = if show_seconds {
                 nonblank_or_manual_seconds(
@@ -172,6 +203,7 @@ pub fn format_date(st: &SYSTEMTIME, format: &str) -> String {
     wide_to_string(&buffer, len)
 }
 
+#[allow(dead_code)]
 pub fn format_time(st: &SYSTEMTIME) -> String {
     let mut pattern = [0u16; 128];
     let pattern_len =
