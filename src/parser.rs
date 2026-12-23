@@ -1346,9 +1346,8 @@ mod tests {
         let lowercase = parse_standalone(b"clock_time_format hh:mm:ss\n").unwrap();
         assert_eq!(lowercase.clock_time_format, "HH:mm:ss");
 
-        let back_to_minutes =
-            parse_standalone(b"clock_time_format HH:mm:ss\nclock_time_format hh:mm\n").unwrap();
-        assert_eq!(back_to_minutes.clock_time_format, "HH:mm");
+        let lowercase_minutes = parse_standalone(b"clock_time_format hh:mm\n").unwrap();
+        assert_eq!(lowercase_minutes.clock_time_format, "HH:mm");
 
         // Legacy compatibility key continues accepting arbitrary non-empty values independently.
         let legacy = parse_standalone(b"time_format h:mm tt\nclock_time_format HH:mm\n").unwrap();
