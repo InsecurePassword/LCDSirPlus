@@ -20,6 +20,7 @@ preview_scale           4             # restart required
 start_minimized         0
 start_at_login          0             # portable only; installer startup is chosen in setup
 safe_mode               0
+clock_time_format       HH:mm         # HH:mm | HH:mm:ss
 
 ##############################################################################
 # Four physical button slots. A short press cycles the matching list.

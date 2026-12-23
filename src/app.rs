@@ -1610,7 +1610,7 @@ fn build_snapshot(
     discord: &DiscordState,
 ) -> Snapshot {
     let now = SystemTime::now();
-    let clock = clock::read(&cfg.date_format);
+    let clock = clock::read_with_seconds(&cfg.date_format, cfg.clock_time_format == "HH:mm:ss");
     let per_lp = cpu_provider.update();
     let total_load = (!per_lp.is_empty()).then(|| per_lp.iter().sum::<f64>() / per_lp.len() as f64);
 
@@ -3035,6 +3035,7 @@ mod tests {
         let old = Config::default();
         let mut new = old.clone();
         new.date_format = "%Y".into();
+        new.clock_time_format = "HH:mm:ss".into();
         assert!(!backend_config_changed(&old, &new));
         new.logitech_backend = "sdk".into();
         assert!(backend_config_changed(&old, &new));
