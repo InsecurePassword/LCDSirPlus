@@ -1,5 +1,5 @@
 ##############################################################################
-# LCDSirPlus 0.4.2 configuration
+# LCDSirPlus 0.4.3 configuration
 #
 # Lines starting with # are notes. Each other line is a setting followed by its
 # value. Save this file while LCDSirPlus is running to apply valid changes.
@@ -113,7 +113,7 @@ hwinfo_stale_ms         5000
 gpu_provider            auto          # auto | nvapi | adlx | off
 
 ##############################################################################
-# PresentMon supplies game FPS and frame timing. It is included in the 0.4.2
+# PresentMon supplies game FPS and frame timing. It is included in the 0.4.3
 # package, and FPS is enabled by default. Start LCDSirPlus before the game.
 
 presentmon_enabled      1

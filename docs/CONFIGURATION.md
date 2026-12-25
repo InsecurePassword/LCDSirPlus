@@ -1,4 +1,4 @@
-# LCDSirPlus 0.4.2 Configuration Reference
+# LCDSirPlus 0.4.3 Configuration Reference
 
 This is the complete advanced settings reference. For first setup, use the
 [instruction manual](INSTRUCTION-MANUAL.md).

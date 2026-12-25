@@ -6,7 +6,7 @@ exclude = ["target", "third_party/winres"]
 
 [package]
 name = "lcdsirplus"
-version = "0.4.2"
+version = "0.4.3"
 edition = "2021"
 description = "Windows dashboard for the Logitech G13 or G15 v1"
 license = "MIT"

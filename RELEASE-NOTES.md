@@ -1,23 +1,25 @@
-# LCDSirPlus 0.4.2 Release Notes
+# LCDSirPlus 0.4.3 Release Notes
 
 ## Release status
 
-LCDSirPlus 0.4.2 is available as an unsigned installer and portable ZIP for
+LCDSirPlus 0.4.3 is available as an unsigned installer and portable ZIP for
 Windows 11 x64. Multi-account installer lifecycle and sustained hardware
 measurements are still pending.
 
 ## Deltas
 
-- Adds direct-HID support for the Logitech G15 v1 LCD (046d:c222) alongside
-  the G13; the G15's left-most round button is not mapped - its four soft
-  buttons fill the four slots.
-- Documentation updates: the CLI help, instruction manual, and device-support
-  wording now describe both models.
+- Adds a clock display option: choose `HH:mm` or `HH:mm:ss` with the new
+  `clock_time_format` setting. The default stays `HH:mm`.
+- Lowers idle CPU usage through performance improvements to clock rendering,
+  dashboard updates, and device conflict checks.
+- Fixes the Logitech Gaming Software conflict check so it now runs on a steady
+  cadence while the dashboard is live.
+- Documentation updates.
 
 ## Migration
 
-- Update and repair preserve installed settings as written. G15 v1 support
-  adds no new settings; existing profiles are unchanged. Before upgrading an
+- Existing profiles are unchanged. The new `clock_time_format` setting is
+  optional; leave it unset to keep the default `HH:mm`. Before upgrading an
   older copy, follow [Migrate settings before upgrading](docs/CONFIGURATION.md#migrate-settings-before-upgrading).
 
 See [CONFIGURATION.md](docs/CONFIGURATION.md) for configuration syntax and
@@ -25,7 +27,7 @@ accepted values.
 
 ## Update or remove
 
-To update to 0.4.2, exit LCDSirPlus, verify the setup checksum, and run setup in
+To update to 0.4.3, exit LCDSirPlus, verify the setup checksum, and run setup in
 the same current-user or all-users scope. Running the same setup
 repairs installed files. Remove an opposite-scope installation owned by the
 same Windows account before changing scope.

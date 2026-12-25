@@ -428,7 +428,7 @@ namespace LCDSirPlus {
 Write-Host '== smoke: --version ==' -ForegroundColor Cyan
 $exe = Join-Path $targetRoot 'release\LCDSirPlus.exe'
 $version = Invoke-LcdCli $exe @('--version')
-if ($version.ExitCode -ne 0 -or $version.Output.Trim() -cne 'LCDSirPlus 0.4.2') { throw '--version identity failed' }
+if ($version.ExitCode -ne 0 -or $version.Output.Trim() -cne 'LCDSirPlus 0.4.3') { throw '--version identity failed' }
 
 Write-Host '== smoke: --help identity ==' -ForegroundColor Cyan
 $help = Invoke-LcdCli $exe @('--help')
