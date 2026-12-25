@@ -430,6 +430,9 @@ impl ParseContext {
             "start_minimized" => cfg.start_minimized = boolv(v)?,
             "start_at_login" => cfg.start_at_login = boolv(v)?,
             "safe_mode" => cfg.safe_mode = boolv(v)?,
+            "clock_time_format" => {
+                cfg.clock_time_format = normalize_clock_time_format(&lower_one(v)?)
+            }
             "date_format" => cfg.date_format = joined(v)?,
             "time_format" => cfg.time_format = joined(v)?,
             "slot_0" | "slot_1" | "slot_2" | "slot_3" => {
@@ -613,6 +616,14 @@ impl ParseContext {
             other => return Err(format!("unknown key {:?}", other)),
         }
         Ok(())
+    }
+}
+
+fn normalize_clock_time_format(value: &str) -> String {
+    match value {
+        "hh:mm" => "HH:mm".into(),
+        "hh:mm:ss" => "HH:mm:ss".into(),
+        other => other.into(),
     }
 }
 
@@ -1321,5 +1332,38 @@ mod tests {
         assert_eq!(loaded.config.network_graph_ceiling_download_mbps, 1000.0);
         assert_eq!(loaded.config.network_graph_ceiling_upload_mbps, 75.0);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn clock_time_format_parses_two_supported_options_and_preserves_legacy_time_format() {
+        let defaults = parse_standalone(b"").unwrap();
+        assert_eq!(defaults.clock_time_format, "HH:mm");
+        assert_eq!(defaults.time_format, "HH:mm:ss");
+
+        let with_seconds = parse_standalone(b"clock_time_format HH:mm:ss\n").unwrap();
+        assert_eq!(with_seconds.clock_time_format, "HH:mm:ss");
+
+        let lowercase = parse_standalone(b"clock_time_format hh:mm:ss\n").unwrap();
+        assert_eq!(lowercase.clock_time_format, "HH:mm:ss");
+
+        let lowercase_minutes = parse_standalone(b"clock_time_format hh:mm\n").unwrap();
+        assert_eq!(lowercase_minutes.clock_time_format, "HH:mm");
+
+        // Legacy compatibility key continues accepting arbitrary non-empty values independently.
+        let legacy = parse_standalone(b"time_format h:mm tt\nclock_time_format HH:mm\n").unwrap();
+        assert_eq!(legacy.time_format, "h:mm tt");
+        assert_eq!(legacy.clock_time_format, "HH:mm");
+
+        for bad in [
+            "clock_time_format\n",
+            "clock_time_format \"\"\n",
+            "clock_time_format bogus\n",
+            "clock_time_format HH:mm extra\n",
+        ] {
+            assert!(
+                parse_standalone(bad.as_bytes()).is_err(),
+                "accepted {bad:?}"
+            );
+        }
     }
 }

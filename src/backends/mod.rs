@@ -791,20 +791,50 @@ fn transform_pixels(
 ) -> crate::render::Frame {
     // Build a temporary logical view, apply orientation/invert, then pack.
     let mut transformed = crate::render::Frame::new();
-    for y in 0..crate::model::HEIGHT {
-        for x in 0..crate::model::WIDTH {
-            let (sx, sy) = match orientation {
-                "flip_x" => (crate::model::WIDTH - 1 - x, y),
-                "flip_y" => (x, crate::model::HEIGHT - 1 - y),
-                "rotate_180" => (crate::model::WIDTH - 1 - x, crate::model::HEIGHT - 1 - y),
-                _ => (x, y),
-            };
-            let mut on = frame[sy * crate::model::WIDTH + sx] != 0;
-            if invert {
-                on = !on;
+    let width = crate::model::WIDTH;
+    match (orientation, invert) {
+        (_, false) if !matches!(orientation, "flip_x" | "flip_y" | "rotate_180") => {
+            for (dst, &src) in transformed.pixels.iter_mut().zip(frame.iter()) {
+                *dst = u8::from(src != 0);
             }
-            transformed.set(x as i32, y as i32, on);
         }
+        (_, true) if !matches!(orientation, "flip_x" | "flip_y" | "rotate_180") => {
+            for (dst, &src) in transformed.pixels.iter_mut().zip(frame.iter()) {
+                *dst = u8::from(src == 0);
+            }
+        }
+        ("rotate_180", false) => {
+            for (dst, &src) in transformed.pixels.iter_mut().zip(frame.iter().rev()) {
+                *dst = u8::from(src != 0);
+            }
+        }
+        ("rotate_180", true) => {
+            for (dst, &src) in transformed.pixels.iter_mut().zip(frame.iter().rev()) {
+                *dst = u8::from(src == 0);
+            }
+        }
+        ("flip_y", _) => {
+            for (src_row, dst_row) in frame
+                .chunks_exact(width)
+                .rev()
+                .zip(transformed.pixels.chunks_exact_mut(width))
+            {
+                for (dst, &src) in dst_row.iter_mut().zip(src_row.iter()) {
+                    *dst = u8::from((src != 0) ^ invert);
+                }
+            }
+        }
+        ("flip_x", _) => {
+            for (src_row, dst_row) in frame
+                .chunks_exact(width)
+                .zip(transformed.pixels.chunks_exact_mut(width))
+            {
+                for (dst, &src) in dst_row.iter_mut().zip(src_row.iter().rev()) {
+                    *dst = u8::from((src != 0) ^ invert);
+                }
+            }
+        }
+        _ => unreachable!("all orientation arms covered"),
     }
     transformed
 }
@@ -1310,6 +1340,7 @@ fn physical_worker(
                 msg_tx.send(canceled_buttons(&mut tracker, active_kind.name()));
                 let mut last_sent: Option<Vec<u8>> = None;
                 let mut last_health: Option<Instant> = None;
+                let mut last_ownership: Option<Instant> = None;
                 backoff = reconnect;
 
                 loop {
@@ -1331,23 +1362,32 @@ fn physical_worker(
                         msg_tx.send(Message::State(BackendState::Discovering));
                         continue 'outer;
                     }
-                    let ownership = ownership_changed(&mut device);
-                    if !matches!(ownership, Ok(false)) {
-                        commands.invalidate_presentation();
-                        if replay.is_none() {
-                            replay = current.take();
+                    let ownership_now = Instant::now();
+                    #[cfg(test)]
+                    let check_ownership = matches!(device, PhysicalDevice::Scripted(_))
+                        || ownership_check_due(last_ownership, ownership_now);
+                    #[cfg(not(test))]
+                    let check_ownership = ownership_check_due(last_ownership, ownership_now);
+                    if check_ownership {
+                        last_ownership = Some(ownership_now);
+                        let ownership = ownership_changed(&mut device);
+                        if !matches!(ownership, Ok(false)) {
+                            commands.invalidate_presentation();
+                            if replay.is_none() {
+                                replay = current.take();
+                            }
+                            // Publish loss of input before a native close can block.
+                            msg_tx.send(canceled_buttons(&mut tracker, active_kind.name()));
+                            let _ = device.close(false);
+                            if commands.is_shutdown() {
+                                break 'outer;
+                            }
+                            match ownership {
+                                Ok(_) => msg_tx.send(Message::State(BackendState::Discovering)),
+                                Err(error) => msg_tx.send(disconnect(&error)),
+                            }
+                            continue 'outer;
                         }
-                        // Publish loss of input before a native close can block.
-                        msg_tx.send(canceled_buttons(&mut tracker, active_kind.name()));
-                        let _ = device.close(false);
-                        if commands.is_shutdown() {
-                            break 'outer;
-                        }
-                        match ownership {
-                            Ok(_) => msg_tx.send(Message::State(BackendState::Discovering)),
-                            Err(error) => msg_tx.send(disconnect(&error)),
-                        }
-                        continue 'outer;
                     }
                     let mut pixels = next_frame(commands, &mut replay);
                     if pixels.is_none() {
@@ -1385,6 +1425,9 @@ fn physical_worker(
                             ) {
                                 Ok(sent) => {
                                     last_sent = Some(sent);
+                                    if matches!(active_kind, BackendKind::Hid) {
+                                        last_ownership = Some(Instant::now());
+                                    }
                                     if new_presentation {
                                         let flushed = queued.hang.is_none()
                                             || (!commands.is_shutdown()
@@ -1494,6 +1537,12 @@ fn physical_worker(
 /// Coalesce health to one message per second; no new thread, timer or queue.
 fn health_report_due(last: Option<Instant>, now: Instant) -> bool {
     last.is_none_or(|last| now.saturating_duration_since(last) >= Duration::from_secs(1))
+}
+
+const OWNERSHIP_CHECK_INTERVAL: Duration = Duration::from_millis(500);
+
+fn ownership_check_due(last: Option<Instant>, now: Instant) -> bool {
+    last.is_none_or(|last| now.saturating_duration_since(last) >= OWNERSHIP_CHECK_INTERVAL)
 }
 
 /// WO-OPT02A (finding O1, A3): the backoff park. It sleeps the FULL `duration`
@@ -4722,5 +4771,52 @@ mod tests {
         let backend = Backend::spawn(BackendKind::Virtual, &cfg, app_wake())
             .expect("the injection is one token, so the next spawn succeeds");
         backend.shutdown();
+    }
+
+    #[test]
+    fn ownership_check_due_throttles_to_500ms() {
+        let now = Instant::now();
+        assert!(ownership_check_due(None, now));
+        assert!(!ownership_check_due(
+            Some(now),
+            now + Duration::from_millis(499)
+        ));
+        assert!(ownership_check_due(
+            Some(now),
+            now + Duration::from_millis(500)
+        ));
+    }
+
+    #[test]
+    fn transform_pixels_matches_coordinate_spec_for_all_orientations() {
+        const W: usize = crate::model::WIDTH;
+        const H: usize = crate::model::HEIGHT;
+        let mut raw = [0u8; W * H];
+        raw[0] = 0xa5;
+        raw[5] = 1;
+        raw[2 * W + 17] = 3;
+        raw[(H - 1) * W + (W - 1)] = 7;
+
+        for orientation in ["normal", "flip_x", "flip_y", "rotate_180", "unknown"] {
+            for invert in [false, true] {
+                let got = transform_pixels(&raw, orientation, invert);
+                for y in 0..H {
+                    for x in 0..W {
+                        let (sx, sy) = match orientation {
+                            "flip_x" => (W - 1 - x, y),
+                            "flip_y" => (x, H - 1 - y),
+                            "rotate_180" => (W - 1 - x, H - 1 - y),
+                            _ => (x, y),
+                        };
+                        let expected = (raw[sy * W + sx] != 0) ^ invert;
+                        assert_eq!(
+                            got.pixels[y * W + x],
+                            u8::from(expected),
+                            "orientation={orientation} invert={invert} at ({x},{y})"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

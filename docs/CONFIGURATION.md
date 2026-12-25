@@ -73,6 +73,7 @@ For display message meanings and setup tasks, see the
 | `start_minimized` | `0` | boolean | Do not automatically show preview at startup. |
 | `start_at_login` | `0` | boolean | Portable current-user startup entry; ignored in safe mode and installed mode. |
 | `safe_mode` | `0` | boolean | Restrict the normal dashboard to local CPU, RAM, and clock data; harmless slot cycling remains available. |
+| `clock_time_format` | `HH:mm` | `HH:mm`, `HH:mm:ss` | Header and `CLOCK` slot time format (`HH:mm` = hours/minutes via Windows Short time; `HH:mm:ss` = hours/minutes/seconds via Windows time format). |
 
 `preview_mode auto` shows the preview when neither physical G13 connection is
 active. Use `preview_mode never` to keep it hidden automatically, even while

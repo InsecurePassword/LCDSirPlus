@@ -157,6 +157,7 @@ pub struct Config {
     pub start_minimized: bool,
     pub start_at_login: bool,
     pub safe_mode: bool,
+    pub clock_time_format: String,
 
     pub date_format: String,
     pub time_format: String,
@@ -279,6 +280,7 @@ impl Default for Config {
             start_minimized: false,
             start_at_login: false,
             safe_mode: false,
+            clock_time_format: "HH:mm".into(),
             date_format: "yyyy-MM-dd dddd".into(),
             time_format: "HH:mm:ss".into(),
             slots: [
@@ -453,6 +455,9 @@ pub fn validate(c: &Config) -> Result<(), String> {
     }
     if !(1..=10).contains(&c.preview_scale) {
         return Err("preview_scale must be 1..10".into());
+    }
+    if !matches!(c.clock_time_format.as_str(), "HH:mm" | "HH:mm:ss") {
+        return Err("clock_time_format must be HH:mm or HH:mm:ss".into());
     }
     if c.date_format.is_empty() || c.time_format.is_empty() {
         return Err("date_format and time_format cannot be empty".into());
@@ -1008,6 +1013,24 @@ mod tests {
             (&defaults.custom_temp_label, defaults.custom_temp_decimals),
             (&shipped.custom_temp_label, shipped.custom_temp_decimals)
         );
+        assert_eq!(defaults.clock_time_format, shipped.clock_time_format);
+    }
+
+    #[test]
+    fn clock_time_format_accepts_minute_and_second_modes_only() {
+        let mut cfg = Config::default();
+        assert_eq!(cfg.clock_time_format, "HH:mm");
+        assert!(validate(&cfg).is_ok());
+        cfg.clock_time_format = "HH:mm:ss".into();
+        assert!(validate(&cfg).is_ok());
+        for invalid in ["", "hh:mm", "h:mm tt", "HH:MM:SS", "seconds"] {
+            cfg.clock_time_format = invalid.into();
+            let err = validate(&cfg).unwrap_err();
+            assert!(
+                err.contains("clock_time_format"),
+                "unexpected error for {invalid:?}: {err}"
+            );
+        }
     }
 
     #[test]
