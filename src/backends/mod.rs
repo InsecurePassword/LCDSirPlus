@@ -1425,9 +1425,6 @@ fn physical_worker(
                             ) {
                                 Ok(sent) => {
                                     last_sent = Some(sent);
-                                    if matches!(active_kind, BackendKind::Hid) {
-                                        last_ownership = Some(Instant::now());
-                                    }
                                     if new_presentation {
                                         let flushed = queued.hang.is_none()
                                             || (!commands.is_shutdown()
