@@ -19,6 +19,7 @@ use crate::telemetry::PROBE_INDETERMINATE;
 #[derive(Clone, Copy, Debug)]
 pub struct OverlayOptions<'a> {
     pub main_display: i32,
+    pub cpu_per_core: bool,
     pub discord_fulldash: bool,
     pub discord_linger: Duration,
     pub discord_max_speakers: usize,
@@ -38,6 +39,7 @@ impl Default for OverlayOptions<'_> {
     fn default() -> Self {
         OverlayOptions {
             main_display: 1,
+            cpu_per_core: false,
             discord_fulldash: false,
             discord_linger: Duration::from_millis(700),
             discord_max_speakers: 2,
@@ -180,26 +182,11 @@ impl Renderer {
             f.v_line(x, 26, 42, true);
         }
         match opts.main_display {
-            2 => self.main_display_2(
-                f,
-                s,
-                opts.network_graph_ceiling_download_mbps,
-                opts.network_graph_ceiling_upload_mbps,
-            ),
-            3 => self.main_display_3(
-                f,
-                s,
-                opts.network_graph_ceiling_download_mbps,
-                opts.network_graph_ceiling_upload_mbps,
-            ),
+            2 => self.main_display_2(f, s, opts),
+            3 => self.main_display_3(f, s, opts),
             _ => {
                 f.v_line(79, 7, 24, true);
-                if s.cpu_dual {
-                    self.cpu_split(f, 1, 8, s.cpu_cache_load, s.cpu_freq_load, 77);
-                } else {
-                    // Single-CCD: one standard-height CPU bar.
-                    self.metric_bar(f, 1, 8, "CPU", &s.cpu_cache_load, 75, 7);
-                }
+                self.cpu_bar(f, s, opts, 75, 77);
                 self.metric_bar(
                     f,
                     1,
@@ -234,20 +221,10 @@ impl Renderer {
         }
     }
 
-    fn main_display_2(
-        &mut self,
-        f: &mut Frame,
-        s: &Snapshot,
-        download_ceiling_mbps: f64,
-        upload_ceiling_mbps: f64,
-    ) {
+    fn main_display_2(&mut self, f: &mut Frame, s: &Snapshot, opts: &OverlayOptions<'_>) {
         f.v_line(52, 7, 24, true);
         f.v_line(105, 7, 24, true);
-        if s.cpu_dual {
-            self.cpu_split(f, 1, 8, s.cpu_cache_load, s.cpu_freq_load, 51);
-        } else {
-            self.metric_bar(f, 1, 8, "CPU", &s.cpu_cache_load, 51, 7);
-        }
+        self.cpu_bar(f, s, opts, 51, 51);
         self.metric_bar(
             f,
             1,
@@ -284,7 +261,7 @@ impl Renderer {
             s.network_out,
             157,
             7,
-            upload_ceiling_mbps,
+            opts.network_graph_ceiling_upload_mbps,
         );
         self.network_bar(
             f,
@@ -295,23 +272,13 @@ impl Renderer {
             s.network_in,
             157,
             7,
-            download_ceiling_mbps,
+            opts.network_graph_ceiling_download_mbps,
         );
     }
 
-    fn main_display_3(
-        &mut self,
-        f: &mut Frame,
-        s: &Snapshot,
-        download_ceiling_mbps: f64,
-        upload_ceiling_mbps: f64,
-    ) {
+    fn main_display_3(&mut self, f: &mut Frame, s: &Snapshot, opts: &OverlayOptions<'_>) {
         f.v_line(79, 7, 24, true);
-        if s.cpu_dual {
-            self.cpu_split(f, 1, 8, s.cpu_cache_load, s.cpu_freq_load, 77);
-        } else {
-            self.metric_bar(f, 1, 8, "CPU", &s.cpu_cache_load, 75, 7);
-        }
+        self.cpu_bar(f, s, opts, 75, 77);
         self.metric_bar(
             f,
             1,
@@ -330,7 +297,7 @@ impl Renderer {
             s.network_in,
             157,
             7,
-            download_ceiling_mbps,
+            opts.network_graph_ceiling_download_mbps,
         );
         self.network_bar(
             f,
@@ -341,8 +308,68 @@ impl Renderer {
             s.network_out,
             157,
             7,
-            upload_ceiling_mbps,
+            opts.network_graph_ceiling_upload_mbps,
         );
+    }
+
+    fn cpu_bar(
+        &mut self,
+        f: &mut Frame,
+        s: &Snapshot,
+        opts: &OverlayOptions<'_>,
+        single_total_w: i32,
+        split_right: i32,
+    ) {
+        if opts.cpu_per_core && !s.cpu_cores.is_empty() {
+            self.cpu_per_core_bars(f, 1, 8, &s.cpu_cores, split_right);
+        } else if s.cpu_dual {
+            self.cpu_split(f, 1, 8, s.cpu_cache_load, s.cpu_freq_load, split_right);
+        } else {
+            self.metric_bar(f, 1, 8, "CPU", &s.cpu_cache_load, single_total_w, 7);
+        }
+    }
+
+    fn cpu_per_core_bars(&self, f: &mut Frame, x: i32, y: i32, cores: &[f64], right: i32) {
+        f.text(x, y + 1, "CPU", true);
+        let bx = x + text_width("CPU", 1) + 2;
+        let bw = right - bx + 1;
+        if bw <= 0 || cores.is_empty() {
+            return;
+        }
+        let n = cores.len();
+        let max_cols = ((bw + 1) / 3).max(1) as usize;
+        let cols = if n == 1 {
+            1
+        } else if n <= 8 {
+            2
+        } else if n <= 16 {
+            4
+        } else if n <= 32 {
+            8
+        } else {
+            16
+        }
+        .min(max_cols);
+        let rows = n.div_ceil(cols).min(4);
+        let visible = n.min(cols * rows);
+        let cols_i32 = cols as i32;
+        let gap = if cols <= 1 {
+            0
+        } else if cols == 2 || (bw - (cols_i32 - 1) * 2) % cols_i32 == 0 {
+            2
+        } else {
+            1
+        };
+        let col_w = (bw - (cols_i32 - 1) * gap) / cols_i32;
+        let y_start = y + (4 - rows as i32);
+
+        for (idx, &load) in cores.iter().take(visible).enumerate() {
+            let r = (idx / cols) as i32;
+            let c = (idx % cols) as i32;
+            let bar_x = bx + c * (col_w + gap);
+            let bar_y = y_start + r * 2;
+            unbordered_1px_bar(f, bar_x, bar_y, col_w, load);
+        }
     }
 
     fn cpu_split(
@@ -1667,6 +1694,32 @@ fn metric_percent(m: &Metric) -> i32 {
     }
     let v = m.value.round() as i64;
     v.clamp(0, 100) as i32
+}
+
+fn unbordered_1px_bar(f: &mut Frame, x: i32, y: i32, bar_w: i32, load: f64) {
+    if bar_w <= 0 {
+        return;
+    }
+    let clamped = if load.is_finite() {
+        load.clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    if bar_w <= 2 {
+        let fill = ((bar_w as f64 * clamped) / 100.0).round() as i32;
+        if fill > 0 {
+            f.h_line(x, x + fill.min(bar_w) - 1, y, true);
+        }
+        return;
+    }
+    // 1 px anchor ticks mark 0% and 100% bounds of the unbordered track.
+    f.set(x, y, true);
+    f.set(x + bar_w - 1, y, true);
+    let usable = bar_w - 2;
+    let fill = ((usable as f64 * clamped) / 100.0).round() as i32;
+    if fill > 0 {
+        f.h_line(x + 1, x + fill.min(usable), y, true);
+    }
 }
 
 fn display_state_reading(reading: &crate::model::Reading) -> DisplayState {
@@ -4330,5 +4383,105 @@ mod tests {
         s.readings.metrics.last_mut().unwrap().freshness = Freshness::Stale;
         let frame = Renderer::new().render(&s, water_opts, &view);
         assert_slot_rows(&frame, "WATER", "STALE");
+    }
+
+    #[test]
+    fn cpu_per_core_bars_adapt_across_core_counts_and_layouts() {
+        let view = View {
+            slot_modules: ["CLOCK", "CLOCK", "CLOCK", "CLOCK"].map(str::to_string),
+            ..Default::default()
+        };
+
+        // Combined mode ignores populated cpu_cores and keeps standard bar/split.
+        let mut s = sample_snapshot();
+        s.cpu_dual = false;
+        s.cpu_cores = vec![100.0; 8];
+        let combined_frame = Renderer::new().render(&s, OverlayOptions::default(), &view);
+        // Bordered metric_bar has horizontal border lines at y=8 and y=14 spanning x=14..75.
+        assert!(combined_frame.get(20, 8));
+        assert!(combined_frame.get(20, 14));
+        assert!(combined_frame.get(14, 10));
+
+        // 8 cores in main_display 1 -> 4x2 grid at y=8,10,12,14 with 31 px columns (14..=44, 47..=77).
+        s.cpu_cores = vec![100.0, 0.0, 100.0, 0.0, 0.0, 100.0, 50.0, 0.0];
+        let opts_1 = OverlayOptions {
+            main_display: 1,
+            cpu_per_core: true,
+            ..Default::default()
+        };
+        let frame_8 = Renderer::new().render(&s, opts_1, &view);
+        // Core 0 (row 0 y=8, col 0 x=14..=44): 100% solid.
+        assert!((14..=44).all(|x| frame_8.get(x, 8)));
+        // Gap columns 45..=46 stay clear on all core rows.
+        for row_y in [8, 10, 12, 14] {
+            assert!(!frame_8.get(45, row_y));
+            assert!(!frame_8.get(46, row_y));
+        }
+        // Core 1 (row 0 y=8, col 1 x=47..=77): 0% shows only start/end ticks.
+        assert!(frame_8.get(47, 8));
+        assert!(frame_8.get(77, 8));
+        assert!(!(48..=76).any(|x| frame_8.get(x, 8)));
+        // Core 7 (row 3 y=14, col 1): end ticks present.
+        assert!(frame_8.get(47, 14));
+        assert!(frame_8.get(77, 14));
+
+        // 6 cores -> 3x2 grid centered at y=9,11,13 (y=8 and y=14 clear).
+        s.cpu_cores = vec![100.0; 6];
+        let frame_6 = Renderer::new().render(&s, opts_1, &view);
+        assert!(!(14..=77).any(|x| frame_6.get(x, 8)));
+        assert!(!(14..=77).any(|x| frame_6.get(x, 14)));
+        for row_y in [9, 11, 13] {
+            assert!(frame_6.get(14, row_y));
+            assert!(frame_6.get(47, row_y));
+        }
+
+        // 4 cores -> 2x2 grid centered at y=10,12.
+        s.cpu_cores = vec![100.0; 4];
+        let frame_4 = Renderer::new().render(&s, opts_1, &view);
+        for clear_y in [8, 9, 11, 13, 14] {
+            assert!(!(14..=77).any(|x| frame_4.get(x, clear_y)));
+        }
+        assert!((14..=44).all(|x| frame_4.get(x, 10)));
+        assert!((47..=77).all(|x| frame_4.get(x, 12)));
+
+        // 2 cores -> 1x2 centered at y=11.
+        s.cpu_cores = vec![100.0, 0.0];
+        let frame_2 = Renderer::new().render(&s, opts_1, &view);
+        for clear_y in [8, 9, 10, 12, 13, 14] {
+            assert!(!(14..=77).any(|x| frame_2.get(x, clear_y)));
+        }
+        assert!((14..=44).all(|x| frame_2.get(x, 11)));
+        assert!(frame_2.get(47, 11) && frame_2.get(77, 11));
+        assert!(!(48..=76).any(|x| frame_2.get(x, 11)));
+
+        // Main display 2 (38 px bar box x=14..=51 -> 18 px bars with 2 px gap) with 8 cores,
+        // and layout 3 (64 px) with 16 cores (4x4).
+        s.cpu_cores = vec![100.0, 0.0, 100.0, 0.0, 100.0, 0.0, 100.0, 0.0];
+        let opts_2 = OverlayOptions {
+            main_display: 2,
+            cpu_per_core: true,
+            ..Default::default()
+        };
+        let frame_disp2 = Renderer::new().render(&s, opts_2, &view);
+        assert!((14..=31).all(|x| frame_disp2.get(x, 8)));
+        assert!(!frame_disp2.get(32, 8) && !frame_disp2.get(33, 8));
+        assert!(frame_disp2.get(34, 8) && frame_disp2.get(51, 8));
+        assert!(!(35..=50).any(|x| frame_disp2.get(x, 8)));
+        // Divider at x=52 untouched.
+        assert!(frame_disp2.get(52, 8));
+
+        s.cpu_cores = vec![100.0; 16];
+        let opts_3 = OverlayOptions {
+            main_display: 3,
+            cpu_per_core: true,
+            ..Default::default()
+        };
+        let frame_disp3 = Renderer::new().render(&s, opts_3, &view);
+        for row_y in [8, 10, 12, 14] {
+            for col_start in [14, 30, 46, 62] {
+                assert!(frame_disp3.get(col_start, row_y));
+                assert!(frame_disp3.get(col_start + 14, row_y));
+            }
+        }
     }
 }

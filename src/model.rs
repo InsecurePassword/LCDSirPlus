@@ -380,6 +380,8 @@ pub struct Snapshot {
     pub cpu_dual: bool,
     pub cpu_cache_load: Metric,
     pub cpu_freq_load: Metric,
+    /// Per-physical-core utilization percentages (0..=100), populated when `cpu_bar_mode = per_core`.
+    pub cpu_cores: Vec<f64>,
     pub cpu_temp: Metric,
     pub gpu_temp: Metric,
     pub network_in: Metric,

@@ -28,6 +28,8 @@ pub struct CcdTopology {
     pub cache_mask: u64,
     pub freq_mask: u64,
     pub detail: String,
+    /// Per-physical-core logical-processor masks (single-group systems), sorted by lowest LP index.
+    pub core_masks: Vec<u64>,
 }
 
 impl CcdTopology {
@@ -37,6 +39,7 @@ impl CcdTopology {
             cache_mask: mask,
             freq_mask: 0,
             detail: detail.into(),
+            core_masks: Vec::new(),
         }
     }
 }
@@ -46,6 +49,7 @@ pub fn detect() -> CcdTopology {
     if unsafe { GetActiveProcessorGroupCount() } != 1 {
         return CcdTopology::single(0, "CCD split unavailable across processor groups");
     }
+    let core_masks = physical_core_masks();
     let mut masks = l3_domain_masks();
     let mut source = "L3 cache domains";
     if masks.len() < 2 {
@@ -65,12 +69,22 @@ pub fn detect() -> CcdTopology {
             cache_mask: cache,
             freq_mask: freq,
             detail: format!("{}: cache=0x{:x} frequency=0x{:x}", source, cache, freq),
+            core_masks,
         };
     }
     if let Some(&only) = masks.first() {
-        return CcdTopology::single(only, format!("{}: single domain 0x{:x}", source, only));
+        let mut topology =
+            CcdTopology::single(only, format!("{}: single domain 0x{:x}", source, only));
+        topology.core_masks = core_masks;
+        return topology;
     }
-    CcdTopology::single(all_lp_mask(), "fallback: all logical processors")
+    let all_mask = core_masks
+        .iter()
+        .copied()
+        .fold(0u64, |acc, mask| acc | mask);
+    let mut topology = CcdTopology::single(all_mask, "fallback: all logical processors");
+    topology.core_masks = core_masks;
+    topology
 }
 
 /// Build a topology from explicit logical-processor lists (manual override).
@@ -80,6 +94,7 @@ pub fn from_lists(cache: &[u32], freq: &[u32]) -> CcdTopology {
             .filter(|&&lp| lp < 64)
             .fold(0u64, |acc, &lp| acc | (1u64 << lp))
     };
+    let core_masks = physical_core_masks();
     let cache_mask = to_mask(cache);
     let freq_mask = to_mask(freq);
     if cache_mask != 0 && freq_mask != 0 {
@@ -88,9 +103,13 @@ pub fn from_lists(cache: &[u32], freq: &[u32]) -> CcdTopology {
             cache_mask,
             freq_mask,
             detail: "manual processor lists".into(),
+            core_masks,
         }
     } else {
-        CcdTopology::single(cache_mask | freq_mask, "manual processor lists (single)")
+        let mut topology =
+            CcdTopology::single(cache_mask | freq_mask, "manual processor lists (single)");
+        topology.core_masks = core_masks;
+        topology
     }
 }
 
@@ -141,10 +160,17 @@ fn numa_node_masks() -> Vec<u64> {
     out
 }
 
-fn all_lp_mask() -> u64 {
+fn physical_core_masks() -> Vec<u64> {
+    if unsafe { GetActiveProcessorGroupCount() } != 1 {
+        return Vec::new();
+    }
     let records = query_information_ex(LOGICAL_PROCESSOR_RELATIONSHIP(0)); // RelationProcessorCore
-    let mut mask: u64 = 0;
-    for record in &records {
+    physical_core_masks_from_records(&records)
+}
+
+fn physical_core_masks_from_records(records: &[Vec<u8>]) -> Vec<u64> {
+    let mut cores: Vec<u64> = Vec::new();
+    for record in records {
         if record_relationship(record) != Some(LOGICAL_PROCESSOR_RELATIONSHIP(0)) {
             continue;
         }
@@ -152,22 +178,27 @@ fn all_lp_mask() -> u64 {
         let count_offset = body + std::mem::offset_of!(PROCESSOR_RELATIONSHIP, GroupCount);
         let group_offset = body + std::mem::offset_of!(PROCESSOR_RELATIONSHIP, GroupMask);
         let Some(group_count) = read_u16(record, count_offset) else {
-            return 0;
+            return Vec::new();
         };
+        let mut core_mask: u64 = 0;
         for index in 0..group_count as usize {
             let Some(offset) = index
                 .checked_mul(std::mem::size_of::<GROUP_AFFINITY>())
                 .and_then(|distance| group_offset.checked_add(distance))
             else {
-                return 0;
+                return Vec::new();
             };
             let Some(group_mask) = read_single_group_mask(record, offset) else {
-                return 0;
+                return Vec::new();
             };
-            mask |= group_mask;
+            core_mask |= group_mask;
+        }
+        if core_mask != 0 && !cores.contains(&core_mask) {
+            cores.push(core_mask);
         }
     }
-    mask
+    cores.sort_by_key(|mask| mask.trailing_zeros());
+    cores
 }
 
 fn query_information_ex(relationship: LOGICAL_PROCESSOR_RELATIONSHIP) -> Vec<Vec<u8>> {
@@ -381,6 +412,37 @@ mod tests {
         bytes.extend_from_slice(&0i32.to_ne_bytes());
         bytes.extend_from_slice(&16u32.to_ne_bytes());
         assert!(parse_records(&bytes).is_none());
+    }
+
+    #[test]
+    fn physical_core_masks_from_records_sorts_and_dedupes() {
+        let body = std::mem::offset_of!(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, Anonymous);
+        let count_offset = body + std::mem::offset_of!(PROCESSOR_RELATIONSHIP, GroupCount);
+        let group_offset = body + std::mem::offset_of!(PROCESSOR_RELATIONSHIP, GroupMask);
+        let mask_at = group_offset + std::mem::offset_of!(GROUP_AFFINITY, Mask);
+        let record_len = group_offset + std::mem::size_of::<GROUP_AFFINITY>();
+
+        let make_core_record = |mask: u64| -> Vec<u8> {
+            let mut rec = vec![0u8; record_len];
+            rec[0..4].copy_from_slice(&0i32.to_ne_bytes()); // RelationProcessorCore
+            rec[4..8].copy_from_slice(&(record_len as u32).to_ne_bytes());
+            rec[count_offset..count_offset + 2].copy_from_slice(&1u16.to_ne_bytes());
+            rec[mask_at..mask_at + std::mem::size_of::<usize>()]
+                .copy_from_slice(&(mask as usize).to_ne_bytes());
+            rec
+        };
+
+        // Out-of-order core records (cores 1, 0, duplicate 0, 2) + unrelated non-core record.
+        let mut cache_rec = vec![0u8; record_len];
+        cache_rec[0..4].copy_from_slice(&2i32.to_ne_bytes());
+        let cores = physical_core_masks_from_records(&[
+            make_core_record(0b1100),
+            cache_rec,
+            make_core_record(0b0011),
+            make_core_record(0b0011),
+            make_core_record(0b11_0000),
+        ]);
+        assert_eq!(cores, vec![0b0011, 0b1100, 0b11_0000]);
     }
 
     #[test]

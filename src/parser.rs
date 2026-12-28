@@ -450,6 +450,7 @@ impl ParseContext {
                 }
                 cfg.slots[i as usize] = modules;
             }
+            "cpu_bar_mode" => cfg.cpu_bar_mode = lower_one(v)?,
             "ccd_source" => cfg.ccd_source = lower_one(v)?,
             "ccd_cache_processors" => {
                 cfg.ccd_cache_processors = parse_processor_list(&joined(v)?)?;
@@ -1359,6 +1360,33 @@ mod tests {
             "clock_time_format \"\"\n",
             "clock_time_format bogus\n",
             "clock_time_format HH:mm extra\n",
+        ] {
+            assert!(
+                parse_standalone(bad.as_bytes()).is_err(),
+                "accepted {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cpu_bar_mode_parses_combined_and_per_core_case_insensitively() {
+        let defaults = parse_standalone(b"").unwrap();
+        assert_eq!(defaults.cpu_bar_mode, "combined");
+
+        let per_core = parse_standalone(b"cpu_bar_mode per_core\n").unwrap();
+        assert_eq!(per_core.cpu_bar_mode, "per_core");
+
+        let uppercase = parse_standalone(b"cpu_bar_mode PER_CORE\n").unwrap();
+        assert_eq!(uppercase.cpu_bar_mode, "per_core");
+
+        let combined = parse_standalone(b"cpu_bar_mode COMBINED\n").unwrap();
+        assert_eq!(combined.cpu_bar_mode, "combined");
+
+        for bad in [
+            "cpu_bar_mode\n",
+            "cpu_bar_mode \"\"\n",
+            "cpu_bar_mode bogus\n",
+            "cpu_bar_mode per_core extra\n",
         ] {
             assert!(
                 parse_standalone(bad.as_bytes()).is_err(),

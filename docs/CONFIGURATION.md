@@ -111,6 +111,7 @@ the canonical [51-value button option reference](../modules.md) and the manual's
 
 | Key | Default | Accepted value or constraint | What it controls |
 |---|---|---|---|
+| `cpu_bar_mode` | `combined` | `combined`, `per_core` | Existing combined/dual-CCD CPU bar or per-core 1 px horizontal bars (auto-detected physical cores). |
 | `ccd_source` | `auto` | `auto`, `manual` | Automatic CPU-domain detection or manual lists. |
 | `ccd_cache_processors` | `auto` | `auto` or logical processor list such as `0,1,2` or `0-15`; each `0..63` | Cache-domain list in manual mode. |
 | `ccd_frequency_processors` | `auto` | Same list syntax and range; cannot overlap cache list | Frequency-domain list in manual mode. |

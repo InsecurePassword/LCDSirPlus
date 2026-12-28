@@ -524,6 +524,7 @@ pub fn run(opts: RunOptions) -> Result<i32, (i32, String)> {
             };
             let overlay_opts = OverlayOptions {
                 main_display: cfg.main_display,
+                cpu_per_core: cfg.cpu_bar_mode == "per_core",
                 discord_fulldash: cfg.discord_fulldash && cfg.discord_enabled && !cfg.safe_mode,
                 discord_linger: cfg.discord_linger,
                 discord_max_speakers: cfg.discord_max_speakers.max(1) as usize,
@@ -1439,6 +1440,7 @@ pub fn run_hardware_test(
         &snapshot,
         OverlayOptions {
             main_display: cfg.main_display,
+            cpu_per_core: cfg.cpu_bar_mode == "per_core",
             cpu_temp_max_c: cfg.cpu_temp_max_c,
             gpu_temp_max_c: cfg.gpu_temp_max_c,
             custom_temp_label: &cfg.custom_temp_label,
@@ -1626,6 +1628,20 @@ fn build_snapshot(
         (false, total_load.unwrap_or_default(), 0.0)
     };
     let peak_load = per_lp.iter().copied().reduce(f64::max);
+    let has_cpu_samples = !per_lp.is_empty();
+    let cpu_cores = if cfg.cpu_bar_mode == "per_core" && has_cpu_samples {
+        if !topology.core_masks.is_empty() {
+            topology
+                .core_masks
+                .iter()
+                .map(|&mask| cpu::aggregate(&per_lp, mask))
+                .collect()
+        } else {
+            per_lp
+        }
+    } else {
+        Vec::new()
+    };
     let mem = memory::sample();
 
     let mut snapshot = Snapshot {
@@ -1634,8 +1650,9 @@ fn build_snapshot(
         date_text: clock.date,
         date_short_text: clock.date_short,
         time_text: clock.time,
-        cpu_cache_load: cpu_split_metric(!per_lp.is_empty(), cache_load, now),
-        cpu_freq_load: cpu_split_metric(!per_lp.is_empty(), freq_load, now),
+        cpu_cache_load: cpu_split_metric(has_cpu_samples, cache_load, now),
+        cpu_freq_load: cpu_split_metric(has_cpu_samples, freq_load, now),
+        cpu_cores,
         headset: if cfg.safe_mode {
             Default::default()
         } else {
