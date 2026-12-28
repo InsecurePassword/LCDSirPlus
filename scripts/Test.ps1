@@ -193,8 +193,8 @@ $parserSource = [IO.File]::ReadAllText((Join-Path $repo 'src\parser.rs'))
 $applyBlock = [regex]::Match($parserSource, 'fn apply\(.*?match key \{(.*?)other =>', [Text.RegularExpressions.RegexOptions]::Singleline)
 if (-not $applyBlock.Success) { throw 'configuration parser key registry not found' }
 $acceptedConfigKeys = @('include') + @([regex]::Matches($applyBlock.Groups[1].Value, '"([a-z][a-z0-9_]*)"\s*(?:\||=>)') | ForEach-Object { $_.Groups[1].Value })
-$acceptedConfigKeyCount = 130
-$templateConfigKeyCount = 84
+$acceptedConfigKeyCount = 131
+$templateConfigKeyCount = 85
 $ignoredConfigKeyCount = 22
 if ($acceptedConfigKeys.Count -ne $acceptedConfigKeyCount -or
     @($acceptedConfigKeys | Group-Object | Where-Object Count -ne 1).Count -ne 0) {
@@ -262,6 +262,7 @@ if ($templateKeys.Count -ne $expectedTemplateKeys.Count -or
     throw 'default template does not contain every shipped active default key'
 }
 foreach ($line in @(
+    'network_bars_swap       0',
     'safe_mode               0',
     'clock_time_format       HH:mm',
     'cpu_bar_mode            combined',

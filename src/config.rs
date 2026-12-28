@@ -152,6 +152,7 @@ pub struct Config {
     pub telemetry_interval: Duration,
     pub render_interval: Duration,
     pub main_display: i32,
+    pub network_bars_swap: bool,
     pub preview_mode: String,
     pub preview_scale: i32,
     pub start_minimized: bool,
@@ -276,6 +277,7 @@ impl Default for Config {
             telemetry_interval: Duration::from_millis(300),
             render_interval: Duration::from_millis(100),
             main_display: 1,
+            network_bars_swap: false,
             preview_mode: "auto".into(),
             preview_scale: 4,
             start_minimized: false,
@@ -1020,6 +1022,7 @@ mod tests {
         );
         assert_eq!(defaults.clock_time_format, shipped.clock_time_format);
         assert_eq!(defaults.cpu_bar_mode, shipped.cpu_bar_mode);
+        assert_eq!(defaults.network_bars_swap, shipped.network_bars_swap);
     }
 
     #[test]

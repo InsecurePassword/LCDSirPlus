@@ -54,8 +54,8 @@ label and display no per-bar glyphs. Detected topology selects the mode.
 - RAM: label x=1, y=18; bar x=14..51, y=17..23.
 - GPU: visible label x=54, y=9; bar x=71..104, y=8..14.
 - VRAM: label x=54, y=18; bar x=71..104, y=17..23.
-- OUT: label x=107, y=9; bar x=120..157, y=8..14.
-- IN: label x=107, y=18; bar x=120..157, y=17..23.
+- IN: label x=107, y=9; bar x=120..157, y=8..14.
+- OUT: label x=107, y=18; bar x=120..157, y=17..23.
 
 ## Layout 3: system and network halves
 
@@ -85,7 +85,7 @@ The renderer's canonical sample and state fixtures are pinned to these hashes:
 | Layout 1, normal dual-CCD | `a2f36db6c54c09adcd459756677a6fc348f181d01e0810a9c7e4d9c3c998c20c` |
 | Layout 1, bars unavailable | `387f5269dded63f8c38cd965b55f02fbb1e2552e89c90e5353c34ec3e1058aa9` |
 | Layout 1, bars stale | `f7bc46cc0f4763084dabf1445a2240e08ec892ed2c3c49991e9428296d69bdb8` |
-| Layout 2 | `c6bf7ef1e919ef47dfc7ed13ef9a9f937253e47a449fe8558f00adf98a881701` |
+| Layout 2 | `0d4f67590b7cf2d15fee4371e4cdb571676d9e06dd83ff5b86095748c5f5126c` |
 | Layout 3 | `ef1dbde8de40632b213b7c149789a716165719b0ab4f40ab80aa508930b6ff8b` |
 
 Tests in `src/render/renderer.rs` enforce these hashes. A changed hash is a
