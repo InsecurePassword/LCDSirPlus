@@ -1,33 +1,35 @@
-# LCDSirPlus 0.4.3 Release Notes
+# LCDSirPlus 0.4.31 Release Notes
 
 ## Release status
 
-LCDSirPlus 0.4.3 is available as an unsigned installer and portable ZIP for
+LCDSirPlus 0.4.31 is available as an unsigned installer and portable ZIP for
 Windows 11 x64. Multi-account installer lifecycle and sustained hardware
 measurements are still pending.
 
 ## Deltas
 
-- Adds a clock display option: choose `HH:mm` or `HH:mm:ss` with the new
-  `clock_time_format` setting. The default stays `HH:mm`.
-- Lowers idle CPU usage through performance improvements to clock rendering,
-  dashboard updates, and device conflict checks.
-- Fixes the Logitech Gaming Software conflict check so it now runs on a steady
-  cadence while the dashboard is live.
+- Adds a CPU display option: show the existing combined load bar or one bar
+  per physical core with the new `cpu_bar_mode` setting. The default stays
+  `combined`.
+- Adds a network bar order option: `network_bars_swap` swaps the IN/OUT
+  network bar order. The main display's layout 2 now defaults to IN on top,
+  matching the original LCDSirReal layout; layout 3 is unchanged. Set
+  `network_bars_swap 1` to restore the previous order.
 - Documentation updates.
 
 ## Migration
 
-- Existing profiles are unchanged. The new `clock_time_format` setting is
-  optional; leave it unset to keep the default `HH:mm`. Before upgrading an
-  older copy, follow [Migrate settings before upgrading](docs/CONFIGURATION.md#migrate-settings-before-upgrading).
+- Existing profiles are unchanged. Both new settings are optional; leave them
+  unset to keep the documented behavior, except that layout 2's network bars
+  now default to IN on top. Before upgrading an older copy, follow
+  [Migrate settings before upgrading](docs/CONFIGURATION.md#migrate-settings-before-upgrading).
 
 See [CONFIGURATION.md](docs/CONFIGURATION.md) for configuration syntax and
 accepted values.
 
 ## Update or remove
 
-To update to 0.4.3, exit LCDSirPlus, verify the setup checksum, and run setup in
+To update to 0.4.31, exit LCDSirPlus, verify the setup checksum, and run setup in
 the same current-user or all-users scope. Running the same setup
 repairs installed files. Remove an opposite-scope installation owned by the
 same Windows account before changing scope.

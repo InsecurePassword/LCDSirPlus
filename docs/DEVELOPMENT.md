@@ -171,11 +171,11 @@ System-changing checks require an explicit switch and elevated PowerShell on a
 disposable VM:
 
 ```powershell
-$setup = (Resolve-Path .\artifacts\release\LCDSirPlus-0.4.3-win-x64-setup.exe).Path
+$setup = (Resolve-Path .\artifacts\release\LCDSirPlus-0.4.31-win-x64-setup.exe).Path
 $setupSha = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash.ToLowerInvariant()
-$portable = (Resolve-Path .\artifacts\release\LCDSirPlus-0.4.3-win-x64-portable.zip).Path
+$portable = (Resolve-Path .\artifacts\release\LCDSirPlus-0.4.31-win-x64-portable.zip).Path
 $sourceIdentity = (& tar.exe -xOf $portable `
-  LCDSirPlus-0.4.3-win-x64-portable/SOURCE-COMMIT.txt).Trim()
+  LCDSirPlus-0.4.31-win-x64-portable/SOURCE-COMMIT.txt).Trim()
 pwsh -NoProfile -File .\scripts\Package-Test.ps1 -Mode AllUsersQualification `
   -SetupPath $setup -ExpectedSetupSha256 $setupSha `
   -ExpectedSourceIdentity $sourceIdentity -ConfirmSystemMutation
@@ -201,8 +201,8 @@ code 10. A failed post-install step can leave program files installed.
 
 `modules.md` is the canonical quick reference for all 51 values. Its table must
 contain exactly the `src/config.rs` values in code order and be mirrored exactly
-in the instruction manual/PDF. The parser/document inventory has 129 accepted
-entries, the default template has 83 active keys, and 22 advanced
+in the instruction manual/PDF. The parser/document inventory has 131 accepted
+entries, the default template has 85 active keys, and 22 advanced
 compatibility-only keys are ignored. `scripts/Test.ps1` checks these inventories,
 source order, row parity, and required links.
 
