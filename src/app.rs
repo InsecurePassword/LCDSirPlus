@@ -1300,6 +1300,7 @@ fn discord_runtime_config(cfg: &Config, demanded: bool) -> Config {
 
 fn network_overlay_options(cfg: &Config) -> OverlayOptions<'static> {
     OverlayOptions {
+        network_bars_swap: cfg.network_bars_swap,
         network_graph_ceiling_download_mbps: cfg.network_graph_ceiling_download_mbps,
         network_graph_ceiling_upload_mbps: cfg.network_graph_ceiling_upload_mbps,
         ..Default::default()
@@ -2683,11 +2684,13 @@ mod tests {
     #[test]
     fn network_overlay_options_preserve_directional_ceilings() {
         let cfg = Config {
+            network_bars_swap: true,
             network_graph_ceiling_download_mbps: 1000.0,
             network_graph_ceiling_upload_mbps: 40.0,
             ..Config::default()
         };
         let options = network_overlay_options(&cfg);
+        assert!(options.network_bars_swap);
         assert_eq!(options.network_graph_ceiling_download_mbps, 1000.0);
         assert_eq!(options.network_graph_ceiling_upload_mbps, 40.0);
     }

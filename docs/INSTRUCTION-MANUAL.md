@@ -194,8 +194,18 @@ main_display 1
 ```
 
 - `1`: CPU/RAM and GPU/VRAM halves.
-- `2`: CPU/RAM, GPU/VRAM, and outgoing/incoming thirds.
+- `2`: CPU/RAM, GPU/VRAM, and incoming/outgoing thirds.
 - `3`: CPU/RAM and incoming/outgoing halves.
+
+By default, layouts 2 and 3 place incoming (`IN` / `NET IN`) on top and
+outgoing (`OUT` / `NET OUT`) below. Set `network_bars_swap 1` to swap them so
+outgoing appears on top and incoming appears below across both layouts:
+
+```text
+network_bars_swap 0
+# or put OUT on top and IN below:
+network_bars_swap 1
+```
 
 All three keep the date/time header and four lower button slots. Set the network
 ceilings to your internet plan's downstream and upstream Mbps; LCDSirPlus does

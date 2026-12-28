@@ -19,6 +19,7 @@ use crate::telemetry::PROBE_INDETERMINATE;
 #[derive(Clone, Copy, Debug)]
 pub struct OverlayOptions<'a> {
     pub main_display: i32,
+    pub network_bars_swap: bool,
     pub discord_fulldash: bool,
     pub discord_linger: Duration,
     pub discord_max_speakers: usize,
@@ -38,6 +39,7 @@ impl Default for OverlayOptions<'_> {
     fn default() -> Self {
         OverlayOptions {
             main_display: 1,
+            network_bars_swap: false,
             discord_fulldash: false,
             discord_linger: Duration::from_millis(700),
             discord_max_speakers: 2,
@@ -180,18 +182,8 @@ impl Renderer {
             f.v_line(x, 26, 42, true);
         }
         match opts.main_display {
-            2 => self.main_display_2(
-                f,
-                s,
-                opts.network_graph_ceiling_download_mbps,
-                opts.network_graph_ceiling_upload_mbps,
-            ),
-            3 => self.main_display_3(
-                f,
-                s,
-                opts.network_graph_ceiling_download_mbps,
-                opts.network_graph_ceiling_upload_mbps,
-            ),
+            2 => self.main_display_2(f, s, opts),
+            3 => self.main_display_3(f, s, opts),
             _ => {
                 f.v_line(79, 7, 24, true);
                 if s.cpu_dual {
@@ -234,13 +226,7 @@ impl Renderer {
         }
     }
 
-    fn main_display_2(
-        &mut self,
-        f: &mut Frame,
-        s: &Snapshot,
-        download_ceiling_mbps: f64,
-        upload_ceiling_mbps: f64,
-    ) {
+    fn main_display_2(&mut self, f: &mut Frame, s: &Snapshot, opts: &OverlayOptions<'_>) {
         f.v_line(52, 7, 24, true);
         f.v_line(105, 7, 24, true);
         if s.cpu_dual {
@@ -275,37 +261,30 @@ impl Renderer {
             51,
             7,
         );
-        self.network_bar(
-            f,
-            107,
-            9,
-            8,
-            "OUT",
-            s.network_out,
-            157,
-            7,
-            upload_ceiling_mbps,
-        );
-        self.network_bar(
-            f,
-            107,
-            18,
-            17,
-            "IN ",
-            s.network_in,
-            157,
-            7,
-            download_ceiling_mbps,
-        );
+        let (top, bottom) = if opts.network_bars_swap {
+            (
+                ("OUT", s.network_out, opts.network_graph_ceiling_upload_mbps),
+                (
+                    "IN ",
+                    s.network_in,
+                    opts.network_graph_ceiling_download_mbps,
+                ),
+            )
+        } else {
+            (
+                (
+                    "IN ",
+                    s.network_in,
+                    opts.network_graph_ceiling_download_mbps,
+                ),
+                ("OUT", s.network_out, opts.network_graph_ceiling_upload_mbps),
+            )
+        };
+        self.network_bar(f, 107, 9, 8, top.0, top.1, 157, 7, top.2);
+        self.network_bar(f, 107, 18, 17, bottom.0, bottom.1, 157, 7, bottom.2);
     }
 
-    fn main_display_3(
-        &mut self,
-        f: &mut Frame,
-        s: &Snapshot,
-        download_ceiling_mbps: f64,
-        upload_ceiling_mbps: f64,
-    ) {
+    fn main_display_3(&mut self, f: &mut Frame, s: &Snapshot, opts: &OverlayOptions<'_>) {
         f.v_line(79, 7, 24, true);
         if s.cpu_dual {
             self.cpu_split(f, 1, 8, s.cpu_cache_load, s.cpu_freq_load, 77);
@@ -321,28 +300,35 @@ impl Renderer {
             75,
             7,
         );
-        self.network_bar(
-            f,
-            81,
-            9,
-            8,
-            "NET IN ",
-            s.network_in,
-            157,
-            7,
-            download_ceiling_mbps,
-        );
-        self.network_bar(
-            f,
-            81,
-            18,
-            17,
-            "NET OUT",
-            s.network_out,
-            157,
-            7,
-            upload_ceiling_mbps,
-        );
+        let (top, bottom) = if opts.network_bars_swap {
+            (
+                (
+                    "NET OUT",
+                    s.network_out,
+                    opts.network_graph_ceiling_upload_mbps,
+                ),
+                (
+                    "NET IN ",
+                    s.network_in,
+                    opts.network_graph_ceiling_download_mbps,
+                ),
+            )
+        } else {
+            (
+                (
+                    "NET IN ",
+                    s.network_in,
+                    opts.network_graph_ceiling_download_mbps,
+                ),
+                (
+                    "NET OUT",
+                    s.network_out,
+                    opts.network_graph_ceiling_upload_mbps,
+                ),
+            )
+        };
+        self.network_bar(f, 81, 9, 8, top.0, top.1, 157, 7, top.2);
+        self.network_bar(f, 81, 18, 17, bottom.0, bottom.1, 157, 7, bottom.2);
     }
 
     fn cpu_split(
@@ -2083,7 +2069,7 @@ mod tests {
         "387f5269dded63f8c38cd965b55f02fbb1e2552e89c90e5353c34ec3e1058aa9";
     const GOLDEN_STALE: &str = "f7bc46cc0f4763084dabf1445a2240e08ec892ed2c3c49991e9428296d69bdb8";
     const GOLDEN_LAYOUT_2: &str =
-        "c6bf7ef1e919ef47dfc7ed13ef9a9f937253e47a449fe8558f00adf98a881701";
+        "0d4f67590b7cf2d15fee4371e4cdb571676d9e06dd83ff5b86095748c5f5126c";
     const GOLDEN_LAYOUT_3: &str =
         "ef1dbde8de40632b213b7c149789a716165719b0ab4f40ab80aa508930b6ff8b";
     /// RC-5: healthy `PROVIDER_STATUS` four-slot view (pre-RC-5 summary path).
@@ -2885,9 +2871,9 @@ mod tests {
         for (x, expected) in [(15, true), (16, true), (17, false), (18, false)] {
             assert_eq!(frame.get(x, 18), expected, "RAM stale stripe x={x}");
         }
-        assert!(frame.get(121, 9) && frame.get(122, 9) && !frame.get(123, 9));
-        assert!(frame.get(121, 18) && !frame.get(122, 18));
-        assert!(!frame.get(121, 19) && frame.get(122, 19));
+        assert!(frame.get(121, 9) && !frame.get(122, 9));
+        assert!(!frame.get(121, 10) && frame.get(122, 10));
+        assert!(frame.get(121, 18) && frame.get(122, 18) && !frame.get(123, 18));
     }
 
     #[test]
@@ -2902,9 +2888,9 @@ mod tests {
         let thirds = render_main_display(&snapshot, 2, 100.0);
         assert!((120..=157).all(|x| thirds.get(x, 8) && thirds.get(x, 14)));
         assert!((120..=157).all(|x| thirds.get(x, 17) && thirds.get(x, 23)));
-        assert!((121..=156).all(|x| (9..=13).all(|y| thirds.get(x, y))));
-        assert!((121..=138).all(|x| (18..=22).all(|y| thirds.get(x, y))));
-        assert!((139..=156).all(|x| (18..=22).all(|y| !thirds.get(x, y))));
+        assert!((121..=138).all(|x| (9..=13).all(|y| thirds.get(x, y))));
+        assert!((139..=156).all(|x| (9..=13).all(|y| !thirds.get(x, y))));
+        assert!((121..=156).all(|x| (18..=22).all(|y| thirds.get(x, y))));
 
         let network = render_main_display(&snapshot, 3, 100.0);
         assert!((110..=157).all(|x| network.get(x, 8) && network.get(x, 14)));
@@ -3372,8 +3358,8 @@ mod tests {
             ..Default::default()
         };
         let layout_2 = Renderer::new().render(&snapshot, options(2), &clear_view);
-        assert!(layout_2.get(130, 20), "layout 2 IN must use download");
-        assert!(!layout_2.get(130, 11), "layout 2 OUT must use upload");
+        assert!(layout_2.get(130, 11), "layout 2 IN must use download");
+        assert!(!layout_2.get(130, 20), "layout 2 OUT must use upload");
         let layout_3 = Renderer::new().render(&snapshot, options(3), &clear_view);
         assert!(layout_3.get(120, 11), "layout 3 NET IN must use download");
         assert!(!layout_3.get(120, 20), "layout 3 NET OUT must use upload");
@@ -4330,5 +4316,76 @@ mod tests {
         s.readings.metrics.last_mut().unwrap().freshness = Freshness::Stale;
         let frame = Renderer::new().render(&s, water_opts, &view);
         assert_slot_rows(&frame, "WATER", "STALE");
+    }
+
+    #[test]
+    fn network_bars_swap_toggles_order_in_all_network_displays() {
+        let now = at(50);
+        let snapshot = Snapshot {
+            now: Some(now),
+            network_in: Metric::valid(625_000.0, now), // 5 Mbps
+            network_out: Metric::valid(625_000.0, now), // 5 Mbps
+            ..Default::default()
+        };
+        let clear_view = View {
+            slot_modules: std::array::from_fn(|_| "CLEAR".into()),
+            ..Default::default()
+        };
+        let make_opts = |main_display, swap| OverlayOptions {
+            main_display,
+            network_bars_swap: swap,
+            network_graph_ceiling_download_mbps: 10.0, // 5 Mbps -> 50%
+            network_graph_ceiling_upload_mbps: 100.0,  // 5 Mbps -> 5%
+            ..Default::default()
+        };
+
+        // Default (swap = false): IN on top (y=11 filled at 50%), OUT below (y=20 at 5%).
+        let disp2_default = Renderer::new().render(&snapshot, make_opts(2, false), &clear_view);
+        assert!(disp2_default.get(130, 11), "layout 2 default top is IN");
+        assert!(
+            !disp2_default.get(130, 20),
+            "layout 2 default bottom is OUT"
+        );
+        let disp3_default = Renderer::new().render(&snapshot, make_opts(3, false), &clear_view);
+        assert!(disp3_default.get(120, 11), "layout 3 default top is NET IN");
+        assert!(
+            !disp3_default.get(120, 20),
+            "layout 3 default bottom is NET OUT"
+        );
+
+        // Swapped (swap = true): OUT on top, IN below for both layout 2 and layout 3.
+        let disp2_swapped = Renderer::new().render(&snapshot, make_opts(2, true), &clear_view);
+        assert!(!disp2_swapped.get(130, 11), "layout 2 swapped top is OUT");
+        assert!(disp2_swapped.get(130, 20), "layout 2 swapped bottom is IN");
+        let disp3_swapped = Renderer::new().render(&snapshot, make_opts(3, true), &clear_view);
+        assert!(
+            !disp3_swapped.get(120, 11),
+            "layout 3 swapped top is NET OUT"
+        );
+        assert!(
+            disp3_swapped.get(120, 20),
+            "layout 3 swapped bottom is NET IN"
+        );
+
+        // Swapped layout 2 reproduces the prior OUT-top / IN-bottom golden layout hash.
+        let mut golden_sample = sample_snapshot();
+        let sampled_at = golden_sample.now.unwrap();
+        golden_sample.network_in = Metric::valid(62_500_000.0, sampled_at);
+        golden_sample.network_out = Metric::valid(125_000_000.0, sampled_at);
+        let legacy_layout_2 = Renderer::new().render(
+            &golden_sample,
+            OverlayOptions {
+                main_display: 2,
+                network_bars_swap: true,
+                network_graph_ceiling_download_mbps: 1000.0,
+                network_graph_ceiling_upload_mbps: 1000.0,
+                ..Default::default()
+            },
+            &golden_view(),
+        );
+        assert_eq!(
+            legacy_layout_2.hash_hex(),
+            "c6bf7ef1e919ef47dfc7ed13ef9a9f937253e47a449fe8558f00adf98a881701"
+        );
     }
 }

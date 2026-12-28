@@ -425,6 +425,7 @@ impl ParseContext {
             }
             "render_interval_ms" => cfg.render_interval = ms_auto(v, Duration::from_millis(100))?,
             "main_display" => cfg.main_display = checked_i32(key, intv(v)?)?,
+            "network_bars_swap" => cfg.network_bars_swap = boolv(v)?,
             "preview_mode" => cfg.preview_mode = lower_one(v)?,
             "preview_scale" => cfg.preview_scale = checked_i32(key, intv(v)?)?,
             "start_minimized" => cfg.start_minimized = boolv(v)?,
@@ -1359,6 +1360,39 @@ mod tests {
             "clock_time_format \"\"\n",
             "clock_time_format bogus\n",
             "clock_time_format HH:mm extra\n",
+        ] {
+            assert!(
+                parse_standalone(bad.as_bytes()).is_err(),
+                "accepted {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn network_bars_swap_parses_boolean_values() {
+        let defaults = parse_standalone(b"").unwrap();
+        assert!(!defaults.network_bars_swap);
+
+        assert!(
+            parse_standalone(b"network_bars_swap 1\n")
+                .unwrap()
+                .network_bars_swap
+        );
+        assert!(
+            parse_standalone(b"network_bars_swap true\n")
+                .unwrap()
+                .network_bars_swap
+        );
+        assert!(
+            !parse_standalone(b"network_bars_swap 0\n")
+                .unwrap()
+                .network_bars_swap
+        );
+
+        for bad in [
+            "network_bars_swap\n",
+            "network_bars_swap bogus\n",
+            "network_bars_swap 1 extra\n",
         ] {
             assert!(
                 parse_standalone(bad.as_bytes()).is_err(),

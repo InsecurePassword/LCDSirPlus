@@ -15,6 +15,7 @@ telemetry_interval_ms   auto          # 300
 render_interval_ms      auto          # 100
 # Main dashboard: 1 classic CPU/GPU, 2 thirds, 3 CPU/RAM + network.
 main_display            1             # 1 | 2 | 3
+network_bars_swap       0             # 0: IN top / OUT bottom | 1: OUT top / IN bottom
 preview_mode            auto          # auto | always | never
 preview_scale           4             # restart required
 start_minimized         0
