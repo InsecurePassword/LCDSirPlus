@@ -43,6 +43,40 @@ fn font(r: char) -> Option<Glyph> {
         'X' => [5, 5, 2, 5, 5],
         'Y' => [5, 5, 2, 2, 2],
         'Z' => [7, 1, 2, 4, 7],
+        // Russian Cyrillic in the same 3x5 cells as the original LCD font.
+        'А' => [2, 5, 7, 5, 5],
+        'Б' => [7, 4, 6, 5, 6],
+        'В' => [6, 5, 6, 5, 6],
+        'Г' => [7, 4, 4, 4, 4],
+        'Д' => [2, 5, 5, 7, 5],
+        'Е' => [7, 4, 6, 4, 7],
+        'Ё' => [5, 0, 7, 6, 7],
+        'Ж' => [5, 7, 2, 7, 5],
+        'З' => [6, 1, 2, 1, 6],
+        'И' => [5, 5, 7, 7, 5],
+        'Й' => [2, 0, 5, 7, 5],
+        'К' => [5, 5, 6, 5, 5],
+        'Л' => [3, 3, 5, 5, 5],
+        'М' => [5, 7, 7, 5, 5],
+        'Н' => [5, 5, 7, 5, 5],
+        'О' => [2, 5, 5, 5, 2],
+        'П' => [7, 5, 5, 5, 5],
+        'Р' => [6, 5, 6, 4, 4],
+        'С' => [3, 4, 4, 4, 3],
+        'Т' => [7, 2, 2, 2, 2],
+        'У' => [5, 5, 3, 1, 6],
+        'Ф' => [2, 7, 7, 7, 2],
+        'Х' => [5, 5, 2, 5, 5],
+        'Ц' => [5, 5, 5, 7, 1],
+        'Ч' => [5, 5, 7, 1, 1],
+        'Ш' => [5, 7, 7, 7, 7],
+        'Щ' => [5, 7, 7, 7, 1],
+        'Ъ' => [6, 2, 3, 3, 3],
+        'Ы' => [5, 5, 7, 7, 5],
+        'Ь' => [4, 4, 6, 5, 6],
+        'Э' => [6, 1, 3, 1, 6],
+        'Ю' => [5, 7, 7, 7, 5],
+        'Я' => [3, 5, 3, 5, 5],
         '-' => [0, 0, 7, 0, 0],
         '_' => [0, 0, 0, 0, 7],
         '.' => [0, 0, 0, 0, 2],
@@ -77,6 +111,9 @@ fn font(r: char) -> Option<Glyph> {
 fn normalize_rune(r: char) -> char {
     if r.is_ascii_lowercase() {
         return r.to_ascii_uppercase();
+    }
+    if matches!(r, 'а'..='я' | 'ё') {
+        return r.to_uppercase().next().unwrap_or(r);
     }
     match r {
         '\u{2013}' | '\u{2014}' => '-', // en dash, em dash
@@ -232,6 +269,29 @@ mod tests {
         let mut g = super::super::Frame::new();
         g.text(0, 0, "A", true);
         assert!(f.equal(&g));
+    }
+
+    #[test]
+    fn russian_cyrillic_glyphs_and_weekdays_render() {
+        for (lower, upper) in "абвгдеёжзийклмнопрстуфхцчшщъыьэюя"
+            .chars()
+            .zip("АБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯ".chars())
+        {
+            assert_eq!(normalize_rune(lower), upper);
+            assert_eq!(normalize_rune(upper), upper);
+            let glyph = font(upper).expect("Russian glyph");
+            assert_ne!(glyph, font('?').unwrap());
+            assert!(glyph.iter().all(|row| *row <= 7));
+        }
+        for day in ["понедельник", "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье"] {
+            let mut lower = super::super::Frame::new();
+            let mut upper = super::super::Frame::new();
+            lower.text(0, 0, day, true);
+            upper.text(0, 0, &day.to_uppercase(), true);
+            assert!(lower.equal(&upper));
+            assert!(day.chars().all(|c| font(normalize_rune(c)).is_some()));
+        }
+        assert_eq!(normalize_rune('☃'), '?');
     }
 
     #[test]
